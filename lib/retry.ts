@@ -6,6 +6,8 @@ export class ExternalHttpError extends Error {
     public status: number,
     public retryAfterMs?: number,
     message?: string,
+    /** 계약 위반 응답 등 재시도가 무의미한 경우 true — status와 무관하게 즉시 실패 */
+    public nonRetryable = false,
   ) {
     super(message ?? `HTTP ${status}`);
     this.name = "ExternalHttpError";
@@ -56,6 +58,7 @@ export function classifyError(
 export function isRetryable(e: unknown): boolean {
   if (e instanceof TimeoutError) return true;
   if (e instanceof ExternalHttpError) {
+    if (e.nonRetryable) return false;
     return e.status === 429 || e.status >= 500;
   }
   return isNetworkError(e);

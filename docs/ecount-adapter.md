@@ -24,23 +24,27 @@ new EcountAdapter({
 
 ### 세션 만료
 
-- HTTP 401 또는 응답 본문 `error.code = SESSION_EXPIRED` → `SessionExpiredError`(`ExternalHttpError(401)` 상속 → `external_calls`에 `auth_error`로 기록).
+- **업무 호출**의 HTTP 401 또는 응답 본문 `error.code = SESSION_EXPIRED` → `SessionExpiredError`(`ExternalHttpError(401)` 상속 → `external_calls`에 `auth_error`로 기록).
 - 어댑터는 세션을 버리고 재로그인 후 해당 호출을 **딱 1회** 재시도한다. 재시도도 만료면 그대로 실패 — 무한 재인증 금지.
+- **auth 엔드포인트의 401은 자격증명 오류** — 세션 만료와 구분해 재로그인 없이 즉시 중단한다.
+- 세션 폐기는 "실패한 호출이 쓴 세션"과 캐시가 일치할 때만 — 동시 요청이 막 갱신한 새 세션을 늦게 도착한 만료 응답이 지우지 않는다.
 - 인증 갱신은 어댑터 소관(이슈 #3 결정): 재시도 레이어는 토큰 갱신을 모른다.
 
 ### 호출 제한·오류
 
 - `429` → `ExternalHttpError`에 `retryAfterMs`(Retry-After 초/HTTP-date 파싱)를 실어 던진다. 실제 대기·재시도는 `withRetry`의 정책(`maxRetryAfterMs` 상한 포함).
 - `5xx`·네트워크 오류 → 재시도 가능. `4xx`(429 제외)·인증 오류 → 즉시 실패.
+- 계약 위반 응답(zone·SESSION_ID 누락, JSON 파싱 실패) → `ExternalHttpError(502, nonRetryable)` — `http_5xx`로 기록하되 재타격하지 않는다.
+- 오류 메시지에 `session_id` 등 쿼리를 포함하지 않는다 — 실패 기록에 세션이 평문으로 남는 것을 방지.
 
 ### 관측성
 
 - zone/login/업무 호출 전부 `external_calls`에 기록(provider=`ecount`, correlationId·idempotencyKey·attempt·result·externalId).
 - 자격증명(`apiKey` 등)은 `requestSummary`에 넣지 않고, 세션 ID는 `SESSION_ID` 키로 반환해 응답 요약에서 마스킹된다.
 
-## 테스트 (`tests/ecount-adapter.test.ts`, 10개)
+## 테스트 (`tests/ecount-adapter.test.ts`, 15개)
 
-로그인 흐름·세션 캐시·동시 로그인 1회·401/본문 만료 재로그인·재인증 상한·로그인 실패 즉시 전파·429 Retry-After·호출 기록·실패 기록.
+로그인 흐름·세션 캐시·동시 로그인 1회·401/본문 만료 재로그인·재인증 상한·로그인 실패 즉시 중단(get 경유 포함)·zone 생략·429 Retry-After·429→성공 재시도·인증 오류 무재시도·동시 만료 경쟁·호출/실패 기록·실패 기록 마스킹.
 
 ## 이후 이슈 연결
 

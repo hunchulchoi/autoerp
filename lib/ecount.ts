@@ -17,7 +17,11 @@ import { runExternalCall } from "./external-call";
 import { ExternalHttpError, type RetryOptions } from "./retry";
 
 export class SessionExpiredError extends ExternalHttpError {
-  constructor(message = "ecount session expired") {
+  constructor(
+    message = "ecount session expired",
+    /** 만료된 세션 ID — 늦게 도착한 만료 응답이 새 세션을 지우지 않게 비교용 */
+    public sessionId?: string,
+  ) {
     super(401, undefined, message);
     this.name = "SessionExpiredError";
   }
@@ -84,7 +88,8 @@ export class EcountAdapter {
             body: { COM_CODE: this.cfg.companyId },
           });
           const zone = (res.Data as { ZONE?: string } | undefined)?.ZONE;
-          if (!zone) throw new ExternalHttpError(502, undefined, "zone missing");
+          if (!zone)
+            throw new ExternalHttpError(502, undefined, "zone missing", true);
           return zone;
         },
         this.cfg.retry,
@@ -114,7 +119,8 @@ export class EcountAdapter {
           },
         });
         const id = (body.Data as { SESSION_ID?: string } | undefined)?.SESSION_ID;
-        if (!id) throw new ExternalHttpError(502, undefined, "session id missing");
+        if (!id)
+          throw new ExternalHttpError(502, undefined, "session id missing", true);
         // 키 이름을 붙여 반환 — 응답 요약 저장 시 SESSION_ID가 마스킹된다
         return { SESSION_ID: id };
       },
@@ -135,6 +141,7 @@ export class EcountAdapter {
   /**
    * 세션을 붙인 업무 호출. 세션 만료 시 재로그인 후 딱 1회 재시도한다.
    * (재시도 정책은 withRetry에 위임 — 여기서는 인증 재시도만 처리)
+   * 인증 엔드포인트 자체의 401은 세션 만료가 아니라 자격증명 오류로 즉시 중단.
    */
   async request(
     method: "GET" | "POST",
@@ -146,14 +153,11 @@ export class EcountAdapter {
       return await this.callOnce(method, path, meta, body);
     } catch (e) {
       if (!(e instanceof SessionExpiredError)) throw e;
-      this.session = undefined;
+      // 이 호출이 쓴 세션이 아직 캐시와 같을 때만 폐기 — 동시 요청이 막 갱신한
+      // 새 세션을 늦게 도착한 만료 응답이 지우지 않게 한다
+      if (this.session?.id === e.sessionId) this.session = undefined;
       await this.login();
-      try {
-        return await this.callOnce(method, path, meta, body);
-      } catch (e2) {
-        if (e2 instanceof SessionExpiredError) throw e2;
-        throw e2;
-      }
+      return this.callOnce(method, path, meta, body);
     }
   }
 
@@ -176,7 +180,7 @@ export class EcountAdapter {
         orderId: meta.orderId ?? null,
         requestSummary: { method, path },
       },
-      () => this.rawFetch(url, { method, body }),
+      () => this.rawFetch(url, { method, body, sessionId }),
       this.cfg.retry,
     );
   }
@@ -184,24 +188,40 @@ export class EcountAdapter {
   /** 단순 fetch + 오류 정규화 (HTTP 오류·세션 만료·Retry-After 파싱) */
   private async rawFetch(
     path: string,
-    init: { method: string; body?: unknown },
+    init: { method: string; body?: unknown; sessionId?: string },
   ): Promise<Record<string, unknown>> {
+    const isAuth = path.startsWith("/auth/");
     const res = await this.fetchImpl(`${this.cfg.baseUrl}${path}`, {
       method: init.method,
       headers: init.body !== undefined ? { "content-type": "application/json" } : {},
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
     });
-    if (res.status === 401) throw new SessionExpiredError();
+    if (res.status === 401) {
+      // auth 경로의 401은 자격증명 오류 — 세션 만료와 구분해 즉시 중단
+      throw isAuth
+        ? new ExternalHttpError(401, undefined, `ecount auth failed: ${path}`)
+        : new SessionExpiredError(undefined, init.sessionId);
+    }
     if (!res.ok) {
+      // 오류 메시지에 세션 등 쿼리를 넣지 않는다 — external_calls에 평문으로 남으므로
+      const safePath = path.split("?")[0];
       throw new ExternalHttpError(
         res.status,
         parseRetryAfter(res.headers.get("retry-after")),
-        `ecount ${init.method} ${path} → ${res.status}`,
+        `ecount ${init.method} ${safePath} → ${res.status}`,
       );
     }
-    const text = await res.text();
-    const body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-    if (isSessionExpiredBody(body)) throw new SessionExpiredError();
+    let body: Record<string, unknown>;
+    try {
+      const text = await res.text();
+      body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      // JSON 파싱 실패는 timeout으로 오분류되지 않게 502로 정규화 (재시도 무의미)
+      throw new ExternalHttpError(502, undefined, "invalid json response", true);
+    }
+    if (!isAuth && isSessionExpiredBody(body)) {
+      throw new SessionExpiredError(undefined, init.sessionId);
+    }
     return body;
   }
 }

@@ -25,7 +25,11 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
 
 function makeAdapter(
   handler: (call: FetchCall) => Response | Promise<Response>,
-  recorded?: Record<string, unknown>[],
+  opts: {
+    recorded?: Record<string, unknown>[];
+    retry?: ConstructorParameters<typeof EcountAdapter>[0]["retry"];
+    zone?: string;
+  } = {},
 ) {
   const calls: FetchCall[] = [];
   const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
@@ -39,11 +43,12 @@ function makeAdapter(
       companyId: "123456",
       userId: "tester",
       apiKey: "mock-key",
+      zone: opts.zone,
       fetchImpl: fetchImpl as typeof fetch,
       sessionTtlMs: 60_000,
-      retry: { maxAttempts: 1 },
+      retry: opts.retry ?? { maxAttempts: 1 },
     },
-    fakeDb(recorded) as Db,
+    fakeDb(opts.recorded) as Db,
   );
   return { adapter, calls };
 }
@@ -142,6 +147,29 @@ describe("EcountAdapter 인증·세션", () => {
     await expect(adapter.login()).rejects.toThrow(ExternalHttpError);
     expect(calls.filter((c) => c.url.includes("/auth/login"))).toHaveLength(1);
   });
+
+  it("업무 호출 경유 로그인 실패도 재인증 없이 즉시 중단", async () => {
+    const { adapter, calls } = makeAdapter((call) => {
+      if (call.url.endsWith("/auth/zone")) return jsonResponse({ Data: { ZONE: "AA" } });
+      if (call.url.endsWith("/auth/login"))
+        return jsonResponse({ error: "bad credentials" }, 401);
+      return jsonResponse({ ok: true });
+    });
+    await expect(
+      adapter.get("/items", { operation: "items.list", correlationId: "c1" }),
+    ).rejects.toThrow(ExternalHttpError);
+    // 자격증명 오류는 세션 만료가 아니므로 재로그인·재시도 없음
+    expect(calls.filter((c) => c.url.includes("/auth/login"))).toHaveLength(1);
+    expect(calls.filter((c) => c.url.includes("/items"))).toHaveLength(0);
+  });
+
+  it("cfg.zone 지정 시 zone 조회를 건너뛴다", async () => {
+    const { adapter, calls } = makeAdapter(authHandler(), { zone: "BB" });
+    await adapter.login();
+    expect(calls.map((c) => c.url)).toEqual([
+      "http://mock.test/mock/ecount/auth/login",
+    ]);
+  });
 });
 
 describe("EcountAdapter 호출 제한·기록", () => {
@@ -165,7 +193,7 @@ describe("EcountAdapter 호출 제한·기록", () => {
     const { adapter } = makeAdapter((call) => {
       if (call.url.includes("/auth/")) return authHandler()(call);
       return jsonResponse({ Data: [{ ITEM_CD: "A1" }] });
-    }, recorded);
+    }, { recorded });
     await adapter.get("/items", {
       operation: "items.list",
       correlationId: "corr-1",
@@ -185,11 +213,76 @@ describe("EcountAdapter 호출 제한·기록", () => {
     const { adapter } = makeAdapter((call) => {
       if (call.url.includes("/auth/")) return authHandler()(call);
       return jsonResponse({ error: "boom" }, 500);
-    }, recorded);
+    }, { recorded });
     await expect(
       adapter.get("/items", { operation: "items.list", correlationId: "c9" }),
     ).rejects.toThrow(ExternalHttpError);
     const failRec = recorded.find((r) => r.operation === "items.list");
     expect(failRec?.result).toBe("http_5xx");
+    // 실패 기록에도 세션·자격증명 평문이 남지 않는다
+    expect(JSON.stringify(recorded)).not.toContain("SES-1");
+    expect(JSON.stringify(recorded)).not.toContain("mock-key");
+  });
+
+  it("429 → 성공 재시도가 실제로 동작하고 시도별로 기록된다", async () => {
+    const recorded: Record<string, unknown>[] = [];
+    let limited = true;
+    const { adapter } = makeAdapter(
+      (call) => {
+        if (call.url.includes("/auth/")) return authHandler()(call);
+        if (limited) {
+          limited = false;
+          return jsonResponse({ error: "rate limited" }, 429, { "retry-after": "0" });
+        }
+        return jsonResponse({ Data: [] });
+      },
+      { recorded, retry: { maxAttempts: 3, sleep: async () => {} } },
+    );
+    const res = await adapter.get("/items", { operation: "items.list", correlationId: "c1" });
+    expect(res).toEqual({ Data: [] });
+    const recs = recorded.filter((r) => r.operation === "items.list");
+    expect(recs.map((r) => r.result)).toEqual(["http_4xx", "success"]);
+    expect(recs.map((r) => r.attempt)).toEqual([1, 2]);
+  });
+
+  it("인증 오류(401 업무 호출 외)는 재시도하지 않는다", async () => {
+    const recorded: Record<string, unknown>[] = [];
+    const { adapter, calls } = makeAdapter(
+      (call) => {
+        if (call.url.includes("/auth/")) return authHandler()(call);
+        return jsonResponse({ error: "forbidden" }, 403);
+      },
+      { recorded, retry: { maxAttempts: 3, sleep: async () => {} } },
+    );
+    await expect(
+      adapter.get("/items", { operation: "items.list", correlationId: "c1" }),
+    ).rejects.toThrow(ExternalHttpError);
+    expect(calls.filter((c) => c.url.includes("/items"))).toHaveLength(1);
+    expect(recorded.find((r) => r.operation === "items.list")?.result).toBe("auth_error");
+  });
+
+  it("동시 만료 응답 경쟁 — 새 세션을 서로 지우지 않고 재로그인은 1회", async () => {
+    let seq = 0;
+    const { adapter, calls } = makeAdapter((call) => {
+      if (call.url.endsWith("/auth/zone")) return jsonResponse({ Data: { ZONE: "AA" } });
+      if (call.url.endsWith("/auth/login"))
+        return jsonResponse({ Data: { SESSION_ID: `SES-${++seq}`, ZONE: "AA" } });
+      // SES-1은 만료된 세션 — A·B 모두 401을 받는다
+      if (call.url.includes("session_id=SES-1"))
+        return jsonResponse({ error: "expired" }, 401);
+      return jsonResponse({ ok: true });
+    });
+    const [a, b] = await Promise.all([
+      adapter.get("/items?a=1", { operation: "items.list", correlationId: "cA" }),
+      adapter.get("/items?b=1", { operation: "items.list", correlationId: "cB" }),
+    ]);
+    expect(a).toEqual({ ok: true });
+    expect(b).toEqual({ ok: true });
+    // 초기 로그인 1회 + 만료 후 재로그인 1회 — 둘 다 새 세션으로 성공해야 한다
+    expect(calls.filter((c) => c.url.includes("/auth/login"))).toHaveLength(2);
+    const retried = calls.filter(
+      (c) => c.url.includes("/items") && !c.url.includes("SES-1"),
+    );
+    expect(retried).toHaveLength(2);
   });
 });
