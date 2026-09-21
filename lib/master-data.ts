@@ -11,9 +11,19 @@ import { formatOrderDate } from "./order-number";
 
 const CODE_RE = /^[A-Za-z0-9]+$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const INT4_MAX = 2_147_483_647;
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
+}
+
+function assertInt4(v: number, field: string): void {
+  assert(
+    Number.isInteger(v) && v >= 0 && v <= INT4_MAX,
+    `${field} must be a non-negative int4 integer: ${v}`,
+  );
 }
 
 export interface FactoryInput {
@@ -25,20 +35,23 @@ export interface FactoryInput {
 }
 
 export function validateFactoryInput(f: FactoryInput): void {
-  assert(CODE_RE.test(f.code), `factory code must be alphanumeric: ${f.code}`);
-  assert(f.name.trim().length > 0, "factory name is required");
   assert(
-    EMAIL_RE.test(f.contactEmail),
+    typeof f.code === "string" && CODE_RE.test(f.code),
+    `factory code must be alphanumeric: ${f.code}`,
+  );
+  assert(
+    typeof f.name === "string" && f.name.trim().length > 0,
+    "factory name is required",
+  );
+  assert(
+    typeof f.contactEmail === "string" && EMAIL_RE.test(f.contactEmail),
     `contactEmail invalid: ${f.contactEmail}`,
   );
   assert(
     Number.isFinite(f.advanceRatio) && f.advanceRatio >= 0 && f.advanceRatio <= 1,
     `advanceRatio must be between 0 and 1: ${f.advanceRatio}`,
   );
-  assert(
-    Number.isInteger(f.advanceDays) && f.advanceDays >= 0,
-    `advanceDays must be a non-negative integer: ${f.advanceDays}`,
-  );
+  assertInt4(f.advanceDays, "advanceDays");
 }
 
 export interface WarehouseInput {
@@ -48,8 +61,14 @@ export interface WarehouseInput {
 }
 
 export function validateWarehouseInput(w: WarehouseInput): void {
-  assert(CODE_RE.test(w.code), `warehouse code must be alphanumeric: ${w.code}`);
-  assert(w.name.trim().length > 0, "warehouse name is required");
+  assert(
+    typeof w.code === "string" && CODE_RE.test(w.code),
+    `warehouse code must be alphanumeric: ${w.code}`,
+  );
+  assert(
+    typeof w.name === "string" && w.name.trim().length > 0,
+    "warehouse name is required",
+  );
   assert(
     typeof w.includeInAvailable === "boolean",
     "includeInAvailable must be boolean",
@@ -67,20 +86,26 @@ export interface ItemInput {
 }
 
 export function validateItemInput(i: ItemInput): void {
-  assert(i.sku.trim().length > 0, "sku is required");
-  assert(i.name.trim().length > 0, "item name is required");
-  assert(i.factoryId.length > 0, "factoryId is required");
+  assert(typeof i.sku === "string" && i.sku.trim().length > 0, "sku is required");
+  assert(
+    typeof i.name === "string" && i.name.trim().length > 0,
+    "item name is required",
+  );
+  assert(
+    typeof i.factoryId === "string" && UUID_RE.test(i.factoryId),
+    `factoryId must be a UUID: ${i.factoryId}`,
+  );
   assert(
     Number.isFinite(i.coefficient) && i.coefficient > 0,
     `coefficient must be positive: ${i.coefficient}`,
   );
+  assertInt4(i.minOrderQty, "minOrderQty");
+  assertInt4(i.orderUnit, "orderUnit");
+  assert(i.minOrderQty >= 1, `minOrderQty must be >= 1: ${i.minOrderQty}`);
+  assert(i.orderUnit >= 1, `orderUnit must be >= 1: ${i.orderUnit}`);
   assert(
-    Number.isInteger(i.minOrderQty) && i.minOrderQty >= 1,
-    `minOrderQty must be a positive integer: ${i.minOrderQty}`,
-  );
-  assert(
-    Number.isInteger(i.orderUnit) && i.orderUnit >= 1,
-    `orderUnit must be a positive integer: ${i.orderUnit}`,
+    i.minOrderQty >= i.orderUnit,
+    `minOrderQty(${i.minOrderQty}) must be >= orderUnit(${i.orderUnit})`,
   );
   assert(
     i.minOrderQty % i.orderUnit === 0,
@@ -103,7 +128,9 @@ export async function getAvailableStock(
 ): Promise<number> {
   formatOrderDate(baseDate); // 실제 달력 날짜 검증
   const rows = await db
-    .select({ total: sql<number>`coalesce(sum(${schema.inventorySnapshots.qty}), 0)::int` })
+    .select({
+      total: sql<number>`coalesce(sum(${schema.inventorySnapshots.qty}), 0)::bigint`,
+    })
     .from(schema.inventorySnapshots)
     .innerJoin(
       schema.warehouses,
@@ -116,5 +143,5 @@ export async function getAvailableStock(
         eq(schema.warehouses.includeInAvailable, true),
       ),
     );
-  return rows[0]?.total ?? 0;
+  return Number(rows[0]?.total ?? 0);
 }

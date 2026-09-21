@@ -6,9 +6,11 @@
 
 저장 전 서버 측 검증 함수 3종 — 위반 시 `Error` throw.
 
-- `validateFactoryInput` — 코드 영문·숫자, 이름 필수, `contactEmail` 형식, `advanceRatio` 0~1(공장별 선금 비율), `advanceDays` 0 이상 정수(선금일).
-- `validateWarehouseInput` — 코드 영문·숫자, 이름 필수, `includeInAvailable` boolean.
-- `validateItemInput` — sku·이름·factoryId 필수, `coefficient`(가산지수) 양수, `minOrderQty`·`orderUnit` 1 이상 정수, **`minOrderQty % orderUnit === 0`**(판정 수량이 항상 발주단위 정수배가 되도록 기준정보 단계에서 보장), `unitCost` 0 이상.
+- `validateFactoryInput` — 코드 영문·숫자, 이름 필수(공백·비문자열 거부), `contactEmail` 형식, `advanceRatio` 0~1 유한수(공장별 선금 비율), `advanceDays` 0 이상 int4 정수(선금일).
+- `validateWarehouseInput` — 코드 영문·숫자, 이름 필수, `includeInAvailable` strict boolean.
+- `validateItemInput` — sku·이름 필수, `factoryId` UUID 형식, `coefficient`(가산지수) 양의 유한수, `minOrderQty`·`orderUnit` 1 이상 int4 정수, **`minOrderQty >= orderUnit`이며 `minOrderQty % orderUnit === 0`**(판정 수량이 항상 발주단위 정수배가 되도록 기준정보 단계에서 보장), `unitCost` 0 이상 유한수.
+
+정수 필드는 PostgreSQL int4 상한(2,147,483,647)까지 검증한다.
 
 ## 가용재고 합산
 
@@ -22,7 +24,7 @@
 - 창고 2개 — `WH01`(가용 포함), `WH02`(반품·불량, 가용 제외): 포함 기준 시연용.
 - 사용자 3명 — `order_manager`/`sales`/`cost_admin` 역할별.
 - 품목 12개 — F001 6종·F002 6종, 가산지수 0.8~1.5, MOQ/발주단위 다양화. 품목 입력은 `validateItemInput`을 통과해야 저장된다.
-- 기준일(실행일) 재고 스냅샷 — 데모 품목만, 가용 창고에 0~400 난수·제외 창고에 소량.
+- 기준일(실행일, 로컬 날짜) 재고 스냅샷 — 데모 품목·WH01/WH02만 대상. 수량은 결정론적 공식(`(idx+1)*37 % 400` 등)이며 **충돌 시 기존값 보존**(`onConflictDoNothing`) — 재실행해도 판정 입력이 달라지지 않는다.
 
 ## 설계 결정
 

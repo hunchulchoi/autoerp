@@ -6,6 +6,7 @@
  */
 import postgres from "postgres";
 import { drizzle } from "drizzle-orm/postgres-js";
+import { inArray } from "drizzle-orm";
 import * as schema from "../db/schema";
 import {
   validateFactoryInput,
@@ -143,53 +144,36 @@ async function main() {
   }
   console.log("items upserted:", itemRows.length);
 
-  // 기준일 재고 스냅샷 — 데모 품목에만 (가용 창고 + 제외 창고 비교용)
-  const demoSkus = new Set(ITEMS.map(([sku]) => sku));
-  const itemDbRows = (await db.select().from(schema.items)).filter((i) =>
-    demoSkus.has(i.sku),
-  );
-  const wh = await db.select().from(schema.warehouses);
-  const whIn = wh.find((w) => w.includeInAvailable)!;
-  const whOut = wh.find((w) => !w.includeInAvailable)!;
-  const baseDate = new Date().toISOString().slice(0, 10);
+  // 기준일 재고 스냅샷 — 데모 품목·데모 창고(WH01/WH02)에만.
+  // 결정론적 수량 + 충돌 시 기존값 보존: 재실행해도 판정 입력이 달라지지 않는다.
+  const demoSkus = ITEMS.map(([sku]) => sku);
+  const itemDbRows = await db
+    .select()
+    .from(schema.items)
+    .where(inArray(schema.items.sku, demoSkus));
+  const wh = await db
+    .select()
+    .from(schema.warehouses)
+    .where(inArray(schema.warehouses.code, ["WH01", "WH02"]));
+  const whIn = wh.find((w) => w.code === "WH01")!;
+  const whOut = wh.find((w) => w.code === "WH02")!;
+  const baseDate = new Date().toLocaleDateString("sv"); // 로컬(KST) 기준일
   let snapCount = 0;
-  for (const item of itemDbRows) {
-    const inQty = Math.floor(Math.random() * 400);
-    await db
-      .insert(schema.inventorySnapshots)
-      .values({
-        itemId: item.id,
-        warehouseId: whIn.id,
-        baseDate,
-        qty: inQty,
-      })
-      .onConflictDoUpdate({
-        target: [
-          schema.inventorySnapshots.itemId,
-          schema.inventorySnapshots.warehouseId,
-          schema.inventorySnapshots.baseDate,
-        ],
-        set: { qty: inQty },
-      });
-    await db
-      .insert(schema.inventorySnapshots)
-      .values({
-        itemId: item.id,
-        warehouseId: whOut.id,
-        baseDate,
-        qty: Math.floor(Math.random() * 50),
-      })
-      .onConflictDoUpdate({
-        target: [
-          schema.inventorySnapshots.itemId,
-          schema.inventorySnapshots.warehouseId,
-          schema.inventorySnapshots.baseDate,
-        ],
-        set: { qty: 50 },
-      });
-    snapCount += 2;
+  for (const [idx, item] of itemDbRows.entries()) {
+    const inQty = ((idx + 1) * 37) % 400; // 결정론적 0~399
+    const outQty = 10 + ((idx * 7) % 40); // 결정론적 10~49
+    for (const [whId, qty] of [
+      [whIn.id, inQty],
+      [whOut.id, outQty],
+    ] as const) {
+      await db
+        .insert(schema.inventorySnapshots)
+        .values({ itemId: item.id, warehouseId: whId, baseDate, qty })
+        .onConflictDoNothing();
+      snapCount += 1;
+    }
   }
-  console.log(`inventory snapshots upserted: ${snapCount} (baseDate=${baseDate})`);
+  console.log(`inventory snapshots seeded: ${snapCount} (baseDate=${baseDate})`);
   console.log("=== 완료 ===");
 }
 
