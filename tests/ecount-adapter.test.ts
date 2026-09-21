@@ -1,0 +1,195 @@
+import { describe, expect, it } from "vitest";
+import type { Db } from "../db";
+import { EcountAdapter, SessionExpiredError } from "../lib/ecount";
+import { ExternalHttpError } from "../lib/retry";
+
+type FetchCall = { url: string; init?: RequestInit };
+
+function fakeDb(recorded: Record<string, unknown>[] = []) {
+  return {
+    insert: () => ({
+      values: async (v: Record<string, unknown>) => {
+        recorded.push(v);
+      },
+    }),
+    recorded,
+  } as unknown as Db & { recorded: Record<string, unknown>[] };
+}
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+function makeAdapter(
+  handler: (call: FetchCall) => Response | Promise<Response>,
+  recorded?: Record<string, unknown>[],
+) {
+  const calls: FetchCall[] = [];
+  const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
+    const call = { url: String(url), init };
+    calls.push(call);
+    return handler(call);
+  };
+  const adapter = new EcountAdapter(
+    {
+      baseUrl: "http://mock.test/mock/ecount",
+      companyId: "123456",
+      userId: "tester",
+      apiKey: "mock-key",
+      fetchImpl: fetchImpl as typeof fetch,
+      sessionTtlMs: 60_000,
+      retry: { maxAttempts: 1 },
+    },
+    fakeDb(recorded) as Db,
+  );
+  return { adapter, calls };
+}
+
+const authHandler = (sessionId = "SES-1") => (call: FetchCall) => {
+  if (call.url.endsWith("/auth/zone")) return jsonResponse({ Data: { ZONE: "AA" } });
+  if (call.url.endsWith("/auth/login"))
+    return jsonResponse({ Data: { SESSION_ID: sessionId, ZONE: "AA" } });
+  return jsonResponse({ error: "unexpected" }, 404);
+};
+
+describe("EcountAdapter 인증·세션", () => {
+  it("login: zone 조회 후 login으로 세션 확보", async () => {
+    const { adapter, calls } = makeAdapter(authHandler());
+    const session = await adapter.login();
+    expect(session).toBe("SES-1");
+    expect(calls.map((c) => c.url)).toEqual([
+      "http://mock.test/mock/ecount/auth/zone",
+      "http://mock.test/mock/ecount/auth/login",
+    ]);
+  });
+
+  it("세션은 TTL 안에서 캐시되고 요청에 session 파라미터가 붙는다", async () => {
+    const { adapter, calls } = makeAdapter((call) => {
+      if (call.url.includes("/auth/")) return authHandler()(call);
+      if (call.url.includes("/items")) return jsonResponse({ Data: [] });
+      return jsonResponse({}, 404);
+    });
+    await adapter.get("/items?x=1", { operation: "items.list", correlationId: "c1" });
+    await adapter.get("/items?x=2", { operation: "items.list", correlationId: "c2" });
+    // zone+login 1회, items 2회
+    expect(calls.filter((c) => c.url.includes("/auth/"))).toHaveLength(2);
+    expect(calls.filter((c) => c.url.includes("/items"))).toHaveLength(2);
+    expect(calls[2].url).toContain("session_id=SES-1");
+  });
+
+  it("동시 요청은 로그인을 한 번만 한다", async () => {
+    const { adapter, calls } = makeAdapter((call) => {
+      if (call.url.includes("/auth/")) return authHandler()(call);
+      return jsonResponse({ ok: true });
+    });
+    await Promise.all([
+      adapter.get("/items", { operation: "items.list", correlationId: "c1" }),
+      adapter.get("/items", { operation: "items.list", correlationId: "c2" }),
+    ]);
+    expect(calls.filter((c) => c.url.includes("/auth/login"))).toHaveLength(1);
+  });
+
+  it("세션 만료 응답(401) 시 재로그인 후 1회 재시도", async () => {
+    let seq = 0;
+    const { adapter, calls } = makeAdapter((call) => {
+      if (call.url.endsWith("/auth/zone")) return jsonResponse({ Data: { ZONE: "AA" } });
+      if (call.url.endsWith("/auth/login"))
+        return jsonResponse({ Data: { SESSION_ID: `SES-${++seq}`, ZONE: "AA" } });
+      // 첫 세션은 만료된 것으로 간주
+      if (call.url.includes("session_id=SES-1")) return jsonResponse({ error: "expired" }, 401);
+      return jsonResponse({ ok: true });
+    });
+    const res = await adapter.get("/items", { operation: "items.list", correlationId: "c1" });
+    expect(res).toEqual({ ok: true });
+    // 재로그인 후 새 세션으로 재시도
+    const lastItems = calls.filter((c) => c.url.includes("/items")).at(-1)!;
+    expect(lastItems.url).toContain("session_id=SES-2");
+    expect(calls.filter((c) => c.url.includes("/auth/login"))).toHaveLength(2);
+  });
+
+  it("본문의 SESSION_EXPIRED 오류도 재로그인 트리거", async () => {
+    let expired = true;
+    const { adapter } = makeAdapter((call) => {
+      if (call.url.includes("/auth/")) return authHandler("SES-2")(call);
+      if (expired) {
+        expired = false;
+        return jsonResponse({ error: { code: "SESSION_EXPIRED" } });
+      }
+      return jsonResponse({ Data: [] });
+    });
+    const res = await adapter.get("/items", { operation: "items.list", correlationId: "c1" });
+    expect(res).toEqual({ Data: [] });
+  });
+
+  it("재로그인 후에도 세션 만료면 실패 (무한 재인증 없음)", async () => {
+    const { adapter } = makeAdapter((call) => {
+      if (call.url.includes("/auth/")) return authHandler()(call);
+      return jsonResponse({ error: "expired" }, 401);
+    });
+    await expect(
+      adapter.get("/items", { operation: "items.list", correlationId: "c1" }),
+    ).rejects.toThrow(SessionExpiredError);
+  });
+
+  it("로그인 실패는 재시도 없이 auth 오류로 전파", async () => {
+    const { adapter, calls } = makeAdapter((call) => {
+      if (call.url.endsWith("/auth/zone")) return jsonResponse({ Data: { ZONE: "AA" } });
+      return jsonResponse({ error: "bad credentials" }, 401);
+    });
+    await expect(adapter.login()).rejects.toThrow(ExternalHttpError);
+    expect(calls.filter((c) => c.url.includes("/auth/login"))).toHaveLength(1);
+  });
+});
+
+describe("EcountAdapter 호출 제한·기록", () => {
+  it("429는 Retry-After를 파싱해 ExternalHttpError로 던진다", async () => {
+    const { adapter } = makeAdapter((call) => {
+      if (call.url.includes("/auth/")) return authHandler()(call);
+      return jsonResponse({ error: "rate limited" }, 429, { "retry-after": "5" });
+    });
+    try {
+      await adapter.get("/items", { operation: "items.list", correlationId: "c1" });
+      expect.unreachable();
+    } catch (e) {
+      expect(e).toBeInstanceOf(ExternalHttpError);
+      expect((e as ExternalHttpError).status).toBe(429);
+      expect((e as ExternalHttpError).retryAfterMs).toBe(5000);
+    }
+  });
+
+  it("모든 호출이 external_calls에 provider=ecount로 기록된다", async () => {
+    const recorded: Record<string, unknown>[] = [];
+    const { adapter } = makeAdapter((call) => {
+      if (call.url.includes("/auth/")) return authHandler()(call);
+      return jsonResponse({ Data: [{ ITEM_CD: "A1" }] });
+    }, recorded);
+    await adapter.get("/items", {
+      operation: "items.list",
+      correlationId: "corr-1",
+      idempotencyKey: "idem-1",
+    });
+    const ops = recorded.map((r) => r.operation);
+    expect(ops).toContain("auth.zone");
+    expect(ops).toContain("auth.login");
+    expect(ops).toContain("items.list");
+    expect(recorded.every((r) => r.provider === "ecount")).toBe(true);
+    // 세션 키가 요약에 평문으로 남지 않는다
+    expect(JSON.stringify(recorded)).not.toContain("SES-1");
+  });
+
+  it("실패한 업무 호출도 기록된다", async () => {
+    const recorded: Record<string, unknown>[] = [];
+    const { adapter } = makeAdapter((call) => {
+      if (call.url.includes("/auth/")) return authHandler()(call);
+      return jsonResponse({ error: "boom" }, 500);
+    }, recorded);
+    await expect(
+      adapter.get("/items", { operation: "items.list", correlationId: "c9" }),
+    ).rejects.toThrow(ExternalHttpError);
+    const failRec = recorded.find((r) => r.operation === "items.list");
+    expect(failRec?.result).toBe("http_5xx");
+  });
+});
