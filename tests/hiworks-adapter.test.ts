@@ -131,6 +131,18 @@ describe("HiworksAdapter 기안 문서", () => {
     }
   });
 
+  it("approval_key가 빈 문자열이어도 계약 위반으로 실패한다", async () => {
+    const { adapter } = makeAdapter(() =>
+      jsonResponse({ approval_key: "", approval_id: "A", login_url: "http://x" }),
+    );
+    await expect(
+      adapter.draftDocument(draftInput, {
+        operation: "approval.draft",
+        correlationId: "c1",
+      }),
+    ).rejects.toThrow(ExternalHttpError);
+  });
+
   it("invalid-token(401)은 재시도·토큰 재발급 없이 auth_error로 기록된다", async () => {
     const recorded: Record<string, unknown>[] = [];
     const { adapter, calls } = makeAdapter(
@@ -144,6 +156,24 @@ describe("HiworksAdapter 기안 문서", () => {
       }),
     ).rejects.toThrow(ExternalHttpError);
     // 재시도 없음 — 호출 1회
+    expect(calls).toHaveLength(1);
+    expect(recorded.find((r) => r.operation === "approval.draft")?.result).toBe(
+      "auth_error",
+    );
+  });
+
+  it("403도 auth_error로 분류하고 재시도하지 않는다", async () => {
+    const recorded: Record<string, unknown>[] = [];
+    const { adapter, calls } = makeAdapter(
+      () => jsonResponse({ error: "forbidden" }, 403),
+      { recorded, retry: { maxAttempts: 3, sleep: async () => {} } },
+    );
+    await expect(
+      adapter.draftDocument(draftInput, {
+        operation: "approval.draft",
+        correlationId: "c1",
+      }),
+    ).rejects.toThrow(ExternalHttpError);
     expect(calls).toHaveLength(1);
     expect(recorded.find((r) => r.operation === "approval.draft")?.result).toBe(
       "auth_error",
@@ -172,6 +202,46 @@ describe("HiworksAdapter 기안 문서", () => {
     expect(res.approvalId).toBe("AID-1");
     const recs = recorded.filter((r) => r.operation === "approval.draft");
     expect(recs.map((r) => r.result)).toEqual(["http_4xx", "success"]);
+  });
+
+  it("비멱등 기안 POST는 5xx·네트워크 오류를 자동 재시도하지 않는다 (이중 기안 방지)", async () => {
+    let calls5xx = 0;
+    const a1 = makeAdapter(() => {
+      calls5xx++;
+      return jsonResponse({ error: "boom" }, 500);
+    }, { retry: { maxAttempts: 3, sleep: async () => {} } });
+    await expect(
+      a1.adapter.draftDocument(draftInput, {
+        operation: "approval.draft",
+        correlationId: "c1",
+      }),
+    ).rejects.toThrow(ExternalHttpError);
+    expect(calls5xx).toBe(1); // 서버가 만들었을 수 있어 재전송 금지
+
+    let callsNet = 0;
+    const a2 = makeAdapter(() => {
+      callsNet++;
+      throw new TypeError("fetch failed");
+    }, { retry: { maxAttempts: 3, sleep: async () => {} } });
+    await expect(
+      a2.adapter.draftDocument(draftInput, {
+        operation: "approval.draft",
+        correlationId: "c1",
+      }),
+    ).rejects.toThrow(TypeError);
+    expect(callsNet).toBe(1);
+  });
+
+  it("idempotencyKey가 있으면 요청 본문에 idempotency_key로 실어 보낸다", async () => {
+    const { adapter, calls } = makeAdapter(() => jsonResponse(DRAFT_OK));
+    await adapter.draftDocument(draftInput, {
+      operation: "approval.draft",
+      correlationId: "c1",
+      idempotencyKey: "draft-abc",
+    });
+    expect(JSON.parse(String(calls[0].init?.body)).idempotency_key).toBe(
+      "draft-abc",
+    );
   });
 
   it("getDocument: GET /approval/documents/{id}로 상태를 조회한다", async () => {

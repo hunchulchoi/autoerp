@@ -13,7 +13,7 @@
  *   기안을 그대로 돌려받아 하이웍스 문서가 이중 생성되지 않는다.
  */
 import { createHmac, randomUUID, timingSafeEqual } from "crypto";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import type { ApprovalDocType } from "../db/schema";
 import {
@@ -62,11 +62,10 @@ export function buildApprovalState(
 
 export type VerifyStateResult =
   | { valid: true; payload: SignedApprovalState }
-  | {
-      valid: false;
-      reason: "malformed" | "hmac_mismatch" | "expired";
-      payload?: SignedApprovalState;
-    };
+  // 서명이 맞지만 만료된 경우만 payload를 돌려준다(내용은 진짜).
+  // hmac_mismatch/malformed의 payload는 위변조됐을 수 있어 노출하지 않는다.
+  | { valid: false; reason: "malformed" | "hmac_mismatch" }
+  | { valid: false; reason: "expired"; payload: SignedApprovalState };
 
 /**
  * 콜백 state 검증 — HMAC 일치·만료를 확인한다.
@@ -100,7 +99,7 @@ export function verifyApprovalState(
   const a = Buffer.from(expect, "utf8");
   const b = Buffer.from(p.hmac, "utf8");
   if (a.length !== b.length || !timingSafeEqual(a, b)) {
-    return { valid: false, reason: "hmac_mismatch", payload: p as SignedApprovalState };
+    return { valid: false, reason: "hmac_mismatch" };
   }
   const exp = Date.parse(p.expiresAt);
   if (Number.isNaN(exp)) return { valid: false, reason: "malformed" };
@@ -159,7 +158,7 @@ export function buildApprovalDocument(
   ];
   if (docType === "order") {
     return {
-      subject: `[발주 품의] ${order.orderNo} — ${factory.name}`,
+      subject: `[발주 품의] ${order.orderNo ?? "-"} — ${factory.name}`,
       contents: [
         ...header,
         `납기요청일: ${order.deliveryDate ?? "-"}`,
@@ -178,7 +177,7 @@ export function buildApprovalDocument(
   }
   if (docType === "pi_seal") {
     return {
-      subject: `[PI 명판 날인] ${order.orderNo} — ${factory.name}`,
+      subject: `[PI 명판 날인] ${order.orderNo ?? "-"} — ${factory.name}`,
       contents: [
         ...header,
         `ERP 전표: ${order.slipNo ?? "-"}`,
@@ -189,7 +188,7 @@ export function buildApprovalDocument(
     };
   }
   return {
-    subject: `[선금 지급 요청] ${order.orderNo} — ${factory.name}`,
+    subject: `[선금 지급 요청] ${order.orderNo ?? "-"} — ${factory.name}`,
     contents: [
       ...header,
       `선금 요청액: ${fmt(order.advanceAmount)} ${order.currency ?? ""}`.trim(),
@@ -269,6 +268,12 @@ export async function draftApproval(
   actorId?: string,
 ): Promise<DraftApprovalResult> {
   const def = DOC_DEFS[docType];
+  if (!opts.stateSecret?.trim()) {
+    throw new Error("stateSecret is required — 빈 비밀키로는 state를 서명하지 않는다");
+  }
+  if (!opts.formIds[docType]) {
+    throw new Error(`form id not configured for ${docType}`);
+  }
   let pastChecks = false;
   try {
     return await db.transaction(async (tx) => {
@@ -296,8 +301,23 @@ export async function draftApproval(
         .limit(1)
         .then((r) => r[0]);
 
-      // 이미 기안된 문서가 있으면 새로 만들지 않고 같은 팝업을 돌려준다
-      if (latest?.approvalId && latest.popupUrl) {
+      // 진행 중이고 state가 아직 유효한 기안이 있으면 새로 만들지 않고 같은
+      // 팝업을 돌려준다. rejected/canceled/deleted 문서는 재기안 대상이고,
+      // state가 만료된 기안은 상신돼도 콜백이 expired로 거부되므로 재기안한다
+      if (
+        latest?.approvalId &&
+        latest.popupUrl &&
+        (latest.status === "drafted" || latest.status === "in_progress") &&
+        latest.stateExpiresAt &&
+        latest.stateExpiresAt > new Date()
+      ) {
+        // 기안이 남아 있는데 이전 실패 표시만 남은 건은 정리한다
+        if (order.failedStep === def.step) {
+          await tx
+            .update(schema.purchaseOrders)
+            .set({ failedStep: null, lastError: null, updatedAt: new Date() })
+            .where(eq(schema.purchaseOrders.id, orderId));
+        }
         return {
           attemptId: latest.id,
           approvalId: latest.approvalId,
@@ -309,6 +329,10 @@ export async function draftApproval(
 
       if (!def.allowedFrom.includes(order.status)) {
         throw new InvalidTransitionError(order.status, def.target);
+      }
+      if (!order.orderNo) {
+        // PDF_READY 이후에는 확인 시점에 채번되지만 방어한다
+        throw new Error("발주번호가 없는 건은 기안할 수 없다");
       }
       pastChecks = true;
 
@@ -328,7 +352,8 @@ export async function draftApproval(
         })
         .from(schema.orderLines)
         .innerJoin(schema.items, eq(schema.orderLines.itemId, schema.items.id))
-        .where(eq(schema.orderLines.orderId, orderId));
+        .where(eq(schema.orderLines.orderId, orderId))
+        .orderBy(asc(schema.orderLines.createdAt), asc(schema.orderLines.id));
 
       const doc = buildApprovalDocument(docType, { order, factory, lines });
 
@@ -356,7 +381,9 @@ export async function draftApproval(
           const buf = await storage.get(file.s3Key);
           files.push({
             name: file.fileName,
-            contentType: "application/octet-stream",
+            contentType: file.fileName.toLowerCase().endsWith(".pdf")
+              ? "application/pdf"
+              : "application/octet-stream",
             base64: buf.toString("base64"),
           });
         }
@@ -394,7 +421,8 @@ export async function draftApproval(
         {
           operation: `approval.draft.${docType}`,
           correlationId: `draft-${attempt.id}`,
-          idempotencyKey: `approval-draft-${attempt.id}`,
+          // 재시도 간에도 같은 키 — 서버가 중복 제거를 지원하면 재기안이 안전하다
+          idempotencyKey: `approval-draft-${orderId}-${docType}-${attemptNo}`,
           orderId,
         },
       );
@@ -452,18 +480,38 @@ export async function draftApproval(
     // 검증 이후(데이터 준비·하이웍스 호출) 실패는 실패 단계를 보존한다.
     if (!pastChecks) throw e;
     const message = e instanceof Error ? e.message : String(e);
-    // 늦은 실패 기록 — 다른 흐름이 상태를 옮긴 건은 건드리지 않는다
-    const marked = await db
-      .update(schema.purchaseOrders)
-      .set({ failedStep: def.step, lastError: message, updatedAt: new Date() })
+    // 늦은 실패 기록 — 이미 유효한 기안이 있으면(다른 흐름이 성공시킨 건)
+    // 실패 표시를 찍지 않는다
+    const active = await db
+      .select({ approvalId: schema.approvalAttempts.approvalId })
+      .from(schema.approvalAttempts)
       .where(
         and(
-          eq(schema.purchaseOrders.id, orderId),
-          // 허용 상태일 때만 실패 표시 — 이미 진행된 건을 덮지 않는다
-          inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
+          eq(schema.approvalAttempts.orderId, orderId),
+          eq(schema.approvalAttempts.docType, docType),
+          inArray(schema.approvalAttempts.status, ["drafted", "in_progress"]),
         ),
       )
-      .returning({ id: schema.purchaseOrders.id });
+      .orderBy(desc(schema.approvalAttempts.attemptNo))
+      .limit(1)
+      .then((r) => r[0]);
+    const marked = active?.approvalId
+      ? []
+      : await db
+          .update(schema.purchaseOrders)
+          .set({
+            failedStep: def.step,
+            lastError: message,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(schema.purchaseOrders.id, orderId),
+              // 허용 상태일 때만 실패 표시 — 이미 진행된 건을 덮지 않는다
+              inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
+            ),
+          )
+          .returning({ id: schema.purchaseOrders.id });
     if (marked.length > 0) {
       await recordAudit(db, {
         orderId,

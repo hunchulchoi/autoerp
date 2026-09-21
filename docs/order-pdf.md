@@ -79,7 +79,8 @@ PDF 1종을 생성해 발주 건에 연결하고, 건별 파일 이력을 남긴
 - `renderOrderPdf`: 유효한 PDF 바이너리, 60행 다중 페이지 분할, 긴 품목명·
   긴 코드·큰 금액 줄바꿈. 비압축 스트림의 Tm 좌표를 파싱해 행 겹침 없음·
   행 시작 y 단조 이동·정보/조건 x=50·새 페이지 상단 헤더 반복을 검증한다.
-- `createLocalFileStorage`: 로컬 디렉터리 쓰기.
+- `createLocalFileStorage`: 로컬 디렉터리 쓰기/읽기(`put`/`get`).
+  키에 `..`가 있어도 루트 밖으로 나가지 못하게 경로 탐색을 차단한다.
 - `generateOrderPdf`(실DB): ERP_VERIFIED→PDF_READY+파일+감사, 잘못된 상태
   거부, 멱등 재호출, 저장 실패·데이터 준비 실패·부분 쓰기 실패 시
   PDF_GENERATE 보존+`pdf.failed`, 재실행 성공+`step.retried`, 지연 쓰기

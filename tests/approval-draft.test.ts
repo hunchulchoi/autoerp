@@ -45,7 +45,7 @@ describe("결재 state payload", () => {
     );
     const v = verifyApprovalState(state, SECRET, new Date("2029-01-01"));
     expect(v.valid).toBe(true);
-    expect(v.payload?.orderId).toBe("o1");
+    if (v.valid) expect(v.payload.orderId).toBe("o1");
   });
 
   it("verify: 위변조(hmac 불일치)는 거부한다", () => {
@@ -296,7 +296,8 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     // state payload — hmac·nonce·만료 유효
     const st = verifyApprovalState(body.state, SECRET);
     expect(st.valid).toBe(true);
-    expect(st.payload?.orderId).toBe(o.id);
+    if (!st.valid) expect.unreachable();
+    expect(st.payload.orderId).toBe(o.id);
 
     // DB 상태
     const [order] = await db
@@ -316,15 +317,17 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(att.popupUrl).toBe("http://mock.test/popup");
     expect(att.status).toBe("drafted");
     // state의 attemptId·nonce가 기안 행과 일치
-    expect(st.payload?.attemptId).toBe(att.id);
-    expect(st.payload?.nonce).toBe(att.stateNonce);
+    expect(st.payload.attemptId).toBe(att.id);
+    expect(st.payload.nonce).toBe(att.stateNonce);
     expect(s3Key).toContain(o.id);
 
     const audits = await db
       .select()
       .from(schema.auditLogs)
       .where(eq(schema.auditLogs.orderId, o.id));
-    expect(audits.map((a) => a.action)).toContain("approval.drafted");
+    const drafted = audits.find((a) => a.action === "approval.drafted");
+    expect(drafted).toBeTruthy();
+    expect(drafted?.actorId).toBe(ids.user);
   });
 
   it("멱등: 기안이 이미 있으면 재호출해도 새 문서를 만들지 않는다", async () => {
@@ -338,6 +341,55 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(second.attemptId).toBe(first.attemptId);
     expect(second.popupUrl).toBe(first.popupUrl);
     expect(calls).toHaveLength(1); // POST 한 번뿐
+  });
+
+  it("종결된 문서(deleted/canceled/rejected)는 재사용하지 않고 새로 기안한다", async () => {
+    const o = await makeOrder("APPROVAL_DRAFTED"); // 취소·삭제 후 재기안 대기
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // 이전 기안이 삭제된 상태로 남아 있다
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "order",
+      attemptNo: 1,
+      approvalId: "AID-DEAD",
+      approvalKey: "K",
+      popupUrl: "http://mock.test/old",
+      status: "deleted",
+    });
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    expect(calls).toHaveLength(1); // 새 문서를 만든다
+    expect(res.approvalId).not.toBe("AID-DEAD");
+    const atts = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(atts).toHaveLength(2);
+    expect(atts.find((a) => a.id === res.attemptId)?.attemptNo).toBe(2);
+  });
+
+  it("state가 만료된 기안은 재사용하지 않고 새로 기안한다", async () => {
+    const o = await makeOrder("APPROVAL_DRAFTED");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "order",
+      attemptNo: 1,
+      approvalId: "AID-OLD",
+      approvalKey: "K",
+      popupUrl: "http://mock.test/old",
+      status: "drafted",
+      stateNonce: "old-nonce",
+      stateExpiresAt: new Date(Date.now() - 1000), // 이미 만료
+    });
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    expect(calls).toHaveLength(1); // 만료 기안은 새로 기안
+    expect(res.approvalId).not.toBe("AID-OLD");
   });
 
   it("pi_seal: PI_RECEIVED → SEAL_DRAFTED", async () => {
@@ -407,7 +459,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(audits.map((a) => a.action)).toContain("approval.draft_failed");
   });
 
-  it("하이웍스 POST 실패 → failedStep 보존·상태 유지·draft_failed 감사, 재시도는 새 attemptNo", async () => {
+  it("하이웍스 POST 실패 → failedStep 보존·상태 유지·draft_failed 감사, 재시도 성공", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
     await attachPdf(o.id);
@@ -436,7 +488,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       .where(eq(schema.auditLogs.orderId, o.id));
     expect(audits.map((a) => a.action)).toContain("approval.draft_failed");
 
-    // 재시도 — 성공, attemptNo 증가, step.retried 감사
+    // 재시도 — 성공, step.retried 감사 (실패 시도는 롤백돼 attemptNo를 소비하지 않는다)
     const okCalls: FetchCall[] = [];
     const okHiworks = makeHiworks(okHandler, okCalls);
     const res = await draftApproval(db, storage, okHiworks, o.id, "order", opts);
@@ -494,5 +546,13 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(calls.length).toBeGreaterThan(0);
     expect(calls.every((c) => c.provider === "hiworks")).toBe(true);
     expect(calls[0].externalId).toMatch(/^AID-/);
+    // state 서명값·첨부 base64는 요약에 남지 않는다
+    const summary = JSON.stringify(calls.map((c) => c.requestSummary));
+    expect(summary).not.toContain("hmac");
+    expect(summary).not.toContain("base64");
+    // "%PDF-fake"의 base64 원문이 요약에 없다
+    expect(summary).not.toContain(
+      Buffer.from("%PDF-fake").toString("base64"),
+    );
   });
 });

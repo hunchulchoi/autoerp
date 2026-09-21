@@ -331,6 +331,21 @@ describe("createLocalFileStorage", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("get/put 모두 루트 밖 경로(..)를 거부한다", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pdf-store-"));
+    try {
+      const storage = createLocalFileStorage(dir);
+      await expect(storage.get("../escape.txt")).rejects.toThrow(
+        "invalid storage key",
+      );
+      await expect(
+        storage.put("../escape.txt", Buffer.from("x")),
+      ).rejects.toThrow("invalid storage key");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {

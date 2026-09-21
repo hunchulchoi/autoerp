@@ -9,7 +9,7 @@
  */
 import { mkdirSync } from "fs";
 import { readFile, writeFile } from "fs/promises";
-import { dirname, join } from "path";
+import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { randomUUID } from "crypto";
 import PDFDocument from "pdfkit";
@@ -252,15 +252,24 @@ export interface FileStorage {
 }
 
 export function createLocalFileStorage(rootDir: string): FileStorage {
+  const root = resolve(rootDir);
+  // key에 ../가 있어도 루트 밖으로 나가지 못하게 한다
+  const safePath = (key: string) => {
+    const p = resolve(root, key);
+    if (p !== root && !p.startsWith(root + "/")) {
+      throw new Error(`invalid storage key: ${key}`);
+    }
+    return p;
+  };
   return {
     async put(key, body) {
-      const path = join(rootDir, key);
+      const path = safePath(key);
       mkdirSync(dirname(path), { recursive: true });
       await writeFile(path, body);
       return key;
     },
     async get(key) {
-      return readFile(join(rootDir, key));
+      return readFile(safePath(key));
     },
   };
 }

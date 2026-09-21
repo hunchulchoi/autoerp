@@ -93,6 +93,11 @@ export interface RetryOptions {
   jitter?: () => number;
   /** 각 시도 실패 시 호출 (attempt는 1부터). 오류를 던져도 무시된다 */
   onAttemptFailed?: (attempt: number, error: unknown) => void | Promise<void>;
+  /**
+   * 추가 재시도 조건 — false를 반환하면 isRetryable과 무관하게 즉시 실패.
+   * 비멱등 POST의 모호한 실패(5xx·타임아웃) 재전송을 막을 때 사용한다.
+   */
+  onlyRetryIf?: (error: unknown) => boolean;
 }
 
 export async function withRetry<T>(
@@ -107,6 +112,7 @@ export async function withRetry<T>(
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
     jitter = Math.random,
     onAttemptFailed,
+    onlyRetryIf,
   } = opts;
 
   for (let attempt = 1; ; attempt++) {
@@ -118,7 +124,12 @@ export async function withRetry<T>(
       } catch {
         // 관측 훅 실패가 원본 오류·재시도 판단을 덮지 않도록 삼킨다
       }
-      if (attempt >= maxAttempts || !isRetryable(e)) throw e;
+      if (
+        attempt >= maxAttempts ||
+        !isRetryable(e) ||
+        (onlyRetryIf && !onlyRetryIf(e))
+      )
+        throw e;
       const retryAfterMs =
         e instanceof ExternalHttpError ? e.retryAfterMs : undefined;
       // 서버 지시 대기가 상한을 넘으면 재시도하지 않는다 — 일찍 재시도해

@@ -23,6 +23,11 @@ export interface HiworksConfig {
   fetchImpl?: typeof fetch;
   /** 외부 호출 재시도 정책 (기본 withRetry 기본값) */
   retry?: RetryOptions;
+  /**
+   * 개별 HTTP 호출 타임아웃 — 기안은 DB 트랜잭션·잠금 안에서 호출되므로
+   * 무한 대기하면 커넥션 풀을 묶는다. 기본 15초.
+   */
+  fetchTimeoutMs?: number;
 }
 
 export interface HiworksFile {
@@ -54,6 +59,7 @@ export interface HiworksDraftResult {
 export class HiworksAdapter {
   private readonly fetchImpl: typeof fetch;
   private readonly baseUrl: string;
+  private readonly fetchTimeoutMs: number;
 
   constructor(
     private cfg: HiworksConfig,
@@ -61,6 +67,7 @@ export class HiworksAdapter {
   ) {
     this.fetchImpl = cfg.fetchImpl ?? fetch;
     this.baseUrl = cfg.baseUrl.replace(/\/+$/, "");
+    this.fetchTimeoutMs = cfg.fetchTimeoutMs ?? 15_000;
   }
 
   /** 결재 문서 기안 — POST /approval/documents */
@@ -83,6 +90,8 @@ export class HiworksAdapter {
       }));
     }
     if (input.modifyFlags) body.modify_flags = input.modifyFlags;
+    // 서버가 지원하면 중복 기안 방지에 쓸 수 있도록 멱등키도 본문에 실어 보낸다
+    if (meta.idempotencyKey) body.idempotency_key = meta.idempotencyKey;
 
     const res = await runExternalCall(
       this.db,
@@ -113,6 +122,7 @@ export class HiworksAdapter {
           typeof key !== "string" ||
           typeof id !== "string" ||
           typeof loginUrl !== "string" ||
+          !key ||
           !id ||
           !loginUrl
         ) {
@@ -126,7 +136,14 @@ export class HiworksAdapter {
         }
         return { approvalKey: key, approvalId: id, popupUrl: loginUrl };
       },
-      this.cfg.retry,
+      {
+        ...this.cfg.retry,
+        // 비멱등 기안 POST — 429(처리 전 거부)만 자동 재시도한다.
+        // 5xx·타임아웃·네트워크 오류는 서버가 문서를 만들었을 수 있어
+        // 자동 재전송 시 이중 기안 위험이 있다 — 실패 단계로 돌려보낸다.
+        onlyRetryIf: (e) =>
+          e instanceof ExternalHttpError && e.status === 429,
+      },
     );
     return res;
   }
@@ -168,6 +185,7 @@ export class HiworksAdapter {
           : {}),
       },
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+      signal: AbortSignal.timeout(this.fetchTimeoutMs),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");

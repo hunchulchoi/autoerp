@@ -18,10 +18,18 @@
 
 - `draftDocument(input, meta)` → `POST {baseUrl}/approval/documents`
   - 요청: `form_id`, `subject`, `contents`, `callback_url`, `state`,
-    `files[{name, content_type, base64}]`, 선택 `modify_flags`.
+    `files[{name, content_type, base64}]`, 선택 `modify_flags`,
+    `idempotency_key`(있을 때 — 서버가 지원하면 중복 기안 방지에 사용).
   - 응답: `approval_key`, `approval_id`, `login_url` →
     `{ approvalKey, approvalId, popupUrl }`로 매핑.
-  - 응답에 식별자·URL이 빠지면 계약 위반 — `nonRetryable` 502로 즉시 실패.
+  - 응답에 식별자·URL이 빠지면(빈 문자열 포함) 계약 위반 —
+    `nonRetryable` 502로 즉시 실패.
+  - **재시도 제한**: 기안 POST는 비멱등 — 429(처리 전 거부)만 자동 재시도하고,
+    5xx·타임아웃·네트워크 오류는 서버가 문서를 만들었을 수 있어 자동 재전송
+    하지 않는다(이중 기안 방지). 실패는 `failedStep`으로 돌려보내고,
+    담당자 재실행이 새 attempt를 만든다. `RetryOptions.onlyRetryIf`로 구현.
+- 개별 HTTP 호출은 `fetchTimeoutMs`(기본 15초)로 제한 — 기안이 DB
+  트랜잭션·advisory 잠금 안에서 호출되므로 무한 대기는 풀을 묶는다.
 - `getDocument(approvalId, meta)` → `GET /approval/documents/{id}`
   — 콜백 값과 재조회 결과를 대조하는 #12에서 사용.
 - 인증: `Authorization: Bearer`. 401/403은 `auth_error`로 분류되고 재시도·자동
@@ -34,8 +42,10 @@
 흐름(한 트랜잭션 + advisory 잠금):
 
 1. `pg_advisory_xact_lock(hashtext(orderId:docType))` — 동시 기안 직렬화.
-2. 최신 시도 행 조회 — `approvalId`가 이미 있으면 기존 기안을 멱등 반환
-   (`reused: true`, 새 문서 만들지 않음).
+2. 최신 시도 행 조회 — `approvalId`가 있고 상태가 `drafted`/`in_progress`이며
+   `stateExpiresAt`이 지나지 않았으면 기존 기안을 멱등 반환(`reused: true`).
+   잔존 `failedStep`은 이때 정리한다. 반려·취소·삭제된 문서와 **state가 만료된
+   기안**은 재기안한다(만료 state로 상신되면 콜백이 `expired`로 거부된다).
 3. 상태 확인 — 문서 종류별 허용 상태가 아니면 `InvalidTransitionError`:
 
    | docType  | 허용 상태                        | 성공 시 전이       | 실패 단계        |
@@ -56,13 +66,18 @@
 
 ### 실패·재시도
 
-- 하이웍스 호출·데이터 준비 실패: 트랜잭션 롤백(시도 행도 남지 않음) →
-  주문의 `failedStep`(종류별 *_DRAFT)·`lastError` 보존 + `approval.draft_failed`
-  감사 로그(별도 커넥션). 상태는 진입 상태 그대로.
-- 실패 표시는 허용 상태일 때만 단다 — 다른 흐름이 이미 상태를 옮긴 건은 덮지
-  않는다(늦은 실패 오표기 방지).
+- 하이웍스 호출·데이터 준비 실패: 트랜잭션 롤백(시도 행도 남지 않음 — 실패한
+  시도는 attemptNo를 소비하지 않는다) → 주문의 `failedStep`(종류별 *_DRAFT)·
+  `lastError` 보존 + `approval.draft_failed` 감사 로그(별도 커넥션).
+  상태는 진입 상태 그대로.
+- 실패 표시는 허용 상태일 때만, 그리고 유효한 기안(drafted/in_progress)이
+  없을 때만 단다 — 다른 흐름이 성공시킨 건에 늦은 실패를 찍지 않는다.
 - 재실행 시 `failedStep`이 같은 단계면 `step.retried` 감사 로그 후 재시도.
   시도 행은 새 attemptNo·nonce로 새로 발급.
+- 주의: HTTP 성공 직후 로컬 커밋이 실패하면 하이웍스에 고아 문서가 남을 수
+  있다 — 멱등키를 결정론적(`approval-draft-{orderId}-{docType}-{attemptNo}`)으로
+  본문에 실어내므로 서버가 중복 제거를 지원하면 안전하다. Mock은 중복
+  제거를 지원하지 않는다. 운영 연동 시 서버측 중복 제거를 확인한다.
 
 ### 동시성
 
@@ -71,7 +86,8 @@
 - 행 잠금(FOR UPDATE)을 쓰지 않는 이유: 기안 호출 기록(`external_calls` insert)
   이 다른 커넥션에서 `purchase_orders` FK의 FOR KEY SHARE를 요구해 데드락된다.
 - advisory 잠금은 HTTP 호출 동안 유지된다 — 데모 규모에서는 이중 기안 방지가
-  우선이며, 운영에서는 대기 시간 제한(lock_timeout)을 검토한다.
+  우선이며 `fetchTimeoutMs`가 대기 상한을 둔다. 운영에서는 lock_timeout과
+  시도 선커밋(claim)→외부 호출→확정 커밋의 2단계 구조를 검토한다.
 
 ## state payload (콜백 위변조 방지)
 
@@ -84,9 +100,12 @@
 
 `hmac = HMAC_SHA256("{orderId}.{attemptId}.{nonce}.{expiresAt}", stateSecret)`.
 
-- `buildApprovalState(payload, secret)` — 생성.
+- `buildApprovalState(payload, secret)` — 생성. 빈 비밀키는 `draftApproval`
+  진입부에서 거부한다.
 - `verifyApprovalState(state, secret, now)` — `{valid, reason?, payload?}`.
   HMAC 상수시간 비교(timingSafeEqual)·만료·형식을 검사한다.
+  `hmac_mismatch`/`malformed`일 때는 payload를 돌려주지 않는다 — 위변조된
+  값이 콜백 처리에 흘러들지 않게 한다(만료는 서명이 맞으므로 payload 허용).
 - nonce·만료는 `approval_attempts.stateNonce/stateExpiresAt`에 보관.
   콜백 처리(#12)는 여기에 더해 nonce 일회성 사용·approval_key 연결·
   문서 재조회 대조까지 검증해야 한다 — 콜백만으로 상태를 확정하지 않는다.
