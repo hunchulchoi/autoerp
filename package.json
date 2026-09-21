@@ -15,12 +15,14 @@
     "drizzle-orm": "^0.45.2",
     "minio": "^8.0.7",
     "next": "15.5.25",
+    "pdfkit": "^0.15.2",
     "postgres": "^3.4.9",
     "react": "19.1.0",
     "react-dom": "19.1.0"
   },
   "devDependencies": {
     "@types/node": "^24.13.6",
+    "@types/pdfkit": "^0.17.6",
     "@types/pg": "^8.23.1",
     "@types/react": "^19",
     "@types/react-dom": "^19",

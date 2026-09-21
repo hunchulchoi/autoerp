@@ -11,6 +11,7 @@ export const AUDIT_ACTIONS = [
   "erp.verified", // 재조회 필드 대조 통과
   "erp.verification_failed", // 재조회 불일치
   "pdf.generated", // 발주서 PDF 생성·보관
+  "pdf.failed", // 발주서 PDF 생성 실패 (재시도 가능)
   "approval.drafted", // 기안 생성 (품의/날인/선금)
   "approval.submitted", // 담당자 상신 (콜백 progress)
   "approval.completed", // 결재 승인 확정 (콜백+재조회 일치)

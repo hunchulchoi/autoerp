@@ -1,0 +1,353 @@
+/**
+ * 발주서 PDF 생성·파일 보관 (공고: 서버에서 사무용 프로그램 없이 PDF 생성,
+ * 머리글 + 발주 정보 5개 필드 + 품목표 6개 열 + 거래조건 7개 항목).
+ *
+ * - pdfkit(순수 JS) + 번들 OFL 폰트로 한글을 렌더한다 — 외부 프로그램 불필요.
+ * - 파일 내용은 ERP 검증을 통과한 요청 스냅샷(slipRequest) 기준.
+ * - 저장소는 FileStorage 포트 — 데모는 로컬 디렉터리, 운영은 S3로 교체.
+ * - 실패 시 failedStep=PDF_GENERATE를 보존하고 그 단계부터 재실행.
+ */
+import { mkdirSync } from "fs";
+import { writeFile } from "fs/promises";
+import { dirname, join } from "path";
+import { fileURLToPath } from "url";
+import PDFDocument from "pdfkit";
+import { and, asc, count, eq } from "drizzle-orm";
+import { schema, type Db } from "../db";
+import { recordAudit } from "./audit";
+
+type DbLike = Pick<Db, "select" | "update" | "insert" | "transaction">;
+
+const FONT_PATH = fileURLToPath(
+  new URL("../assets/fonts/NanumGothic.ttf", import.meta.url),
+);
+
+export interface PdfField {
+  label: string;
+  value: string;
+}
+
+export interface OrderPdfModel {
+  title: string;
+  orderNo: string;
+  /** 발주 정보 5개 필드 */
+  info: PdfField[];
+  /** 품목표 6개 열 */
+  tableColumns: string[];
+  /** 거래조건 7개 항목 */
+  terms: PdfField[];
+  lines: { sku: string; name: string; qty: number; unitCost: number; amount: number }[];
+}
+
+interface ModelOrder {
+  orderNo: string | null;
+  orderDate: string;
+  deliveryDate: string | null;
+  currency: string | null;
+  totalAmount: number | null;
+  slipNo: string | null;
+}
+
+interface ModelFactory {
+  code: string;
+  name: string;
+  contactEmail: string;
+  advanceRatio: number;
+  advanceDays: number;
+}
+
+const fmt = (n: number | null | undefined) =>
+  n == null ? "-" : n.toLocaleString("ko-KR");
+
+/** 발주서 데이터 모델 — 공고 양식(정보 5·품목표 6열·거래조건 7)을 검증한다 */
+export function buildOrderPdfModel(
+  order: ModelOrder,
+  factory: ModelFactory,
+  warehouseCode: string | null,
+  lines: OrderPdfModel["lines"],
+): OrderPdfModel {
+  if (!order.orderNo) {
+    throw new Error("발주번호가 없는 건은 발주서를 만들 수 없다 — 먼저 확인");
+  }
+  if (lines.length === 0) throw new Error("발주 라인이 없는 건은 발주서를 만들 수 없다");
+  return {
+    title: "발주서",
+    orderNo: order.orderNo,
+    info: [
+      { label: "발주번호", value: order.orderNo },
+      { label: "발주일자", value: order.orderDate },
+      { label: "공급공장", value: `${factory.name} (${factory.code})` },
+      { label: "납기요청일", value: order.deliveryDate ?? "협의" },
+      { label: "합계금액", value: `${fmt(order.totalAmount)} ${order.currency ?? ""}`.trim() },
+    ],
+    tableColumns: ["품목코드", "품명", "수량", "단가", "금액", "비고"],
+    terms: [
+      { label: "결제통화", value: order.currency ?? "KRW" },
+      { label: "선금 비율", value: `${Math.round(factory.advanceRatio * 100)}%` },
+      { label: "선금 요청", value: `PI 접수 후 ${factory.advanceDays}일 이내` },
+      { label: "납품 창고", value: warehouseCode ?? "공장 협의" },
+      { label: "대금 지급", value: "납품·검수 후 익월 말 지급" },
+      { label: "ERP 전표", value: order.slipNo ?? "-" },
+      { label: "특기사항", value: "본 발주서는 시스템 자동 생성 문서" },
+    ],
+    lines,
+  };
+}
+
+/** 모델 → PDF 바이너리 (A4, 나눔고딕 임베드) */
+export function renderOrderPdf(model: OrderPdfModel): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({ size: "A4", margin: 50 });
+    const chunks: Buffer[] = [];
+    doc.on("data", (c: Buffer) => chunks.push(c));
+    doc.on("end", () => resolve(Buffer.concat(chunks)));
+    doc.on("error", reject);
+    doc.font(FONT_PATH);
+
+    // 머리글
+    doc.fontSize(22).text(model.title, { align: "center" });
+    doc.moveDown(0.5);
+    doc.fontSize(10).text(`문서번호: ${model.orderNo}`, { align: "right" });
+    doc.moveDown();
+
+    // 발주 정보 5개 필드 (2열 그리드)
+    doc.fontSize(11).text("■ 발주 정보", { underline: true });
+    doc.moveDown(0.4);
+    doc.fontSize(10);
+    for (const f of model.info) {
+      doc.text(`${f.label}: ${f.value}`);
+    }
+    doc.moveDown();
+
+    // 품목표 6개 열
+    doc.fontSize(11).text("■ 품목 내역", { underline: true });
+    doc.moveDown(0.4);
+    const colWidths = [80, 160, 50, 70, 80, 60];
+    const row = (cells: string[], bold = false) => {
+      const y = doc.y;
+      let x = 50;
+      doc.fontSize(9);
+      cells.forEach((cell, i) => {
+        doc.text(cell, x, y, { width: colWidths[i], lineBreak: false });
+        x += colWidths[i];
+      });
+      void bold;
+      doc.moveDown(0.6);
+    };
+    row(model.tableColumns);
+    doc.moveTo(50, doc.y).lineTo(550, doc.y).stroke();
+    for (const l of model.lines) {
+      row([l.sku, l.name, String(l.qty), fmt(l.unitCost), fmt(l.amount), ""]);
+    }
+    doc.moveDown();
+
+    // 거래조건 7개 항목
+    doc.fontSize(11).text("■ 거래 조건", { underline: true });
+    doc.moveDown(0.4);
+    doc.fontSize(10);
+    for (const t of model.terms) {
+      doc.text(`${t.label}: ${t.value}`);
+    }
+    doc.end();
+  });
+}
+
+/** 파일 저장소 포트 — 데모는 로컬 디렉터리, 운영은 S3로 교체 */
+export interface FileStorage {
+  put(key: string, body: Buffer): Promise<string>;
+}
+
+export function createLocalFileStorage(rootDir: string): FileStorage {
+  return {
+    async put(key, body) {
+      const path = join(rootDir, key);
+      mkdirSync(dirname(path), { recursive: true });
+      await writeFile(path, body);
+      return key;
+    },
+  };
+}
+
+export interface GeneratePdfResult {
+  fileId: string;
+  s3Key: string;
+  fileName: string;
+}
+
+/**
+ * ERP_VERIFIED 건의 발주서 PDF를 생성·보관한다.
+ * - 이미 PDF_READY + 파일이 있으면 기존 것을 돌려준다(멱등).
+ * - 파일 행 + 상태 전이 + 감사 로그는 한 트랜잭션; 동시 생성은 하나만 성공.
+ * - 실패 시 failedStep=PDF_GENERATE 보존, 재실행은 step.retried로 감사.
+ */
+export async function generateOrderPdf(
+  db: DbLike,
+  storage: FileStorage,
+  orderId: string,
+  actorId?: string,
+): Promise<GeneratePdfResult> {
+  const [order] = await db
+    .select()
+    .from(schema.purchaseOrders)
+    .where(eq(schema.purchaseOrders.id, orderId))
+    .limit(1);
+  if (!order) throw new Error(`order not found: ${orderId}`);
+
+  const existing = await db
+    .select()
+    .from(schema.orderFiles)
+    .where(
+      and(
+        eq(schema.orderFiles.orderId, orderId),
+        eq(schema.orderFiles.kind, "order_pdf"),
+      ),
+    )
+    .limit(1)
+    .then((r) => r[0]);
+  if (order.status === "PDF_READY" && existing) {
+    return { fileId: existing.id, s3Key: existing.s3Key, fileName: existing.fileName };
+  }
+  if (order.status !== "ERP_VERIFIED") {
+    throw new Error(`PDF 생성은 ERP_VERIFIED 상태에서만 가능: ${order.status}`);
+  }
+
+  if (order.failedStep === "PDF_GENERATE") {
+    await recordAudit(db, {
+      orderId,
+      actorId,
+      action: "step.retried",
+      detail: { step: "PDF_GENERATE" },
+    });
+  }
+
+  // 검증 통과한 요청 스냅샷 기준 — 없으면(레거시) 현재 DB로 재구성
+  let lines: OrderPdfModel["lines"];
+  let warehouseCode: string | null = null;
+  const snap = order.slipRequest as
+    | { lines?: { sku: string; name: string; qty: number; unitCost: number; amount: number }[]; warehouseCode?: string | null }
+    | null;
+  if (snap && Array.isArray(snap.lines)) {
+    lines = snap.lines;
+    warehouseCode = snap.warehouseCode ?? null;
+  } else {
+    const rows = await db
+      .select({
+        sku: schema.items.sku,
+        name: schema.items.name,
+        qty: schema.orderLines.finalQty,
+        unitCost: schema.orderLines.unitCost,
+        amount: schema.orderLines.lineAmount,
+      })
+      .from(schema.orderLines)
+      .innerJoin(schema.items, eq(schema.orderLines.itemId, schema.items.id))
+      .where(eq(schema.orderLines.orderId, orderId))
+      .orderBy(asc(schema.orderLines.createdAt), asc(schema.orderLines.id));
+    const [{ c }] = await db
+      .select({ c: count() })
+      .from(schema.orderLines)
+      .where(eq(schema.orderLines.orderId, orderId));
+    if (rows.length !== c) {
+      throw new Error(`품목 기준정보가 없는 라인이 있다 — joined ${rows.length}/${c}`);
+    }
+    lines = rows;
+    if (order.warehouseId) {
+      const [w] = await db
+        .select()
+        .from(schema.warehouses)
+        .where(eq(schema.warehouses.id, order.warehouseId))
+        .limit(1);
+      warehouseCode = w?.code ?? null;
+    }
+  }
+
+  const [factory] = await db
+    .select()
+    .from(schema.factories)
+    .where(eq(schema.factories.id, order.factoryId))
+    .limit(1);
+  if (!factory) throw new Error(`factory not found: ${order.factoryId}`);
+
+  try {
+    const model = buildOrderPdfModel(order, factory, warehouseCode, lines);
+    const pdf = await renderOrderPdf(model);
+    const fileName = `${order.orderNo}.pdf`;
+    const s3Key = `orders/${orderId}/${fileName}`;
+    await storage.put(s3Key, pdf);
+
+    const saved = await db.transaction(async (tx) => {
+      const upd = await tx
+        .update(schema.purchaseOrders)
+        .set({
+          status: "PDF_READY",
+          failedStep: null,
+          lastError: null,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(schema.purchaseOrders.id, orderId),
+            eq(schema.purchaseOrders.status, "ERP_VERIFIED"),
+          ),
+        )
+        .returning({ id: schema.purchaseOrders.id });
+      if (upd.length === 0) return null; // 동시 생성의 패자
+      const [file] = await tx
+        .insert(schema.orderFiles)
+        .values({ orderId, kind: "order_pdf", s3Key, fileName })
+        .returning();
+      await recordAudit(tx, {
+        orderId,
+        actorId,
+        action: "pdf.generated",
+        detail: { s3Key, fileName },
+      });
+      return file;
+    });
+    if (!saved) {
+      const [file] = await db
+        .select()
+        .from(schema.orderFiles)
+        .where(
+          and(
+            eq(schema.orderFiles.orderId, orderId),
+            eq(schema.orderFiles.kind, "order_pdf"),
+          ),
+        )
+        .limit(1);
+      if (file) return { fileId: file.id, s3Key: file.s3Key, fileName: file.fileName };
+      throw new Error("PDF 생성 진입 실패 — 상태가 바뀌었다");
+    }
+    return { fileId: saved.id, s3Key: saved.s3Key, fileName: saved.fileName };
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    try {
+      await db.transaction(async (tx) => {
+        const marked = await tx
+          .update(schema.purchaseOrders)
+          .set({
+            failedStep: "PDF_GENERATE",
+            lastError: message,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(schema.purchaseOrders.id, orderId),
+              eq(schema.purchaseOrders.status, "ERP_VERIFIED"),
+            ),
+          )
+          .returning({ id: schema.purchaseOrders.id });
+        if (marked.length > 0) {
+          await recordAudit(tx, {
+            orderId,
+            actorId,
+            action: "pdf.failed",
+            detail: { step: "PDF_GENERATE", error: message },
+          });
+        }
+      });
+    } catch (recordErr) {
+      console.warn("PDF_GENERATE 실패 상태 기록 실패", orderId, recordErr);
+    }
+    throw e;
+  }
+}
