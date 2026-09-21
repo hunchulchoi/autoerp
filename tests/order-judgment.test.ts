@@ -1,6 +1,6 @@
 import { randomUUID } from "crypto";
-import { eq } from "drizzle-orm";
-import { afterAll, describe, expect, it } from "vitest";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDb, schema } from "../db";
 import {
   applyAdjustment,
@@ -57,12 +57,12 @@ describe("judge (공고 판정식: 가용 + 기발주 − 월평균 × 가산지
   });
 
   it("float 잔차로 극소 음수 balance가 나와도 오판정하지 않는다", () => {
-    // 0.3×3 = 0.8999999999999999 → available 0.9 - 기대 0.9 = 극소 음수
+    // 0.1×3 = 0.30000000000000004 → 보정 없으면 balance = -4e-17 (음수 잔차)
     const r = judge({
       ...base,
-      monthlyAvgSales: 0.3,
+      monthlyAvgSales: 0.1,
       coefficient: 3,
-      availableQty: 0.9,
+      availableQty: 0.3,
       openOrderQty: 0,
     });
     expect(r.isTarget).toBe(false);
@@ -79,17 +79,40 @@ describe("judge (공고 판정식: 가용 + 기발주 − 월평균 × 가산지
     const r = judge({ ...base, availableQty: 0, openOrderQty: 0, adjustmentQty: 20 });
     // base 100 + 20 = 120, orderUnit 50 배수 아님
     expect(r.errors.length).toBeGreaterThan(0);
+    expect(r.baseQty).toBe(0);
     expect(r.finalQty).toBe(0);
+    expect(r.lineAmount).toBe(0);
   });
 
   it("가산분이 MOQ를 깎아내리는 음수면 errors", () => {
     const r = judge({ ...base, availableQty: 0, openOrderQty: 0, adjustmentQty: -60 });
     expect(r.errors.some((e) => e.includes("minOrderQty"))).toBe(true);
+    expect(r.finalQty).toBe(0);
   });
 
   it("소수 가산분 거부", () => {
     const r = judge({ ...base, availableQty: 0, openOrderQty: 0, adjustmentQty: 1.5 });
     expect(r.errors.length).toBeGreaterThan(0);
+    expect(r.finalQty).toBe(0);
+  });
+
+  it("비대상 품목의 잘못된 가산분도 오류로 반환된다 (silent ignore 금지)", () => {
+    for (const adjustmentQty of [-50, -1.5, NaN]) {
+      const r = judge({ ...base, availableQty: 200, openOrderQty: 0, adjustmentQty });
+      expect(r.errors.length, `adjustmentQty=${adjustmentQty}`).toBeGreaterThan(0);
+      expect(r.finalQty).toBe(0);
+    }
+  });
+
+  it("minOrderQty가 orderUnit 배수가 아니면 errors (기준정보 부정합 방어)", () => {
+    const r = judge({
+      ...base,
+      minOrderQty: 120,
+      orderUnit: 50,
+      availableQty: 0,
+      openOrderQty: 0,
+    });
+    expect(r.errors.some((e) => e.includes("orderUnit"))).toBe(true);
     expect(r.finalQty).toBe(0);
   });
 
@@ -110,11 +133,20 @@ describe("judge (공고 판정식: 가용 + 기발주 − 월평균 × 가산지
   it("orderUnit이 0 이하이면 검증 오류", () => {
     const r = judge({ ...base, orderUnit: 0, availableQty: 0, openOrderQty: 0 });
     expect(r.errors.some((e) => e.includes("orderUnit"))).toBe(true);
+    expect(r.finalQty).toBe(0);
+    expect(r.lineAmount).toBe(0);
+  });
+
+  it("orderUnit이 소수면 검증 오류", () => {
+    const r = judge({ ...base, orderUnit: 1.5, availableQty: 0, openOrderQty: 0 });
+    expect(r.errors.some((e) => e.includes("orderUnit"))).toBe(true);
   });
 
   it("minOrderQty가 0 이하이면 검증 오류", () => {
     const r = judge({ ...base, minOrderQty: 0, availableQty: 0, openOrderQty: 0 });
     expect(r.errors.some((e) => e.includes("minOrderQty"))).toBe(true);
+    expect(r.baseQty).toBe(0);
+    expect(r.finalQty).toBe(0);
   });
 });
 
@@ -168,6 +200,8 @@ describe.skipIf(!hasDb)("프로모션 협의·기발주량 (실DB)", () => {
   const ids: { factory?: string; item?: string; user?: string; user2?: string } = {};
   const orderIds: string[] = [];
   const promoIds: string[] = [];
+
+  beforeAll(seed);
 
   async function seed() {
     const [f] = await db
@@ -241,7 +275,6 @@ describe.skipIf(!hasDb)("프로모션 협의·기발주량 (실DB)", () => {
   });
 
   it("기발주량 = 미입고 상태 발주의 finalQty 합계 (PI_RECEIVED 포함)", async () => {
-    await seed();
     const open = await makeOrder("PI_RECEIVED");
     const closed = await makeOrder("CLOSED");
     for (const [order, qty] of [[open, 300], [closed, 500]] as const) {
@@ -260,6 +293,25 @@ describe.skipIf(!hasDb)("프로모션 협의·기발주량 (실DB)", () => {
       });
     }
     expect(await getOpenOrderQty(db, ids.item!)).toBe(300);
+  });
+
+  it("발주 이력이 없는 품목의 기발주량은 0", async () => {
+    const [i] = await db
+      .insert(schema.items)
+      .values({
+        sku: `NP-${Date.now()}`,
+        name: "미발주품목",
+        factoryId: ids.factory!,
+        minOrderQty: 10,
+        orderUnit: 10,
+        unitCost: 1000,
+      })
+      .returning();
+    try {
+      expect(await getOpenOrderQty(db, i.id)).toBe(0);
+    } finally {
+      await db.delete(schema.items).where(eq(schema.items.id, i.id));
+    }
   });
 
   it("요청 → 다른 담당자 수락", async () => {
@@ -308,6 +360,62 @@ describe.skipIf(!hasDb)("프로모션 협의·기발주량 (실DB)", () => {
     await expect(
       respondPromotion(db, req.id, { respondedBy: ids.user2!, accept: false }),
     ).rejects.toThrow("already");
+  });
+
+  it("동시 응답 경쟁에서 정확히 하나만 성공한다", async () => {
+    const req = await requestPromotion(db, {
+      itemId: ids.item!,
+      requestedBy: ids.user!,
+      qty: 10,
+    });
+    promoIds.push(req.id);
+    const results = await Promise.allSettled([
+      respondPromotion(db, req.id, { respondedBy: ids.user2!, accept: true }),
+      respondPromotion(db, req.id, { respondedBy: ids.user2!, accept: false }),
+    ]);
+    const ok = results.filter((r) => r.status === "fulfilled");
+    expect(ok.length).toBe(1);
+    const [row] = await db
+      .select()
+      .from(schema.promotionRequests)
+      .where(eq(schema.promotionRequests.id, req.id));
+    expect(["accepted", "rejected"]).toContain(row.status);
+  });
+
+  it("요청·응답 시 감사 로그가 같은 트랜잭션으로 적재된다", async () => {
+    const o = await makeOrder("CONFIRMED");
+    const req = await requestPromotion(db, {
+      orderId: o.id,
+      itemId: ids.item!,
+      requestedBy: ids.user!,
+      qty: 50,
+    });
+    promoIds.push(req.id);
+    const [reqLog] = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(
+        and(
+          eq(schema.auditLogs.orderId, o.id),
+          eq(schema.auditLogs.action, "promotion.requested"),
+        ),
+      );
+    expect(reqLog).toBeDefined();
+    expect(reqLog.actorId).toBe(ids.user);
+
+    await respondPromotion(db, req.id, { respondedBy: ids.user2!, accept: true });
+    const [resLog] = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(
+        and(
+          eq(schema.auditLogs.orderId, o.id),
+          eq(schema.auditLogs.action, "promotion.responded"),
+        ),
+      );
+    expect(resLog).toBeDefined();
+    expect(resLog.actorId).toBe(ids.user2);
+    expect((resLog.detail as { result?: string }).result).toBe("accepted");
   });
 
   it("요청자 본인은 응답할 수 없다", async () => {

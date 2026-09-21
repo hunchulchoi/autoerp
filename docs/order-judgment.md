@@ -7,12 +7,12 @@
 
 `judge(input)` — 순수 함수:
 
-- `balance = availableQty + openOrderQty − monthlyAvgSales × coefficient`
-- `balance < 0` → `isTarget = true` (float 잔차로 극소 음수가 나는 오판정 방지를 위해 `EPS = 1e-9` 비교)
+- `expected = round(monthlyAvgSales × coefficient, 소수 6자리)` — float 곱셈 잔차(0.1×3 = 0.30000000000000004)가 판정을 흔들지 않게 기대 수요를 소수 6자리 정밀도로 반올림
+- `balance = availableQty + openOrderQty − expected`, `balance < 0` → `isTarget = true`
 - `baseQty = minOrderQty` — 공고 문언대로 **발주량은 최소발주수량 기준**. 부족분이 MOQ보다 커도 시스템이 임의로 보충하지 않는다(기존 엑셀 수식 이관 원칙 — 공고에 없는 자동 보충 규칙을 만들지 않음). 부족 규모는 `balance`가 그대로 보존되므로 담당자가 가산분으로 추가 입력한다.
 - `finalQty = baseQty + adjustmentQty`, `lineAmount = finalQty × unitCost`
-- 비대상이면 수량·금액 0 — 단, 양수 가산분이 입력되면 수동 추가 발주(프로모션 등)로 `finalQty = adjustmentQty`.
-- `errors` — `judge`도 검증 오류를 반환한다(`orderUnit`/`minOrderQty` 비정수·0 이하, 가산분 위반). `errors`가 있으면 `finalQty`/`lineAmount`는 0 — 호출부는 저장을 거부한다.
+- 비대상이면 수량·금액 0 — 단, 양수 가산분이 입력되면 수동 추가 발주(프로모션 등)로 `finalQty = adjustmentQty`. 비대상에 음수·비정수 가산분이 오면 무시하지 않고 `errors`로 반환한다.
+- `errors` — `judge`도 검증 오류를 반환한다(`orderUnit`/`minOrderQty` 비정수·0 이하·배수 부정합, 가산분 위반). `errors`가 있으면 `baseQty`·`finalQty`·`lineAmount` 모두 0 — 호출부는 저장을 거부한다.
 - `balance` 등 판정 근거는 `order_lines`(availableQty·openOrderQty·monthlyAvgSales·coefficient·baseQty·adjustmentQty·finalQty)에 그대로 보존한다.
 
 ## 가산분
@@ -27,7 +27,7 @@
 
 `getOpenOrderQty(db, itemId)` — `OPEN_ORDER_STATUSES` 상태 발주의 `order_lines.finalQty` 합계(DB `sum()` 집계).
 
-- 포함: `CONFIRMED` 이후 종결 전 전 구간 — `PI_RECEIVED`는 PI 접수일 뿐 입고 완료가 아니며, `APPROVAL_REJECTED`·`SEAL_*`/`ADVANCE_*` 반려도 재기안 가능 상태다. 빼면 재판정이 같은 물량을 중복 발주한다.
+- 포함: `CONFIRMED` 이후 종결 전 전 구간 — `PI_RECEIVED`는 PI 접수일 뿐 입고 완료가 아니며, `APPROVAL_REJECTED`·`SEAL_*`/`ADVANCE_*` 반려도 전표가 살아있고 CANCELED 전이라 물량이 소멸한 게 아니다. 빼면 재판정이 같은 물량을 중복 발주한다.
 - 제외: `DRAFT`·`PENDING_CONFIRM`(아직 ERP 전표 없음), `CLOSED`·`CANCELED`(종결). 실제 입고 보정은 반품/협의 이슈 #15에서 정교화.
 
 ## 프로모션 협의
@@ -35,8 +35,8 @@
 공고의 "공장과 이메일로 협의" 중 프로모션 수량 반영을 시스템 내 협의로 대체:
 
 - `requestPromotion(db, {orderId?, orderLineId?, itemId, requestedBy, qty, message})` — qty 양의 정수 검증, `requested` 상태로 저장. `orderId`를 직접 보관해 라인 재생성·삭제 후에도 발주 건 추적 가능.
-- `respondPromotion(db, id, {respondedBy, accept, note})` — `status = 'requested'` 조건을 UPDATE에 포함한 원자 전이라 동시 응답이 덮어쓰지 못한다. 이미 응답된 건은 `already …` 오류로 거부. 요청자 본인 응답(셀프 승인)도 거부.
-- 두 함수 모두 감사 로그(`promotion.requested`/`promotion.responded`)를 기록 — `orderId`가 있으면 건별 로그, 없으면 orphan 로그.
+- `respondPromotion(db, id, {respondedBy, accept, note})` — `status = 'requested'` 조건을 UPDATE에 포함한 원자 전이라 동시 응답이 덮어쓰지 못한다(동시 경쟁 시 정확히 하나만 성공). 이미 응답된 건·요청자 본인 응답(셀프 승인)은 거부.
+- 두 함수 모두 업무 변경과 감사 로그(`promotion.requested`/`promotion.responded`)를 `db.transaction` 안에서 함께 커밋 — 로그 저장 실패 시 변경도 롤백된다. `orderId`가 있으면 건별 로그, 없으면(발주 전 요청) orphan 로그 — 발주 건 미존재 시점의 협의를 허용하기 위한 의도적 예외.
 
 ## 설계 결정
 

@@ -12,6 +12,7 @@ import { recordAudit, recordOrphanAudit } from "./audit";
 import type { OrderStatus } from "./order-state";
 
 const EPS = 1e-9; // float 잔차가 극소 음수 balance를 만들어 오판정하는 것 방지
+const DEMAND_SCALE = 1e6; // 월평균 판매량×가산지수는 소수 6자리까지 유효한 것으로 본다
 
 export interface JudgmentInput {
   availableQty: number;
@@ -46,13 +47,15 @@ export function judge(i: JudgmentInput): JudgmentResult {
   }
   const orderUnit = Math.max(1, Math.floor(i.orderUnit || 1));
 
-  const balance =
-    i.availableQty + i.openOrderQty - i.monthlyAvgSales * i.coefficient;
+  // float 곱셈 잔차가 판정을 흔들지 않게 기대 수요를 소수 6자리로 반올림
+  const expected =
+    Math.round(i.monthlyAvgSales * i.coefficient * DEMAND_SCALE) / DEMAND_SCALE;
+  const balance = i.availableQty + i.openOrderQty - expected;
   const isTarget = balance < -EPS;
   const adjustmentQty = i.adjustmentQty ?? 0;
 
-  // 비대상 품목이라도 양수 가산분이 있으면 수동 추가 발주(프로모션 등)로 간주
-  const hasOrder = isTarget || adjustmentQty > 0;
+  // 비대상 품목이라도 가산분이 입력되면(수동 추가 발주 또는 오입력) 검증 진행
+  const hasOrder = isTarget || adjustmentQty !== 0;
   const baseQty = isTarget ? Math.max(1, i.minOrderQty) : 0;
   let finalQty = 0;
   if (hasOrder) {
@@ -67,7 +70,7 @@ export function judge(i: JudgmentInput): JudgmentResult {
   return {
     balance,
     isTarget,
-    baseQty,
+    baseQty: errors.length ? 0 : baseQty,
     finalQty: errors.length ? 0 : finalQty,
     lineAmount: errors.length ? 0 : finalQty * i.unitCost,
     errors,
@@ -102,10 +105,11 @@ export function applyAdjustment(
 
 /**
  * 기발주량(미입고 발주)에 해당하는 발주 상태.
- * ERP 전표 검증 이후부터 종결(CLOSED·CANCELED) 전까지는 물량이 진행 중이거나
- * 재기안 가능하므로 기발주로 본다. PI_RECEIVED는 PI 접수이지 입고 완료가 아니며,
- * 결재 반려(APPROVAL_REJECTED)도 재기안 가능 상태라 포함한다
- * (빼면 재판정이 같은 물량을 중복 발주한다).
+ * CONFIRMED(전표 등록 예정)부터 종결(CLOSED·CANCELED) 전까지는 ERP 전표가
+ * 존재하거나 생성 진행 중이므로 기발주로 본다. PI_RECEIVED는 PI 접수이지
+ * 입고 완료가 아니다. APPROVAL_REJECTED·SEAL_REJECTED·ADVANCE_REJECTED도
+ * 전표가 살아있고 CANCELED 전이라 물량이 실제로 소멸한 게 아니다 —
+ * 빼면 재판정이 같은 물량을 중복 발주한다.
  * DRAFT·PENDING_CONFIRM은 아직 ERP에 전표가 없으므로 제외.
  */
 export const OPEN_ORDER_STATUSES: ReadonlySet<OrderStatus> = new Set([
@@ -153,9 +157,13 @@ export async function getOpenOrderQty(
   return Number(rows[0]?.total ?? 0);
 }
 
-/** 프로모션 반영 협의 요청 (영업 ↔ 발주담당. 메일 협의 대체) */
+/**
+ * 프로모션 반영 협의 요청 (영업 ↔ 발주담당. 메일 협의 대체).
+ * 요청 행과 감사 로그를 같은 트랜잭션에 넣는다 — 로그 누락 방지.
+ * tx를 넘기면 savepoint로 중첩된다.
+ */
 export async function requestPromotion(
-  db: Pick<Db, "insert">,
+  db: Db,
   input: {
     orderId?: string;
     orderLineId?: string;
@@ -168,79 +176,90 @@ export async function requestPromotion(
   if (!Number.isInteger(input.qty) || input.qty <= 0) {
     throw new Error(`promotion qty must be a positive integer: ${input.qty}`);
   }
-  const [row] = await db
-    .insert(schema.promotionRequests)
-    .values({
-      orderId: input.orderId ?? null,
-      orderLineId: input.orderLineId ?? null,
-      itemId: input.itemId,
-      requestedBy: input.requestedBy,
-      qty: input.qty,
-      message: input.message ?? "",
-      status: "requested",
-    })
-    .returning();
-  const auditEntry = {
-    actorId: input.requestedBy,
-    action: "promotion.requested" as const,
-    detail: { promotionId: row.id, itemId: input.itemId, qty: input.qty },
-  };
-  if (row.orderId) {
-    await recordAudit(db, { ...auditEntry, orderId: row.orderId });
-  } else {
-    await recordOrphanAudit(db, auditEntry);
-  }
-  return row;
+  return db.transaction(async (tx) => {
+    const [row] = await tx
+      .insert(schema.promotionRequests)
+      .values({
+        orderId: input.orderId ?? null,
+        orderLineId: input.orderLineId ?? null,
+        itemId: input.itemId,
+        requestedBy: input.requestedBy,
+        qty: input.qty,
+        message: input.message ?? "",
+        status: "requested",
+      })
+      .returning();
+    const auditEntry = {
+      actorId: input.requestedBy,
+      action: "promotion.requested" as const,
+      detail: { promotionId: row.id, itemId: input.itemId, qty: input.qty },
+    };
+    if (row.orderId) {
+      await recordAudit(tx, { ...auditEntry, orderId: row.orderId });
+    } else {
+      await recordOrphanAudit(tx, auditEntry);
+    }
+    return row;
+  });
 }
 
 /**
  * 협의 응답 — 요청 상태인 건만, 그리고 요청자가 아닌 사람만 응답 가능.
  * 상태 조건을 UPDATE에 포함해 동시 응답 경쟁에서 나중 응답이 덮어쓰지 않게 한다.
+ * 응답 변경과 감사 로그는 같은 트랜잭션.
  */
 export async function respondPromotion(
-  db: Pick<Db, "select" | "update" | "insert">,
+  db: Db,
   id: string,
   input: { respondedBy: string; accept: boolean; note?: string },
 ) {
-  const [row] = await db
-    .select()
-    .from(schema.promotionRequests)
-    .where(eq(schema.promotionRequests.id, id));
-  if (!row) throw new Error(`promotion request not found: ${id}`);
-  if (row.requestedBy === input.respondedBy) {
-    throw new Error("requester cannot respond to own promotion request");
-  }
-  const [updated] = await db
-    .update(schema.promotionRequests)
-    .set({
-      status: input.accept ? "accepted" : "rejected",
-      respondedBy: input.respondedBy,
-      responseNote: input.note ?? null,
-      respondedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(schema.promotionRequests.id, id),
-        eq(schema.promotionRequests.status, "requested"),
-      ),
-    )
-    .returning();
-  if (!updated) {
-    throw new Error(`promotion request already ${row.status}: ${id}`);
-  }
-  const auditEntry = {
-    actorId: input.respondedBy,
-    action: "promotion.responded" as const,
-    detail: {
-      promotionId: id,
-      result: updated.status,
-      note: input.note ?? null,
-    },
-  };
-  if (row.orderId) {
-    await recordAudit(db, { ...auditEntry, orderId: row.orderId });
-  } else {
-    await recordOrphanAudit(db, auditEntry);
-  }
-  return updated;
+  return db.transaction(async (tx) => {
+    const [row] = await tx
+      .select()
+      .from(schema.promotionRequests)
+      .where(eq(schema.promotionRequests.id, id));
+    if (!row) throw new Error(`promotion request not found: ${id}`);
+    if (row.status !== "requested") {
+      throw new Error(`promotion request already ${row.status}: ${id}`);
+    }
+    if (row.requestedBy === input.respondedBy) {
+      throw new Error("requester cannot respond to own promotion request");
+    }
+    const [updated] = await tx
+      .update(schema.promotionRequests)
+      .set({
+        status: input.accept ? "accepted" : "rejected",
+        respondedBy: input.respondedBy,
+        responseNote: input.note ?? null,
+        respondedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(schema.promotionRequests.id, id),
+          eq(schema.promotionRequests.status, "requested"),
+        ),
+      )
+      .returning();
+    if (!updated) {
+      // SELECT 이후 다른 응답이 먼저 확정한 동시 경쟁
+      throw new Error(
+        `promotion request was already responded by another process: ${id}`,
+      );
+    }
+    const auditEntry = {
+      actorId: input.respondedBy,
+      action: "promotion.responded" as const,
+      detail: {
+        promotionId: id,
+        result: updated.status,
+        note: input.note ?? null,
+      },
+    };
+    if (row.orderId) {
+      await recordAudit(tx, { ...auditEntry, orderId: row.orderId });
+    } else {
+      await recordOrphanAudit(tx, auditEntry);
+    }
+    return updated;
+  });
 }
