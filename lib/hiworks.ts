@@ -1,0 +1,197 @@
+/**
+ * 하이웍스 어댑터 (Port/Adapter — 공고: 운영 전환 시 어댑터·인증 설정만 교체).
+ * Mock 계약(/mock/hiworks)과 실제 API를 같은 인터페이스로 호출한다.
+ *
+ * - 인증: Bearer 토큰. 401/403은 auth_error로 분류하고 자동 토큰 재발급을
+ *   하지 않는다(공고 오류 시나리오 4 — 업무 중단·관리자 알림은 호출부 몫).
+ * - 기안: POST /approval/documents → approval_key·approval_id·login_url
+ *   (login_url은 담당자가 직접 상신하는 팝업 URL).
+ * - 상태 조회: GET /approval/documents/{approvalId} — 콜백 검증(#12)에서
+ *   콜백 값과 대조하는 재조회에 사용한다.
+ * - 모든 호출은 external_calls에 provider=hiworks로 기록한다.
+ *   토큰·첨부 base64 원문은 요약에 남기지 않는다.
+ */
+import type { Db } from "../db";
+import { runExternalCall, summarize } from "./external-call";
+import { ExternalHttpError, type RetryOptions } from "./retry";
+import { parseRetryAfter } from "./ecount";
+import type { CallMeta } from "./ecount";
+
+export interface HiworksConfig {
+  baseUrl: string;
+  accessToken: string;
+  fetchImpl?: typeof fetch;
+  /** 외부 호출 재시도 정책 (기본 withRetry 기본값) */
+  retry?: RetryOptions;
+}
+
+export interface HiworksFile {
+  name: string;
+  contentType?: string;
+  /** Base64 본문 */
+  base64: string;
+}
+
+export interface HiworksDraftInput {
+  formId: string;
+  subject: string;
+  contents: string;
+  callbackUrl: string;
+  /** 콜백 검증용 state payload (HMAC 서명된 JSON 문자열) */
+  state: string;
+  files?: HiworksFile[];
+  /** 양식별 수정 허용 등 부가 플래그 — 고객 양식 설정에 맞춰 전달 */
+  modifyFlags?: Record<string, unknown>;
+}
+
+export interface HiworksDraftResult {
+  approvalKey: string;
+  approvalId: string;
+  /** 담당자 상신용 팝업 URL (Mock login_url) */
+  popupUrl: string;
+}
+
+export class HiworksAdapter {
+  private readonly fetchImpl: typeof fetch;
+  private readonly baseUrl: string;
+
+  constructor(
+    private cfg: HiworksConfig,
+    private db: Pick<Db, "insert">,
+  ) {
+    this.fetchImpl = cfg.fetchImpl ?? fetch;
+    this.baseUrl = cfg.baseUrl.replace(/\/+$/, "");
+  }
+
+  /** 결재 문서 기안 — POST /approval/documents */
+  async draftDocument(
+    input: HiworksDraftInput,
+    meta: CallMeta,
+  ): Promise<HiworksDraftResult> {
+    const body: Record<string, unknown> = {
+      form_id: input.formId,
+      subject: input.subject,
+      contents: input.contents,
+      callback_url: input.callbackUrl,
+      state: input.state,
+    };
+    if (input.files?.length) {
+      body.files = input.files.map((f) => ({
+        name: f.name,
+        content_type: f.contentType,
+        base64: f.base64,
+      }));
+    }
+    if (input.modifyFlags) body.modify_flags = input.modifyFlags;
+
+    const res = await runExternalCall(
+      this.db,
+      {
+        provider: "hiworks",
+        operation: meta.operation,
+        correlationId: meta.correlationId,
+        idempotencyKey: meta.idempotencyKey,
+        orderId: meta.orderId ?? null,
+        // 첨부 base64 원문·state 서명값은 기록하지 않는다
+        requestSummary: {
+          formId: input.formId,
+          subject: input.subject,
+          callbackUrl: input.callbackUrl,
+          files: input.files?.map((f) => f.name),
+        },
+        extractExternalId: (r) => (r as HiworksDraftResult).approvalId,
+      },
+      async () => {
+        const out = await this.rawFetch("/approval/documents", {
+          method: "POST",
+          body,
+        });
+        const key = out.approval_key;
+        const id = out.approval_id;
+        const loginUrl = out.login_url;
+        if (
+          typeof key !== "string" ||
+          typeof id !== "string" ||
+          typeof loginUrl !== "string" ||
+          !id ||
+          !loginUrl
+        ) {
+          // 계약 위반 응답 — 재시도해도 같으므로 즉시 실패
+          throw new ExternalHttpError(
+            502,
+            undefined,
+            "hiworks draft response missing fields",
+            true,
+          );
+        }
+        return { approvalKey: key, approvalId: id, popupUrl: loginUrl };
+      },
+      this.cfg.retry,
+    );
+    return res;
+  }
+
+  /** 문서 상태 재조회 — 콜백만 믿지 않고 대조할 때 사용 (#12) */
+  async getDocument(
+    approvalId: string,
+    meta: CallMeta,
+  ): Promise<Record<string, unknown>> {
+    return runExternalCall(
+      this.db,
+      {
+        provider: "hiworks",
+        operation: meta.operation,
+        correlationId: meta.correlationId,
+        orderId: meta.orderId ?? null,
+        requestSummary: { approvalId },
+      },
+      () =>
+        this.rawFetch(
+          `/approval/documents/${encodeURIComponent(approvalId)}`,
+          { method: "GET" },
+        ),
+      this.cfg.retry,
+    );
+  }
+
+  /** 단순 fetch + 오류 정규화. 토큰은 헤더에만 두고 어떤 기록에도 남기지 않는다 */
+  private async rawFetch(
+    path: string,
+    init: { method: string; body?: unknown },
+  ): Promise<Record<string, unknown>> {
+    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: init.method,
+      headers: {
+        authorization: `Bearer ${this.cfg.accessToken}`,
+        ...(init.body !== undefined
+          ? { "content-type": "application/json" }
+          : {}),
+      },
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = undefined;
+      }
+      const detail = summarize(parsed ?? text);
+      throw new ExternalHttpError(
+        res.status,
+        parseRetryAfter(res.headers.get("retry-after")),
+        `hiworks ${init.method} ${path} → ${res.status} ${JSON.stringify(detail)}`,
+      );
+    }
+    try {
+      const text = await res.text();
+      const parsed: unknown = text ? JSON.parse(text) : {};
+      return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      throw new ExternalHttpError(502, undefined, "invalid json response", true);
+    }
+  }
+}

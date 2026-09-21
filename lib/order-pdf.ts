@@ -8,7 +8,7 @@
  * - 실패 시 failedStep=PDF_GENERATE를 보존하고 그 단계부터 재실행.
  */
 import { mkdirSync } from "fs";
-import { writeFile } from "fs/promises";
+import { readFile, writeFile } from "fs/promises";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { randomUUID } from "crypto";
@@ -247,6 +247,8 @@ export function renderOrderPdf(
 /** 파일 저장소 포트 — 데모는 로컬 디렉터리, 운영은 S3로 교체 */
 export interface FileStorage {
   put(key: string, body: Buffer): Promise<string>;
+  /** 첨부 생성 등 저장된 파일을 다시 읽을 때 사용 */
+  get(key: string): Promise<Buffer>;
 }
 
 export function createLocalFileStorage(rootDir: string): FileStorage {
@@ -256,6 +258,9 @@ export function createLocalFileStorage(rootDir: string): FileStorage {
       mkdirSync(dirname(path), { recursive: true });
       await writeFile(path, body);
       return key;
+    },
+    async get(key) {
+      return readFile(join(rootDir, key));
     },
   };
 }

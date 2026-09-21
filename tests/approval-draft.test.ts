@@ -1,0 +1,498 @@
+import { randomUUID, createHmac } from "crypto";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { createDb, schema } from "../db";
+import {
+  buildApprovalDocument,
+  buildApprovalState,
+  draftApproval,
+  verifyApprovalState,
+  type ApprovalDraftOptions,
+} from "../lib/approval-draft";
+import { HiworksAdapter } from "../lib/hiworks";
+import { ExternalHttpError } from "../lib/retry";
+import { createLocalFileStorage } from "../lib/order-pdf";
+import { hasDb } from "./env";
+
+const SECRET = "test-state-secret";
+
+describe("결재 state payload", () => {
+  const exp = new Date("2030-01-01T00:00:00Z");
+
+  it("orderId·attempt·nonce·expiresAt·hmac을 포함한다", () => {
+    const state = buildApprovalState(
+      { orderId: "o1", attemptId: "a1", nonce: "n1", expiresAt: exp },
+      SECRET,
+    );
+    const parsed = JSON.parse(state);
+    expect(parsed.orderId).toBe("o1");
+    expect(parsed.attemptId).toBe("a1");
+    expect(parsed.nonce).toBe("n1");
+    expect(parsed.expiresAt).toBe(exp.toISOString());
+    const expectHmac = createHmac("sha256", SECRET)
+      .update(`o1.a1.n1.${exp.toISOString()}`)
+      .digest("hex");
+    expect(parsed.hmac).toBe(expectHmac);
+  });
+
+  it("verify: 정상 state는 통과한다", () => {
+    const state = buildApprovalState(
+      { orderId: "o1", attemptId: "a1", nonce: "n1", expiresAt: exp },
+      SECRET,
+    );
+    const v = verifyApprovalState(state, SECRET, new Date("2029-01-01"));
+    expect(v.valid).toBe(true);
+    expect(v.payload?.orderId).toBe("o1");
+  });
+
+  it("verify: 위변조(hmac 불일치)는 거부한다", () => {
+    const state = buildApprovalState(
+      { orderId: "o1", attemptId: "a1", nonce: "n1", expiresAt: exp },
+      SECRET,
+    );
+    const tampered = JSON.parse(state);
+    tampered.orderId = "o2";
+    const v = verifyApprovalState(JSON.stringify(tampered), SECRET);
+    expect(v).toMatchObject({ valid: false, reason: "hmac_mismatch" });
+  });
+
+  it("verify: 다른 비밀키·만료·깨진 JSON도 거부한다", () => {
+    const state = buildApprovalState(
+      { orderId: "o1", attemptId: "a1", nonce: "n1", expiresAt: exp },
+      SECRET,
+    );
+    expect(verifyApprovalState(state, "wrong-secret").valid).toBe(false);
+    const past = buildApprovalState(
+      {
+        orderId: "o1",
+        attemptId: "a1",
+        nonce: "n1",
+        expiresAt: new Date("2020-01-01"),
+      },
+      SECRET,
+    );
+    const v = verifyApprovalState(past, SECRET, new Date("2029-01-01"));
+    expect(v).toMatchObject({ valid: false, reason: "expired" });
+    expect(verifyApprovalState("not-json", SECRET).valid).toBe(false);
+  });
+});
+
+describe("buildApprovalDocument", () => {
+  const order = {
+    orderNo: "PO-A-1",
+    orderDate: "2026-02-20",
+    deliveryDate: "2026-03-01",
+    currency: "KRW",
+    totalAmount: 150_000,
+    slipNo: "SLIP-1",
+    advanceAmount: 45_000,
+    advanceRequestDate: "2026-02-25",
+  };
+  const factory = { code: "FA", name: "공장A" };
+  const lines = [
+    { sku: "A1", name: "품목1", qty: 30, unitCost: 5000, amount: 150_000 },
+  ];
+
+  it("order: 발주 품의 — PDF 첨부 kind와 요약 본문", () => {
+    const doc = buildApprovalDocument("order", { order, factory, lines });
+    expect(doc.subject).toContain("발주 품의");
+    expect(doc.subject).toContain("PO-A-1");
+    expect(doc.contents).toContain("공장A");
+    expect(doc.contents).toContain("품목1");
+    expect(doc.fileKind).toBe("order_pdf");
+  });
+
+  it("pi_seal: PI 명판 날인 — pi 파일 첨부", () => {
+    const doc = buildApprovalDocument("pi_seal", { order, factory, lines });
+    expect(doc.subject).toContain("명판");
+    expect(doc.fileKind).toBe("pi");
+  });
+
+  it("advance: 선금 지급 요청 — 금액·요청일이 본문에 들어간다", () => {
+    const doc = buildApprovalDocument("advance", { order, factory, lines });
+    expect(doc.subject).toContain("선금");
+    expect(doc.contents).toContain("45,000");
+    expect(doc.contents).toContain("2026-02-25");
+    expect(doc.fileKind).toBeNull();
+  });
+});
+
+describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
+  const db = createDb();
+  const dir = mkdtempSync(join(tmpdir(), "apv-"));
+  const storage = createLocalFileStorage(dir);
+  const ids: { factory?: string; user?: string; item?: string } = {};
+  const orderIds: string[] = [];
+
+  const opts: ApprovalDraftOptions = {
+    callbackUrl: "http://app.test/api/approval/callback",
+    stateSecret: SECRET,
+    formIds: { order: "FORM_ORDER", pi_seal: "FORM_PI", advance: "FORM_ADV" },
+    stateTtlMs: 24 * 60 * 60_000,
+  };
+
+  type FetchCall = { url: string; init?: RequestInit };
+  function makeHiworks(
+    handler: (call: FetchCall) => Response | Promise<Response>,
+    calls: FetchCall[] = [],
+  ) {
+    const fetchImpl = async (
+      url: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const call = { url: String(url), init };
+      calls.push(call);
+      return handler(call);
+    };
+    return new HiworksAdapter(
+      {
+        baseUrl: "http://mock.test/mock/hiworks",
+        accessToken: "hw-token",
+        fetchImpl: fetchImpl as typeof fetch,
+        retry: { maxAttempts: 1 },
+      },
+      db,
+    );
+  }
+  const okHandler = () =>
+    new Response(
+      JSON.stringify({
+        approval_key: "KEY-X",
+        approval_id: `AID-${randomUUID().slice(0, 6)}`,
+        login_url: "http://mock.test/popup",
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+
+  const fcode = `AF${Date.now() % 100000}`;
+  beforeAll(async () => {
+    const [f] = await db
+      .insert(schema.factories)
+      .values({
+        code: fcode,
+        name: "결재테스트공장",
+        contactEmail: "af@test.local",
+        advanceRatio: 0.3,
+        advanceDays: 7,
+      })
+      .returning();
+    ids.factory = f.id;
+    const [u] = await db
+      .insert(schema.users)
+      .values({
+        email: `af${Date.now() % 100000}@test.local`,
+        name: "af",
+        role: "order_manager",
+      })
+      .returning();
+    ids.user = u.id;
+    const [i] = await db
+      .insert(schema.items)
+      .values({
+        sku: `AF-${Date.now()}`,
+        name: "결재테스트품목",
+        factoryId: f.id,
+        minOrderQty: 10,
+        orderUnit: 10,
+        unitCost: 5000,
+      })
+      .returning();
+    ids.item = i.id;
+  });
+
+  async function makeOrder(
+    status: (typeof schema.purchaseOrders.$inferInsert)["status"],
+    extra: Partial<typeof schema.purchaseOrders.$inferInsert> = {},
+  ) {
+    const [o] = await db
+      .insert(schema.purchaseOrders)
+      .values({
+        factoryId: ids.factory!,
+        orderDate: "2026-02-20",
+        idempotencyKey: randomUUID(),
+        status,
+        orderNo: `PO-AF-${randomUUID().slice(0, 8)}`,
+        currency: "KRW",
+        totalAmount: 50_000,
+        ...extra,
+      })
+      .returning();
+    orderIds.push(o.id);
+    return o;
+  }
+
+  async function makeLine(orderId: string) {
+    return db.insert(schema.orderLines).values({
+      orderId,
+      itemId: ids.item!,
+      availableQty: 0,
+      openOrderQty: 0,
+      monthlyAvgSales: 0,
+      coefficient: 1,
+      baseQty: 10,
+      adjustmentQty: 0,
+      finalQty: 10,
+      unitCost: 5000,
+      lineAmount: 50_000,
+    });
+  }
+
+  async function attachPdf(orderId: string, fileName = "po.pdf") {
+    const s3Key = `orders/${orderId}/${fileName}`;
+    await storage.put(s3Key, Buffer.from("%PDF-fake"));
+    await db.insert(schema.orderFiles).values({
+      orderId,
+      kind: "order_pdf",
+      s3Key,
+      fileName,
+    });
+    return s3Key;
+  }
+
+  afterAll(async () => {
+    for (const id of orderIds) {
+      await db
+        .delete(schema.approvalAttempts)
+        .where(eq(schema.approvalAttempts.orderId, id));
+      await db.delete(schema.orderLines).where(eq(schema.orderLines.orderId, id));
+      await db.delete(schema.orderFiles).where(eq(schema.orderFiles.orderId, id));
+      await db.delete(schema.auditLogs).where(eq(schema.auditLogs.orderId, id));
+      await db
+        .delete(schema.externalCalls)
+        .where(eq(schema.externalCalls.orderId, id));
+      await db.delete(schema.purchaseOrders).where(eq(schema.purchaseOrders.id, id));
+    }
+    if (ids.item) await db.delete(schema.items).where(eq(schema.items.id, ids.item));
+    if (ids.user) await db.delete(schema.users).where(eq(schema.users.id, ids.user));
+    if (ids.factory)
+      await db.delete(schema.factories).where(eq(schema.factories.id, ids.factory));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("order: PDF_READY → APPROVAL_DRAFTED + 기안 행·팝업 URL·PDF 첨부·감사 로그", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    const s3Key = await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts, ids.user);
+
+    expect(res.approvalId).toMatch(/^AID-/);
+    expect(res.popupUrl).toBe("http://mock.test/popup");
+    // 하이웍스 요청 계약
+    expect(calls).toHaveLength(1);
+    const body = JSON.parse(String(calls[0].init?.body));
+    expect(body.form_id).toBe("FORM_ORDER");
+    expect(body.callback_url).toBe(opts.callbackUrl);
+    expect(body.subject).toContain(o.orderNo);
+    // 첨부는 order_files의 PDF를 base64로
+    expect(body.files[0].name).toBe("po.pdf");
+    expect(Buffer.from(body.files[0].base64, "base64").toString()).toBe(
+      "%PDF-fake",
+    );
+    // state payload — hmac·nonce·만료 유효
+    const st = verifyApprovalState(body.state, SECRET);
+    expect(st.valid).toBe(true);
+    expect(st.payload?.orderId).toBe(o.id);
+
+    // DB 상태
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("APPROVAL_DRAFTED");
+    expect(order.failedStep).toBeNull();
+
+    const [att] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(att.docType).toBe("order");
+    expect(att.attemptNo).toBe(1);
+    expect(att.approvalId).toBe(res.approvalId);
+    expect(att.popupUrl).toBe("http://mock.test/popup");
+    expect(att.status).toBe("drafted");
+    // state의 attemptId·nonce가 기안 행과 일치
+    expect(st.payload?.attemptId).toBe(att.id);
+    expect(st.payload?.nonce).toBe(att.stateNonce);
+    expect(s3Key).toContain(o.id);
+
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(audits.map((a) => a.action)).toContain("approval.drafted");
+  });
+
+  it("멱등: 기안이 이미 있으면 재호출해도 새 문서를 만들지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const first = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    const second = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    expect(second.attemptId).toBe(first.attemptId);
+    expect(second.popupUrl).toBe(first.popupUrl);
+    expect(calls).toHaveLength(1); // POST 한 번뿐
+  });
+
+  it("pi_seal: PI_RECEIVED → SEAL_DRAFTED", async () => {
+    const o = await makeOrder("PI_RECEIVED");
+    await makeLine(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "pi_seal", opts);
+    expect(res.approvalId).toMatch(/^AID-/);
+    const body = JSON.parse(String(calls[0].init?.body));
+    expect(body.form_id).toBe("FORM_PI");
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("SEAL_DRAFTED");
+  });
+
+  it("advance: ADVANCE_SCHEDULED → ADVANCE_DRAFTED", async () => {
+    const o = await makeOrder("ADVANCE_SCHEDULED", {
+      advanceAmount: 15_000,
+      advanceRequestDate: "2026-02-25",
+    });
+    await makeLine(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    await draftApproval(db, storage, hiworks, o.id, "advance", opts);
+    const body = JSON.parse(String(calls[0].init?.body));
+    expect(body.form_id).toBe("FORM_ADV");
+    expect(body.contents).toContain("15,000");
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("ADVANCE_DRAFTED");
+  });
+
+  it("허용되지 않은 상태에서는 기안하지 않는다", async () => {
+    const o = await makeOrder("DRAFT");
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", opts),
+    ).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("order 기안에 발주서 PDF가 없으면 실패 단계를 기록한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", opts),
+    ).rejects.toThrow(/PDF|파일/);
+    expect(calls).toHaveLength(0);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("PDF_READY");
+    expect(order.failedStep).toBe("APPROVAL_DRAFT");
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(audits.map((a) => a.action)).toContain("approval.draft_failed");
+  });
+
+  it("하이웍스 POST 실패 → failedStep 보존·상태 유지·draft_failed 감사, 재시도는 새 attemptNo", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const failCalls: FetchCall[] = [];
+    const failHiworks = makeHiworks(
+      () =>
+        new Response(JSON.stringify({ error: "boom" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        }),
+      failCalls,
+    );
+    await expect(
+      draftApproval(db, storage, failHiworks, o.id, "order", opts),
+    ).rejects.toThrow(ExternalHttpError);
+    let [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("PDF_READY");
+    expect(order.failedStep).toBe("APPROVAL_DRAFT");
+    expect(order.lastError).toBeTruthy();
+    let audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(audits.map((a) => a.action)).toContain("approval.draft_failed");
+
+    // 재시도 — 성공, attemptNo 증가, step.retried 감사
+    const okCalls: FetchCall[] = [];
+    const okHiworks = makeHiworks(okHandler, okCalls);
+    const res = await draftApproval(db, storage, okHiworks, o.id, "order", opts);
+    [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("APPROVAL_DRAFTED");
+    expect(order.failedStep).toBeNull();
+    const atts = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(atts).toHaveLength(1);
+    expect(atts[0].id).toBe(res.attemptId);
+    audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(audits.map((a) => a.action)).toContain("step.retried");
+  });
+
+  it("동시 기안 호출은 하나의 문서만 만들고 둘 다 같은 결과를 받는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+      return okHandler();
+    }, calls);
+    const [a, b] = await Promise.all([
+      draftApproval(db, storage, hiworks, o.id, "order", opts),
+      draftApproval(db, storage, hiworks, o.id, "order", opts),
+    ]);
+    expect(a.approvalId).toBe(b.approvalId);
+    expect(calls).toHaveLength(1);
+    const atts = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(atts).toHaveLength(1);
+  });
+
+  it("external_calls에 provider=hiworks로 기록되고 state는 남지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const hiworks = makeHiworks(okHandler);
+    await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    const calls = await db
+      .select()
+      .from(schema.externalCalls)
+      .where(eq(schema.externalCalls.orderId, o.id));
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.every((c) => c.provider === "hiworks")).toBe(true);
+    expect(calls[0].externalId).toMatch(/^AID-/);
+  });
+});

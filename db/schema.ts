@@ -270,6 +270,8 @@ export const approvalAttempts = pgTable(
     attemptNo: integer("attempt_no").notNull().default(1),
     approvalId: text("approval_id"),
     approvalKey: text("approval_key"),
+    /** 기안 팝업(mock login_url) — 멱등 재호출 시 같은 URL을 돌려준다 */
+    popupUrl: text("popup_url"),
     /** 콜백 state payload 난수·만료 — HMAC·만료·발주 연결 검증의 기준 */
     stateNonce: text("state_nonce"),
     stateExpiresAt: timestamp("state_expires_at", { withTimezone: true }),

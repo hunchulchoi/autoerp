@@ -504,6 +504,9 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
       put: async () => {
         throw new Error("disk full");
       },
+      get: async () => {
+        throw new Error("no get");
+      },
     };
     await expect(
       generateOrderPdf(db, badStorage, o.id),
@@ -556,6 +559,7 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
         await new Promise((r) => setTimeout(r, 30));
         return inner.put(key, body);
       },
+      get: async (key: string) => inner.get(key),
     };
     const results = await Promise.allSettled([
       generateOrderPdf(db, slow, o.id),
@@ -664,6 +668,9 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
         await gate; // 승자가 커밋할 때까지 대기 후 실패
         throw new Error("late failure");
       },
+      get: async () => {
+        throw new Error("no get");
+      },
     };
     const loser = generateOrderPdf(db, loserStorage, o.id).catch((e) => e);
     await new Promise((r) => setTimeout(r, 20)); // 패자가 put 대기에 진입하도록
@@ -768,6 +775,9 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
       put: async (key: string, body: Buffer) => {
         captured = { key, body };
         throw new Error("write aborted"); // 파일 미기록 또는 부분 파일
+      },
+      get: async () => {
+        throw new Error("no get");
       },
     };
     await expect(

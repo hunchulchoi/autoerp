@@ -1,0 +1,115 @@
+# 하이웍스 결재 3종 팝업 기안 (ORDERAUTO-11)
+
+공고 요구: 전자결재 기안 3종 — **발주 품의**(`order`), **PI 명판 날인**(`pi_seal`),
+**선금 지급 요청**(`advance`). 서버가 문서 본문·첨부를 만들어 기안 API로 보내고,
+담당자는 돌아온 팝업 URL(`login_url`)을 열어 직접 상신한다. 자동 상신은 없다.
+
+## 구성
+
+- `lib/hiworks.ts` — `HiworksAdapter`: Port/Adapter. Mock(`/mock/hiworks`)과 실제
+  API를 같은 인터페이스로 호출.
+- `lib/approval-draft.ts` — 기안 서비스 + state payload 생성/검증 +
+  문서 본문 빌더.
+- `db/schema.ts` — `approval_attempts.popup_url` 컬럼 추가(마이그레이션 0007),
+  감사 액션 `approval.draft_failed` 추가.
+- `lib/order-pdf.ts` — `FileStorage`에 `get(key)` 추가(기안 첨부용 읽기).
+
+## 하이웍스 어댑터
+
+- `draftDocument(input, meta)` → `POST {baseUrl}/approval/documents`
+  - 요청: `form_id`, `subject`, `contents`, `callback_url`, `state`,
+    `files[{name, content_type, base64}]`, 선택 `modify_flags`.
+  - 응답: `approval_key`, `approval_id`, `login_url` →
+    `{ approvalKey, approvalId, popupUrl }`로 매핑.
+  - 응답에 식별자·URL이 빠지면 계약 위반 — `nonRetryable` 502로 즉시 실패.
+- `getDocument(approvalId, meta)` → `GET /approval/documents/{id}`
+  — 콜백 값과 재조회 결과를 대조하는 #12에서 사용.
+- 인증: `Authorization: Bearer`. 401/403은 `auth_error`로 분류되고 재시도·자동
+  토큰 재발급 없음(공고 오류 시나리오 4 — 관리자 알림은 호출부·운영 경로 몫).
+- 모든 호출은 `external_calls`에 `provider=hiworks`로 기록. 요청 요약에는
+  토큰·첨부 base64 원문·state 서명값을 남기지 않는다(파일명만 기록).
+
+## 기안 서비스 `draftApproval(db, storage, hiworks, orderId, docType, opts, actorId?)`
+
+흐름(한 트랜잭션 + advisory 잠금):
+
+1. `pg_advisory_xact_lock(hashtext(orderId:docType))` — 동시 기안 직렬화.
+2. 최신 시도 행 조회 — `approvalId`가 이미 있으면 기존 기안을 멱등 반환
+   (`reused: true`, 새 문서 만들지 않음).
+3. 상태 확인 — 문서 종류별 허용 상태가 아니면 `InvalidTransitionError`:
+
+   | docType  | 허용 상태                        | 성공 시 전이       | 실패 단계        |
+   |----------|----------------------------------|--------------------|------------------|
+   | order    | PDF_READY, APPROVAL_DRAFTED(재기안) | APPROVAL_DRAFTED   | APPROVAL_DRAFT   |
+   | pi_seal  | PI_RECEIVED, SEAL_DRAFTED        | SEAL_DRAFTED       | SEAL_DRAFT       |
+   | advance  | ADVANCE_SCHEDULED, ADVANCE_DRAFTED | ADVANCE_DRAFTED    | ADVANCE_DRAFT    |
+
+4. 본문·첨부 준비 — `order`는 `order_files`의 `order_pdf`가 필수(없으면 실패로
+   기록). `pi_seal`은 `pi` 파일이 있으면 첨부. `advance`는 첨부 없음.
+5. 시도 행 생성(attemptNo = 이전+1, `stateNonce`, `stateExpiresAt`) → state
+   payload 생성 → `hiworks.draftDocument`.
+6. 성공 시 시도 행에 `approvalId/approvalKey/popupUrl` 기록 + 주문 상태 전이 +
+   `approval.drafted` 감사 로그 — 한 트랜잭션.
+
+반환: `{ attemptId, approvalId, approvalKey, popupUrl, reused }` — 호출부는
+`popupUrl`을 담당자에게 보여준다.
+
+### 실패·재시도
+
+- 하이웍스 호출·데이터 준비 실패: 트랜잭션 롤백(시도 행도 남지 않음) →
+  주문의 `failedStep`(종류별 *_DRAFT)·`lastError` 보존 + `approval.draft_failed`
+  감사 로그(별도 커넥션). 상태는 진입 상태 그대로.
+- 실패 표시는 허용 상태일 때만 단다 — 다른 흐름이 이미 상태를 옮긴 건은 덮지
+  않는다(늦은 실패 오표기 방지).
+- 재실행 시 `failedStep`이 같은 단계면 `step.retried` 감사 로그 후 재시도.
+  시도 행은 새 attemptNo·nonce로 새로 발급.
+
+### 동시성
+
+- advisory 잠금으로 직렬화 — 패자는 승자의 커밋을 보고 같은 기안을 `reused`로
+  반환. 하이웍스 문서는 하나만 생성된다.
+- 행 잠금(FOR UPDATE)을 쓰지 않는 이유: 기안 호출 기록(`external_calls` insert)
+  이 다른 커넥션에서 `purchase_orders` FK의 FOR KEY SHARE를 요구해 데드락된다.
+- advisory 잠금은 HTTP 호출 동안 유지된다 — 데모 규모에서는 이중 기안 방지가
+  우선이며, 운영에서는 대기 시간 제한(lock_timeout)을 검토한다.
+
+## state payload (콜백 위변조 방지)
+
+기안 전에 만드는 JSON 문자열 — 하이웍스가 콜백에 그대로 돌려준다:
+
+```json
+{ "orderId": "…", "attemptId": "…", "nonce": "uuid",
+  "expiresAt": "ISO", "hmac": "hex" }
+```
+
+`hmac = HMAC_SHA256("{orderId}.{attemptId}.{nonce}.{expiresAt}", stateSecret)`.
+
+- `buildApprovalState(payload, secret)` — 생성.
+- `verifyApprovalState(state, secret, now)` — `{valid, reason?, payload?}`.
+  HMAC 상수시간 비교(timingSafeEqual)·만료·형식을 검사한다.
+- nonce·만료는 `approval_attempts.stateNonce/stateExpiresAt`에 보관.
+  콜백 처리(#12)는 여기에 더해 nonce 일회성 사용·approval_key 연결·
+  문서 재조회 대조까지 검증해야 한다 — 콜백만으로 상태를 확정하지 않는다.
+
+## 설정
+
+```ts
+{
+  callbackUrl: "…/api/approval/callback", // Mock이 전이 콜백을 보낼 주소
+  stateSecret: "…",                       // 서버 비밀키(.env, 커밋 금지)
+  formIds: { order: "…", pi_seal: "…", advance: "…" }, // 고객 제공 양식 ID
+  stateTtlMs: 24 * 60 * 60_000            // 기본 24h
+}
+```
+
+## 감사 로그
+
+- `approval.drafted` — docType·attemptId·attemptNo·approvalId.
+- `approval.draft_failed` — docType·step·error(500자 절단).
+- `step.retried` — 같은 실패 단계 재실행.
+
+## 남은 것 (후속 이슈)
+
+- 콜백 수신 검증·상태 재조회 대조·nonce 일회성 소비(#12).
+- 공장 메일 발송·만료형 다운로드 링크(#13).
+- invalid-token 시 관리자 알림 경로는 운영 알림(#16)과 함께 연결.

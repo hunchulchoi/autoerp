@@ -1,0 +1,477 @@
+/**
+ * 하이웍스 전자결재 3종 팝업 기안 (공고: 발주 품의·PI 명판 날인·선금 지급 요청).
+ *
+ * - 문서 본문·첨부를 만들어 POST /approval/documents로 기안하고,
+ *   돌아온 login_url(팝업)을 호출부에 돌려준다 — 담당자가 팝업에서 직접 상신.
+ * - 발주 품의(order)는 발주서 PDF를 Base64 첨부한다.
+ * - 콜백 위변조 방지용 state payload를 기안 전에 만든다:
+ *   {orderId, attemptId, nonce, expiresAt} + 서버 비밀키 HMAC.
+ *   검증은 verifyApprovalState — 콜백 수신 처리는 #12에서 이 값을 쓴다.
+ * - 실패 시 failedStep(APPROVAL_DRAFT·SEAL_DRAFT·ADVANCE_DRAFT)을 보존하고
+ *   재실행은 그 단계부터 — 시도마다 새 attemptNo·nonce를 발급한다.
+ * - 동시 호출은 (주문, 문서종류) advisory 잠금으로 직렬화 — 패자는 승자의
+ *   기안을 그대로 돌려받아 하이웍스 문서가 이중 생성되지 않는다.
+ */
+import { createHmac, randomUUID, timingSafeEqual } from "crypto";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { schema, type Db } from "../db";
+import type { ApprovalDocType } from "../db/schema";
+import {
+  InvalidTransitionError,
+  type FailedStep,
+  type OrderStatus,
+} from "./order-state";
+import { recordAudit } from "./audit";
+import type { HiworksAdapter, HiworksFile } from "./hiworks";
+import type { FileStorage } from "./order-pdf";
+
+type DbLike = Pick<Db, "select" | "update" | "insert" | "transaction">;
+
+// ---------- state payload (HMAC) ----------
+
+export interface ApprovalStatePayload {
+  orderId: string;
+  attemptId: string;
+  nonce: string;
+  expiresAt: string; // ISO
+}
+
+export interface SignedApprovalState extends ApprovalStatePayload {
+  hmac: string;
+}
+
+function signState(p: ApprovalStatePayload, secret: string): string {
+  return createHmac("sha256", secret)
+    .update(`${p.orderId}.${p.attemptId}.${p.nonce}.${p.expiresAt}`)
+    .digest("hex");
+}
+
+/** 기안 전에 콜백 검증용 state payload를 만든다 (JSON 문자열) */
+export function buildApprovalState(
+  p: Omit<ApprovalStatePayload, "expiresAt"> & { expiresAt: Date },
+  secret: string,
+): string {
+  const payload: ApprovalStatePayload = {
+    orderId: p.orderId,
+    attemptId: p.attemptId,
+    nonce: p.nonce,
+    expiresAt: p.expiresAt.toISOString(),
+  };
+  return JSON.stringify({ ...payload, hmac: signState(payload, secret) });
+}
+
+export type VerifyStateResult =
+  | { valid: true; payload: SignedApprovalState }
+  | {
+      valid: false;
+      reason: "malformed" | "hmac_mismatch" | "expired";
+      payload?: SignedApprovalState;
+    };
+
+/**
+ * 콜백 state 검증 — HMAC 일치·만료를 확인한다.
+ * nonce 일회성·approvalKey 연결·문서 재조회 대조는 콜백 처리(#12)에서 한다.
+ */
+export function verifyApprovalState(
+  state: string,
+  secret: string,
+  now = new Date(),
+): VerifyStateResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(state);
+  } catch {
+    return { valid: false, reason: "malformed" };
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    return { valid: false, reason: "malformed" };
+  }
+  const p = parsed as Partial<SignedApprovalState>;
+  if (
+    typeof p.orderId !== "string" ||
+    typeof p.attemptId !== "string" ||
+    typeof p.nonce !== "string" ||
+    typeof p.expiresAt !== "string" ||
+    typeof p.hmac !== "string"
+  ) {
+    return { valid: false, reason: "malformed" };
+  }
+  const expect = signState(p as ApprovalStatePayload, secret);
+  const a = Buffer.from(expect, "utf8");
+  const b = Buffer.from(p.hmac, "utf8");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { valid: false, reason: "hmac_mismatch", payload: p as SignedApprovalState };
+  }
+  const exp = Date.parse(p.expiresAt);
+  if (Number.isNaN(exp)) return { valid: false, reason: "malformed" };
+  if (exp <= now.getTime()) {
+    return { valid: false, reason: "expired", payload: p as SignedApprovalState };
+  }
+  return { valid: true, payload: p as SignedApprovalState };
+}
+
+// ---------- 문서 본문 ----------
+
+export interface DocModelOrder {
+  orderNo: string | null;
+  orderDate: string;
+  deliveryDate: string | null;
+  currency: string | null;
+  totalAmount: number | null;
+  slipNo: string | null;
+  advanceAmount: number | null;
+  advanceRequestDate: string | null;
+}
+
+export interface DocModelFactory {
+  code: string;
+  name: string;
+}
+
+export interface DocModelLine {
+  sku: string;
+  name: string;
+  qty: number;
+  unitCost: number;
+  amount: number;
+}
+
+export interface ApprovalDocument {
+  subject: string;
+  contents: string;
+  /** 첨부할 order_files 종류 — null이면 첨부 없음 */
+  fileKind: "order_pdf" | "pi" | null;
+}
+
+const fmt = (n: number | null | undefined) =>
+  n == null ? "-" : n.toLocaleString("ko-KR");
+
+/** 문서 종류별 제목·본문·첨부 규칙 */
+export function buildApprovalDocument(
+  docType: ApprovalDocType,
+  ctx: { order: DocModelOrder; factory: DocModelFactory; lines: DocModelLine[] },
+): ApprovalDocument {
+  const { order, factory, lines } = ctx;
+  const header = [
+    `발주번호: ${order.orderNo ?? "-"}`,
+    `발주일자: ${order.orderDate}`,
+    `공급공장: ${factory.name} (${factory.code})`,
+  ];
+  if (docType === "order") {
+    return {
+      subject: `[발주 품의] ${order.orderNo} — ${factory.name}`,
+      contents: [
+        ...header,
+        `납기요청일: ${order.deliveryDate ?? "-"}`,
+        `합계금액: ${fmt(order.totalAmount)} ${order.currency ?? ""}`.trim(),
+        `ERP 전표: ${order.slipNo ?? "-"}`,
+        "",
+        "품목:",
+        ...lines.map(
+          (l) => `- ${l.sku} ${l.name} × ${l.qty} = ${fmt(l.amount)}`,
+        ),
+        "",
+        "첨부: 발주서 PDF",
+      ].join("\n"),
+      fileKind: "order_pdf",
+    };
+  }
+  if (docType === "pi_seal") {
+    return {
+      subject: `[PI 명판 날인] ${order.orderNo} — ${factory.name}`,
+      contents: [
+        ...header,
+        `ERP 전표: ${order.slipNo ?? "-"}`,
+        "",
+        "공장 회신 PI의 명판 날인을 요청한다.",
+      ].join("\n"),
+      fileKind: "pi",
+    };
+  }
+  return {
+    subject: `[선금 지급 요청] ${order.orderNo} — ${factory.name}`,
+    contents: [
+      ...header,
+      `선금 요청액: ${fmt(order.advanceAmount)} ${order.currency ?? ""}`.trim(),
+      `선금 요청일: ${order.advanceRequestDate ?? "-"}`,
+      `합계금액: ${fmt(order.totalAmount)} ${order.currency ?? ""}`.trim(),
+    ].join("\n"),
+    fileKind: null,
+  };
+}
+
+// ---------- 기안 서비스 ----------
+
+interface DocDef {
+  allowedFrom: readonly OrderStatus[];
+  target: OrderStatus;
+  step: FailedStep;
+  /** 첨부 필수 여부 — order만 필수(발주서 PDF), pi는 있으면 첨부 */
+  fileRequired: boolean;
+}
+
+const DOC_DEFS: Record<ApprovalDocType, DocDef> = {
+  order: {
+    allowedFrom: ["PDF_READY", "APPROVAL_DRAFTED"],
+    target: "APPROVAL_DRAFTED",
+    step: "APPROVAL_DRAFT",
+    fileRequired: true,
+  },
+  pi_seal: {
+    allowedFrom: ["PI_RECEIVED", "SEAL_DRAFTED"],
+    target: "SEAL_DRAFTED",
+    step: "SEAL_DRAFT",
+    fileRequired: false,
+  },
+  advance: {
+    allowedFrom: ["ADVANCE_SCHEDULED", "ADVANCE_DRAFTED"],
+    target: "ADVANCE_DRAFTED",
+    step: "ADVANCE_DRAFT",
+    fileRequired: false,
+  },
+};
+
+export interface ApprovalDraftOptions {
+  /** 콜백 수신 URL — Mock이 전이 시 이 주소로 GET 콜백을 보낸다 */
+  callbackUrl: string;
+  /** state HMAC 서버 비밀키 */
+  stateSecret: string;
+  /** 문서 종류별 하이웍스 양식 ID (고객 제공값, 데모는 합성) */
+  formIds: Record<ApprovalDocType, string>;
+  /** state 만료 시각 — 기본 24시간 */
+  stateTtlMs?: number;
+}
+
+export interface DraftApprovalResult {
+  attemptId: string;
+  approvalId: string;
+  approvalKey: string;
+  popupUrl: string;
+  /** true면 기존 기안을 돌려준 것(멱등·동시 호출 패자) */
+  reused: boolean;
+}
+
+/**
+ * 결재 문서를 기안하고 팝업 URL을 돌려준다.
+ *
+ * (orderId, docType) 단위 advisory 잠금으로 기안을 직렬화한다 — 동시 호출의
+ * 패자는 잠금 대기 뒤 승자가 커밋한 기안을 보고 수렴해 이중 기안을 막는다.
+ * 행 잠금(FOR UPDATE)을 쓰지 않는 이유: 기안 호출 기록(external_calls)이
+ * 다른 커넥션에서 purchase_orders FK의 FOR KEY SHARE를 요구해 데드락된다.
+ */
+export async function draftApproval(
+  db: DbLike,
+  storage: FileStorage,
+  hiworks: HiworksAdapter,
+  orderId: string,
+  docType: ApprovalDocType,
+  opts: ApprovalDraftOptions,
+  actorId?: string,
+): Promise<DraftApprovalResult> {
+  const def = DOC_DEFS[docType];
+  let pastChecks = false;
+  try {
+    return await db.transaction(async (tx) => {
+      // (주문, 문서종류) 직렬화 — 트랜잭션 종료 시 자동 해제
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${orderId} || ':' || ${docType}))`,
+      );
+      const [order] = await tx
+        .select()
+        .from(schema.purchaseOrders)
+        .where(eq(schema.purchaseOrders.id, orderId))
+        .limit(1);
+      if (!order) throw new Error(`order not found: ${orderId}`);
+
+      const latest = await tx
+        .select()
+        .from(schema.approvalAttempts)
+        .where(
+          and(
+            eq(schema.approvalAttempts.orderId, orderId),
+            eq(schema.approvalAttempts.docType, docType),
+          ),
+        )
+        .orderBy(desc(schema.approvalAttempts.attemptNo))
+        .limit(1)
+        .then((r) => r[0]);
+
+      // 이미 기안된 문서가 있으면 새로 만들지 않고 같은 팝업을 돌려준다
+      if (latest?.approvalId && latest.popupUrl) {
+        return {
+          attemptId: latest.id,
+          approvalId: latest.approvalId,
+          approvalKey: latest.approvalKey ?? "",
+          popupUrl: latest.popupUrl,
+          reused: true,
+        };
+      }
+
+      if (!def.allowedFrom.includes(order.status)) {
+        throw new InvalidTransitionError(order.status, def.target);
+      }
+      pastChecks = true;
+
+      const [factory] = await tx
+        .select()
+        .from(schema.factories)
+        .where(eq(schema.factories.id, order.factoryId))
+        .limit(1);
+      if (!factory) throw new Error(`factory not found: ${order.factoryId}`);
+      const lines = await tx
+        .select({
+          sku: schema.items.sku,
+          name: schema.items.name,
+          qty: schema.orderLines.finalQty,
+          unitCost: schema.orderLines.unitCost,
+          amount: schema.orderLines.lineAmount,
+        })
+        .from(schema.orderLines)
+        .innerJoin(schema.items, eq(schema.orderLines.itemId, schema.items.id))
+        .where(eq(schema.orderLines.orderId, orderId));
+
+      const doc = buildApprovalDocument(docType, { order, factory, lines });
+
+      // 첨부 파일 — order는 발주서 PDF 필수, pi_seal은 있으면 첨부
+      const files: HiworksFile[] = [];
+      if (doc.fileKind) {
+        const file = await tx
+          .select()
+          .from(schema.orderFiles)
+          .where(
+            and(
+              eq(schema.orderFiles.orderId, orderId),
+              eq(schema.orderFiles.kind, doc.fileKind),
+            ),
+          )
+          .orderBy(desc(schema.orderFiles.createdAt))
+          .limit(1)
+          .then((r) => r[0]);
+        if (!file && def.fileRequired) {
+          throw new Error(
+            `기안 첨부 파일이 없다 (kind=${doc.fileKind}) — 먼저 발주서 PDF를 생성할 것`,
+          );
+        }
+        if (file) {
+          const buf = await storage.get(file.s3Key);
+          files.push({
+            name: file.fileName,
+            contentType: "application/octet-stream",
+            base64: buf.toString("base64"),
+          });
+        }
+      }
+
+      // 시도 행을 먼저 확보 — state payload가 attemptId·nonce를 참조한다
+      const attemptNo = (latest?.attemptNo ?? 0) + 1;
+      const nonce = randomUUID();
+      const expiresAt = new Date(Date.now() + (opts.stateTtlMs ?? 24 * 60 * 60_000));
+      const [attempt] = await tx
+        .insert(schema.approvalAttempts)
+        .values({
+          orderId,
+          docType,
+          attemptNo,
+          stateNonce: nonce,
+          stateExpiresAt: expiresAt,
+          status: "drafted",
+        })
+        .returning();
+      const state = buildApprovalState(
+        { orderId, attemptId: attempt.id, nonce, expiresAt },
+        opts.stateSecret,
+      );
+
+      const res = await hiworks.draftDocument(
+        {
+          formId: opts.formIds[docType],
+          subject: doc.subject,
+          contents: doc.contents,
+          callbackUrl: opts.callbackUrl,
+          state,
+          files: files.length ? files : undefined,
+        },
+        {
+          operation: `approval.draft.${docType}`,
+          correlationId: `draft-${attempt.id}`,
+          idempotencyKey: `approval-draft-${attempt.id}`,
+          orderId,
+        },
+      );
+
+      await tx
+        .update(schema.approvalAttempts)
+        .set({
+          approvalId: res.approvalId,
+          approvalKey: res.approvalKey,
+          popupUrl: res.popupUrl,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.approvalAttempts.id, attempt.id));
+
+      // 상태 전이 — 잠금 안에서 검사했으므로 그대로 전이
+      await tx
+        .update(schema.purchaseOrders)
+        .set({
+          status: def.target,
+          failedStep: null,
+          lastError: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.purchaseOrders.id, orderId));
+
+      if (order.failedStep === def.step) {
+        await recordAudit(tx, {
+          orderId,
+          actorId,
+          action: "step.retried",
+          detail: { step: def.step },
+        });
+      }
+      await recordAudit(tx, {
+        orderId,
+        actorId,
+        action: "approval.drafted",
+        detail: {
+          docType,
+          attemptId: attempt.id,
+          attemptNo,
+          approvalId: res.approvalId,
+        },
+      });
+      return {
+        attemptId: attempt.id,
+        approvalId: res.approvalId,
+        approvalKey: res.approvalKey,
+        popupUrl: res.popupUrl,
+        reused: false,
+      };
+    });
+  } catch (e) {
+    // 검증 이전 오류(없는 주문·상태 불일치)는 단계 실패가 아니다 — 그대로 전파.
+    // 검증 이후(데이터 준비·하이웍스 호출) 실패는 실패 단계를 보존한다.
+    if (!pastChecks) throw e;
+    const message = e instanceof Error ? e.message : String(e);
+    // 늦은 실패 기록 — 다른 흐름이 상태를 옮긴 건은 건드리지 않는다
+    const marked = await db
+      .update(schema.purchaseOrders)
+      .set({ failedStep: def.step, lastError: message, updatedAt: new Date() })
+      .where(
+        and(
+          eq(schema.purchaseOrders.id, orderId),
+          // 허용 상태일 때만 실패 표시 — 이미 진행된 건을 덮지 않는다
+          inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
+        ),
+      )
+      .returning({ id: schema.purchaseOrders.id });
+    if (marked.length > 0) {
+      await recordAudit(db, {
+        orderId,
+        actorId,
+        action: "approval.draft_failed",
+        detail: { docType, step: def.step, error: message.slice(0, 500) },
+      });
+    }
+    throw e;
+  }
+}

@@ -1,0 +1,3 @@
+ALTER TABLE "audit_logs" DROP CONSTRAINT "audit_logs_action_chk";--> statement-breakpoint
+ALTER TABLE "approval_attempts" ADD COLUMN "popup_url" text;--> statement-breakpoint
+ALTER TABLE "audit_logs" ADD CONSTRAINT "audit_logs_action_chk" CHECK (action = any(array['order.judged','order.confirmed','order.canceled','line.adjusted','promotion.requested','promotion.responded','erp.registered','erp.failed','erp.verified','erp.verification_failed','pdf.generated','pdf.failed','approval.drafted','approval.draft_failed','approval.submitted','approval.completed','approval.rejected','approval.canceled','approval.deleted','callback.received','callback.rejected','mail.sent','mail.failed','step.retried','pi.received','advance.scheduled']));
