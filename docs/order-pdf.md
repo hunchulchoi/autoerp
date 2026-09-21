@@ -54,7 +54,9 @@ PDF 1종을 생성해 발주 건에 연결하고, 건별 파일 이력을 남긴
 3. 라인·창고·납기·통화·금액은 ERP 검증을 통과한 `slipRequest` 스냅샷 기준
    (`lines`가 비어있거나 스냅샷이 없으면 현재 DB 재구성 — 레거시 호환).
    스냅샷에 `warehouseCode`가 없으면 주문의 `warehouseId`로 보완하고,
-   합계금액이 없으면 라인 금액 합산으로 폴백한다.
+   합계금액이 없으면 라인 금액 합산으로 폴백한다. 공장은 스냅샷의
+   `factoryCode`로 조회해 전표 요청과 같은 공장으로 고정한다(공장명·선금
+   조건 등 기준정보 필드는 현재 DB값 — 마스터 변경 시 차이가 날 수 있음).
    데이터 준비·검증도 실패 처리 범위 안이라 조회·검증 오류도 `PDF_GENERATE`로
    기록된다.
 4. 렌더 → 시도별 불변 키로 `storage.put` → 한 트랜잭션에 상태 전이
@@ -71,7 +73,7 @@ PDF 1종을 생성해 발주 건에 연결하고, 건별 파일 이력을 남긴
 - `audit_logs.action` CHECK에 `pdf.failed` 추가 (마이그레이션 0005).
 - `order_files` 부분 UNIQUE `order_files_order_pdf_uniq` (마이그레이션 0006).
 
-## 테스트 (`tests/order-pdf.test.ts`, 23개)
+## 테스트 (`tests/order-pdf.test.ts`, 26개)
 
 - `buildOrderPdfModel`: 양식 필드 수·라벨(5·6·7) 검증, 발주번호·라인 없음 거부.
 - `renderOrderPdf`: 유효한 PDF 바이너리, 60행 다중 페이지 분할, 긴 품목명·
@@ -85,7 +87,8 @@ PDF 1종을 생성해 발주 건에 연결하고, 건별 파일 이력을 남긴
   승자 커밋 후 늦게 실패한 패자가 성공 건을 실패로 표시하지 않음,
   `slipRequest` 스냅샷 경로(DB 라인 없이 생성)·빈 스냅샷 라인 DB 폴백,
   `ERP_VERIFIED`+기존 파일 멱등+상태 복구, `PDF_READY`+파일 없음 복구
-  재생성.
+  재생성, 한 페이지 초과 행 렌더 거부→PDF_GENERATE 실패 기록,
+  `PDF_READY`+파일+잔여 PDF_GENERATE 실패 표시 정리.
 
 ## 이후 이슈 연결
 

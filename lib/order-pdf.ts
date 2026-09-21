@@ -202,9 +202,18 @@ export function renderOrderPdf(
     section("■ 품목 내역");
     drawRow(model.tableColumns);
     separator();
+    // 새 페이지에는 헤더+구분선이 먼저 출력되므로 그 높이를 뺀 값이 한 행의 한계
+    const usablePage =
+      pageBottom() - doc.page.margins.top - rowHeight(model.tableColumns) - 4;
     for (const l of model.lines) {
       const cells = lineCells(l);
-      if (doc.y + rowHeight(cells) > pageBottom()) {
+      const h = rowHeight(cells);
+      // 한 페이지보다 긴 행은 열이 페이지에 걸쳐 찢어진다 — 렌더하지 않고
+      // 거부해 PDF_GENERATE 실패 단계로 보낸다
+      if (h > usablePage) {
+        throw new Error(`행이 한 페이지를 넘는다 — 품목(${l.sku}) 데이터를 줄여야 한다`);
+      }
+      if (doc.y + h > pageBottom()) {
         newPage();
         drawRow(model.tableColumns);
         separator();
@@ -213,16 +222,23 @@ export function renderOrderPdf(
     }
     doc.moveDown();
 
-    // 거래조건 7개 항목 — 표 이후 x가 끝에 남으므로 좌표를 명시한다
+    // 거래조건 7개 항목 — 표 이후 x가 끝에 남으므로 좌표를 명시한다.
+    // 제목+첫 항목이 함께 들어갈 수 없으면 먼저 페이지를 넘긴다(고립 제목 방지).
+    doc.fontSize(10);
+    const termText = (t: PdfField) => `${t.label}: ${t.value}`;
+    const termHeight = (t: PdfField) =>
+      doc.heightOfString(termText(t), { width: contentWidth });
+    if (
+      model.terms.length > 0 &&
+      doc.y + 30 + termHeight(model.terms[0]) > pageBottom()
+    ) {
+      newPage();
+    }
     section("■ 거래 조건");
     doc.fontSize(10);
     for (const t of model.terms) {
-      const text = `${t.label}: ${t.value}`;
-      // 항목이 여러 줄로 길어질 수 있으니 실제 높이를 측정해 페이지를 넘긴다
-      if (doc.y + doc.heightOfString(text, { width: contentWidth }) > pageBottom()) {
-        newPage();
-      }
-      doc.text(text, MARGIN, doc.y, { width: contentWidth });
+      if (doc.y + termHeight(t) > pageBottom()) newPage();
+      doc.text(termText(t), MARGIN, doc.y, { width: contentWidth });
     }
     doc.end();
   });
@@ -282,23 +298,38 @@ export async function generateOrderPdf(
     .limit(1)
     .then((r) => r[0]);
   // 이미 연결된 발주서는 재생성하지 않고 돌려준다(멱등).
-  // ERP_VERIFIED+파일 조합이면 다음 단계로 진행할 수 있게 상태를 복구한다.
+  // 파일은 있는데 상태가 ERP_VERIFIED거나 PDF_GENERATE 실패 표시가 남은 건은
+  // 복구해 다음 단계 진입을 보장한다 — 후속 단계(APPROVAL_DRAFT 등)의 실패
+  // 표시는 지우지 않는다.
   if (existing) {
-    if (order.status === "ERP_VERIFIED") {
-      await db
+    const healStatus = order.status === "ERP_VERIFIED";
+    const clearFailure = order.failedStep === "PDF_GENERATE";
+    if (healStatus || clearFailure) {
+      const healed = await db
         .update(schema.purchaseOrders)
         .set({
-          status: "PDF_READY",
-          failedStep: null,
-          lastError: null,
+          ...(healStatus ? { status: "PDF_READY" as const } : {}),
+          ...(clearFailure ? { failedStep: null, lastError: null } : {}),
           updatedAt: new Date(),
         })
         .where(
           and(
             eq(schema.purchaseOrders.id, orderId),
-            eq(schema.purchaseOrders.status, "ERP_VERIFIED"),
+            inArray(schema.purchaseOrders.status, [
+              "ERP_VERIFIED",
+              "PDF_READY",
+            ]),
           ),
-        );
+        )
+        .returning({ id: schema.purchaseOrders.id });
+      if (healed.length > 0) {
+        await recordAudit(db, {
+          orderId,
+          actorId,
+          action: "pdf.generated",
+          detail: { s3Key: existing.s3Key, fileName: existing.fileName, reused: true },
+        });
+      }
     }
     return { fileId: existing.id, s3Key: existing.s3Key, fileName: existing.fileName };
   }
@@ -323,7 +354,7 @@ export async function generateOrderPdf(
     let lines: OrderPdfModel["lines"];
     let warehouseCode: string | null = null;
     const snap = order.slipRequest as
-      | { lines?: { sku: string; name: string; qty: number; unitCost: number; amount: number }[]; warehouseCode?: string | null; currency?: string | null; deliveryDate?: string | null; totalAmount?: number | null }
+      | { lines?: { sku: string; name: string; qty: number; unitCost: number; amount: number }[]; warehouseCode?: string | null; currency?: string | null; deliveryDate?: string | null; totalAmount?: number | null; factoryCode?: string }
       | null;
     if (snap && Array.isArray(snap.lines) && snap.lines.length > 0) {
       lines = snap.lines;
@@ -372,12 +403,25 @@ export async function generateOrderPdf(
       slipNo: order.slipNo,
     };
 
-    const [factory] = await db
-      .select()
-      .from(schema.factories)
-      .where(eq(schema.factories.id, order.factoryId))
-      .limit(1);
-    if (!factory) throw new Error(`factory not found: ${order.factoryId}`);
+    // 공장은 스냅샷의 factoryCode로 찾아 전표 요청과 같은 공장으로 고정한다
+    const factory = snap?.factoryCode
+      ? await db
+          .select()
+          .from(schema.factories)
+          .where(eq(schema.factories.code, snap.factoryCode))
+          .limit(1)
+          .then((r) => r[0])
+      : await db
+          .select()
+          .from(schema.factories)
+          .where(eq(schema.factories.id, order.factoryId))
+          .limit(1)
+          .then((r) => r[0]);
+    if (!factory) {
+      throw new Error(
+        `factory not found: ${snap?.factoryCode ?? order.factoryId}`,
+      );
+    }
 
     const model = buildOrderPdfModel(effectiveOrder, factory, warehouseCode, lines);
     const pdf = await renderOrderPdf(model);
@@ -441,6 +485,14 @@ export async function generateOrderPdf(
     const message = e instanceof Error ? e.message : String(e);
     try {
       await db.transaction(async (tx) => {
+        // 주문 행 잠금(FOR UPDATE)으로 성공 경로와 직렬화 — 승자 트랜잭션
+        // 커밋을 기다린 뒤 파일 연결 여부를 확인해야 늦은 실패가 성공 건을
+        // 덮지 않는다. 쓰기 없이 잠금만 건다.
+        await tx
+          .select({ id: schema.purchaseOrders.id })
+          .from(schema.purchaseOrders)
+          .where(eq(schema.purchaseOrders.id, orderId))
+          .for("update");
         // 파일이 이미 연결된 건(동시 승자가 커밋 완료)에는 실패를 기록하지 않는다
         const linked = await tx
           .select({ id: schema.orderFiles.id })

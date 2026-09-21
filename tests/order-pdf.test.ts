@@ -172,6 +172,28 @@ describe("renderOrderPdf (pdfkit 렌더링)", () => {
     expect(buf.subarray(0, 5).toString()).toBe("%PDF-");
   });
 
+  it("한 페이지보다 긴 행은 열이 찢어지므로 거부한다", async () => {
+    const m = buildOrderPdfModel(
+      {
+        orderNo: "PO-PF-20260220-01",
+        orderDate: "2026-02-20",
+        deliveryDate: "2026-02-25",
+        currency: "KRW",
+        totalAmount: 100,
+        slipNo: "SLIP-1",
+      },
+      {
+        code: "PF",
+        name: "테스트공장",
+        contactEmail: "pf@test.local",
+        advanceRatio: 0.3,
+        advanceDays: 7,
+      },
+      "W1",
+      [{ sku: "A1", name: "가".repeat(2000), qty: 1, unitCost: 10, amount: 10 }],
+    );
+    await expect(renderOrderPdf(m)).rejects.toThrow(/한 페이지/);
+  });
   // 비압축 스트림에서 텍스트 위치(Tm)를 읽어 레이아웃을 검증한다.
   // pdfkit은 `1 0 0 1 x y Tm` 다음 `/F? size Tf` 순으로 쓴다.
   // Tm의 y는 PDF 좌표(아래 원점)라 행이 아래로 갈수록 감소한다.
@@ -673,6 +695,27 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
     expect((await getOrder(o.id)).status).toBe("PDF_READY");
   });
 
+  it("PDF_READY+파일 있는 건의 남은 실패 표시도 함께 지운다", async () => {
+    const o = await makeOrder("PDF_READY", {
+      orderNo: "PO-PF-20260220-13",
+      slipNo: "SLIP-P13",
+      failedStep: "PDF_GENERATE",
+      lastError: "이전 오류",
+    });
+    await db.insert(schema.orderFiles).values({
+      orderId: o.id,
+      kind: "order_pdf",
+      s3Key: `orders/${o.id}/pre.pdf`,
+      fileName: "pre.pdf",
+    });
+    const res = await generateOrderPdf(db, storage, o.id);
+    expect(res.fileName).toBe("pre.pdf");
+    const after = await getOrder(o.id);
+    expect(after.status).toBe("PDF_READY");
+    expect(after.failedStep).toBeNull();
+    expect(after.lastError).toBeNull();
+  });
+
   it("PDF_READY인데 파일이 없는 깨진 건은 재생성으로 복구된다", async () => {
     const o = await makeOrder("PDF_READY", {
       orderNo: "PO-PF-20260220-09",
@@ -689,6 +732,29 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
       .where(eq(schema.orderFiles.orderId, o.id));
     expect(files).toHaveLength(1);
     expect((await getOrder(o.id)).status).toBe("PDF_READY");
+  });
+
+  it("한 페이지를 넘는 행 데이터는 렌더 거부로 PDF_GENERATE 실패가 된다", async () => {
+    const o = await makeOrder("ERP_VERIFIED", {
+      orderNo: "PO-PF-20260220-14",
+      slipNo: "SLIP-P14",
+      slipRequest: {
+        lines: [
+          { sku: "A1", name: "가".repeat(2000), qty: 1, unitCost: 10, amount: 10 },
+        ],
+      },
+    });
+    await expect(generateOrderPdf(db, storage, o.id)).rejects.toThrow(
+      /한 페이지/,
+    );
+    const after = await getOrder(o.id);
+    expect(after.status).toBe("ERP_VERIFIED");
+    expect(after.failedStep).toBe("PDF_GENERATE");
+    const files = await db
+      .select()
+      .from(schema.orderFiles)
+      .where(eq(schema.orderFiles.orderId, o.id));
+    expect(files).toHaveLength(0);
   });
 
   it("부분 쓰기 후 실패한 저장은 파일을 연결하지 않고 실패 단계를 보존한다", async () => {
