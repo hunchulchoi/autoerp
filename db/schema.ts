@@ -14,6 +14,7 @@ import {
   primaryKey,
 } from "drizzle-orm/pg-core";
 import { ORDER_STATUSES, FAILED_STEPS } from "../lib/order-state";
+import { AUDIT_ACTIONS } from "../lib/audit-actions";
 
 /** 데모 역할: 발주담당 / 영업 / 원가열람 관리자 (공고: 원가는 제한 인원만) */
 export const USER_ROLES = ["order_manager", "sales", "cost_admin"] as const;
@@ -374,7 +375,7 @@ export const auditLogs = pgTable(
     actorId: uuid("actor_id").references(() => users.id, {
       onDelete: "set null",
     }),
-    action: text("action").notNull(),
+    action: text("action", { enum: AUDIT_ACTIONS }).notNull(),
     detail: jsonb("detail"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
