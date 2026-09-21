@@ -43,7 +43,9 @@ export async function runExternalCall<T>(
       operation: meta.operation,
       correlationId: meta.correlationId,
       idempotencyKey: meta.idempotencyKey ?? null,
-      requestSummary: meta.requestSummary ?? null,
+      requestSummary: meta.requestSummary
+        ? (summarize(meta.requestSummary) as Record<string, unknown>)
+        : null,
       responseSummary: (responseSummary as Record<string, unknown>) ?? null,
       attempt: attempt + (meta.attemptOffset ?? 0),
       result,
@@ -102,24 +104,40 @@ function safeExtract<T>(
   }
 }
 
-const SENSITIVE_KEY_RE =
-  /token|secret|password|passwd|session|authorization|credential|api_?key|cert_?key|state|hmac|signature|base64/i;
+const SENSITIVE_WORD =
+  "token|secret|password|passwd|session|authorization|credential|api_?key|cert_?key|state|hmac|signature|base64|private_?key";
+const SENSITIVE_KEY_RE = new RegExp(SENSITIVE_WORD, "i");
 // URL 형 값은 쿼리·프래그먼트를 잘라 기록한다 — 팝업/콜백 URL에 토큰이
 // 실릴 수 있어 원문을 남기지 않는다
 const URL_KEY_RE = /url|uri|link|href|redirect/i;
 const BEARER_RE = /Bearer\s+\S+/gi;
+// 평문에 섞인 URL — 쿼리·프래그먼트 제거
+const EMBEDDED_URL_RE = /https?:\/\/[^\s"'<>)\]}]+/gi;
+// 평문에 섞인 민감 key=value·key: value — 에러 메시지·문자열화된 JSON 안의
+// state·hmac·base64·토큰 값을 지운다
+const SENSITIVE_ASSIGN_RE = new RegExp(
+  `\\b(?:${SENSITIVE_WORD})\\b["']?\\s*[=:]\\s*["']?[^\\s;,)\\]}'"]+`,
+  "gi",
+);
 const MAX_STRING = 500;
 const MAX_DEPTH = 3;
 const MAX_KEYS = 20;
 
 /**
- * 응답 요약 저장용 축소 — 민감 키 마스킹, 문자열·깊이·키 수·배열 제한.
+ * 요약 저장용 축소 — 민감 키 마스킹, 문자열·깊이·키 수·배열 제한.
  * 중첩 원시값(숫자·불리언·null)은 그대로 보존한다.
+ * 문자열 안의 Bearer 토큰·URL 쿼리·민감 key=value도 스크럽한다 — 에러
+ * 메시지나 문자열화된 JSON으로 우회 유출되는 것을 막는다.
  */
 export function summarize(out: unknown, depth = 0): unknown {
   if (out === null || out === undefined) return out;
   if (typeof out === "string") {
-    const masked = out.replace(BEARER_RE, "Bearer ***");
+    let masked = out
+      .replace(BEARER_RE, "Bearer ***")
+      .replace(EMBEDDED_URL_RE, (u) => u.split(/[?#]/)[0]);
+    masked = masked.replace(SENSITIVE_ASSIGN_RE, (m) =>
+      m.replace(/[^=:]*$/, "***"),
+    );
     return masked.length > MAX_STRING
       ? `${masked.slice(0, MAX_STRING)}…`
       : masked;

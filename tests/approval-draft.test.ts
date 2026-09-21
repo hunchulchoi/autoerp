@@ -675,7 +675,16 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       .returning();
     const calls: FetchCall[] = [];
     const hiworks = makeHiworks(okHandler, calls);
-    const pending = draftApproval(db, storage, hiworks, o.id, "order", opts);
+    // 유예를 짧게 — 만료 후 유예가 지나야 대기자의 재-claim이 진행된다
+    const graceOpts = { ...opts, reclaimGraceMs: 100 };
+    const pending = draftApproval(
+      db,
+      storage,
+      hiworks,
+      o.id,
+      "order",
+      graceOpts,
+    );
     // 대기자가 "리스 만료·오류 없음"을 본 뒤 재-claim하기 직전에 형제의 실패가
     // 커밋되는 창을 재현한다 — advisory 잠금을 선점해 대기자의 claim을 붙잡고,
     // 그 사이에 lastError를 쓴다
@@ -705,6 +714,137 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
     expect(res.attemptId).toBe(att.id);
     expect(calls).toHaveLength(1);
+  });
+
+  it("기다린 시도가 결과 없이 리스·유예를 넘기면 대기자는 '결과 불명'으로 끝나고 재전송하지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // 형제가 claim까지 커밋하고 결과·오류 없이 사라진 상태 — 리스는 곧 만료
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: new Date(Date.now() + 600),
+        leaseToken: "sibling-token",
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const graceOpts = { ...opts, reclaimGraceMs: 100 };
+    // 대기자는 리스+유예까지 기다린 뒤에도 재전송하지 않고 결과 불명으로 끝낸다
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", graceOpts),
+    ).rejects.toThrow("결과 불명");
+    expect(calls).toHaveLength(0);
+    const [attAfter] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.id, att.id));
+    expect(attAfter.approvalId).toBeNull();
+    // 대기 경로에서 나온 오류는 실패 단계를 찍지 않는다 — 소유자 책임 영역
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBeNull();
+    // 이 시도를 기다리지 않은 새 호출(명시적 재시도)은 같은 행으로 재개한다
+    const res = await draftApproval(
+      db,
+      storage,
+      hiworks,
+      o.id,
+      "order",
+      graceOpts,
+    );
+    expect(res.attemptId).toBe(att.id);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("대기 중 주문이 허용 상태를 벗어나면 전이 오류만 나고 실패 단계를 찍지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: new Date(Date.now() + 600),
+        leaseToken: "sibling-token",
+        status: "drafted",
+      })
+      .returning();
+    void att;
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const pending = draftApproval(db, storage, hiworks, o.id, "order", {
+      ...opts,
+      reclaimGraceMs: 100,
+    });
+    // 대기 중에 주문이 취소됐다 — 재-claim이 InvalidTransition으로 끝난다
+    await new Promise((r) => setTimeout(r, 150));
+    await db
+      .update(schema.purchaseOrders)
+      .set({ status: "CANCELED" })
+      .where(eq(schema.purchaseOrders.id, o.id));
+    await expect(pending).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+    // 대기자의 전이 오류는 이 호출의 실패가 아니다 — failedStep·감사 없음
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBeNull();
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(audits.filter((a) => a.action === "approval.draft_failed")).toHaveLength(0);
+  });
+
+  it("실패 마커만 남은 시도를 재개하면 유실된 실패 감사를 보충한다", async () => {
+    const o = await makeOrder("PDF_READY", { failedStep: "APPROVAL_DRAFT" });
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // ㉠(마커·주문 표시)만 커밋되고 ㉡(감사)이 롤백된 잔여 상태
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        lastError: "hiworks POST /approval/documents → 500 boom",
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    expect(res.attemptId).toBe(att.id);
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    // 유실된 실패 감사가 복구됐다
+    const failed = audits.filter((a) => a.action === "approval.draft_failed");
+    expect(failed).toHaveLength(1);
+    const fd = failed[0].detail as { attemptId?: string; recovered?: boolean };
+    expect(fd.attemptId).toBe(att.id);
+    expect(fd.recovered).toBe(true);
+    // 정상 경로의 감사도 함께 남는다
+    expect(audits.map((a) => a.action)).toContain("step.retried");
+    expect(audits.map((a) => a.action)).toContain("approval.drafted");
   });
 
   it("실패 부기(감사 insert)가 실패해도 시도의 lastError 마커는 남는다", async () => {
@@ -765,7 +905,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(res.attemptId).toBe(att.id);
   });
 
-  it("리스 만료 후 형제가 인계하면 늦은 응답은 고아로 기록되고 형제 결과로 수렴한다", async () => {
+  it("리스 만료 후 새 호출이 인계하면 늦은 응답은 고아로 기록되고 인계 결과로 수렴한다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
     await attachPdf(o.id);
@@ -774,7 +914,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     const hiworks = makeHiworks(async () => {
       const seq = ++n; // 지연 전에 고정 — 늦은 응답이 증가한 n을 읽지 않게
       if (seq === 1) {
-        // 첫 호출은 리스(200ms)보다 오래 걸린다 — 형제가 만료 후 인계한다
+        // 첫 호출은 리스(200ms)+유예보다 오래 걸린다 — 새 호출이 만료 후 인계한다
         await new Promise((r) => setTimeout(r, 900));
       }
       return new Response(
@@ -786,11 +926,13 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }, calls);
-    const leaseOpts = { ...opts, draftLeaseMs: 200 };
-    const [r1, r2] = await Promise.allSettled([
-      draftApproval(db, storage, hiworks, o.id, "order", leaseOpts),
-      draftApproval(db, storage, hiworks, o.id, "order", leaseOpts),
-    ]);
+    const leaseOpts = { ...opts, draftLeaseMs: 200, reclaimGraceMs: 50 };
+    const slow = draftApproval(db, storage, hiworks, o.id, "order", leaseOpts);
+    // 리스(200ms)+유예(50ms)가 지난 뒤 들어온 새 호출만 pending 시도를
+    // 인계한다 — 기다린 적 없는 호출은 명시적 재시도로 간주한다
+    await new Promise((r) => setTimeout(r, 350));
+    const take = draftApproval(db, storage, hiworks, o.id, "order", leaseOpts);
+    const [r1, r2] = await Promise.allSettled([slow, take]);
     expect(r1.status).toBe("fulfilled");
     expect(r2.status).toBe("fulfilled");
     if (r1.status !== "fulfilled" || r2.status !== "fulfilled") return;

@@ -205,7 +205,44 @@ describe("runExternalCall (mock)", () => {
     ).rejects.toThrow();
     const s = rows[0].responseSummary as { error: string };
     expect(s.error).not.toContain("leak-me-token");
-    expect(s.error).toContain("Bearer ***");
+  });
+
+  it("요청 요약도 같은 마스킹을 거친다 — state·URL 쿼리 토큰", async () => {
+    const { db, rows } = fakeDb();
+    await runExternalCall(
+      db as never,
+      {
+        ...meta,
+        requestSummary: {
+          formId: "F1",
+          callbackUrl: "http://cb.test/x?token=req-secret",
+          state: '{"hmac":"abc"}',
+        },
+      },
+      async () => ({ ok: true }),
+      { sleep },
+    );
+    const s = rows[0].requestSummary as Record<string, unknown>;
+    expect(s.formId).toBe("F1");
+    expect(s.state).toBe("***");
+    expect(s.callbackUrl).toBe("http://cb.test/x");
+  });
+
+  it("에러 문자열 안의 URL 쿼리·hmac=·base64= 값도 스크럽한다", async () => {
+    const { db, rows } = fakeDb();
+    const fn = vi.fn().mockRejectedValue(
+      new Error(
+        'callback rejected https://app.test/cb?state=SENTINEL_STATE; {"hmac":"SENTINEL_HMAC"} base64=SENTINEL_FILE',
+      ),
+    );
+    await expect(
+      runExternalCall(db as never, meta, fn, { sleep }),
+    ).rejects.toThrow();
+    const s = rows[0].responseSummary as { error: string };
+    expect(s.error).not.toContain("SENTINEL_STATE");
+    expect(s.error).not.toContain("SENTINEL_HMAC");
+    expect(s.error).not.toContain("SENTINEL_FILE");
+    expect(s.error).toContain("https://app.test/cb");
   });
 });
 

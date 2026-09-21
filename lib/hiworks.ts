@@ -106,7 +106,7 @@ export class HiworksAdapter {
           formId: input.formId,
           subject: input.subject,
           callbackUrl: input.callbackUrl,
-          files: input.files?.map((f) => f.name),
+          fileNames: input.files?.map((f) => f.name).join(", "),
         },
         extractExternalId: (r) => (r as HiworksDraftResult).approvalId,
       },

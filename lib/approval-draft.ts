@@ -330,6 +330,30 @@ function isInflightAttempt(
 }
 
 /**
+ * 리스가 방금 만료된 pending 시도 — 소유자가 죽은 것인지, 응답을 받고
+ * 마킹·finalize로 가는 중인지 구별할 수 없다. 만료 후 유예 시간 동안은
+ * 여전히 "진행 중"으로 취급해 재인계·재전송을 막는다(소유자의 사후
+ * 부기(external_calls 기록·실패 마킹) 지연을 흡수한다). 유예가 지나도
+ * 결과가 없으면 죽은 것으로 본다 — 단, 그 시도를 기다렸던 호출은
+ * 재전송하지 않고 "결과 불명"으로 끝낸다.
+ */
+function isRecentlyExpiredAttempt(
+  a: AttemptRow | undefined,
+  graceMs: number,
+): boolean {
+  const leaseEnd = a?.leaseExpiresAt?.getTime();
+  return (
+    !!a &&
+    !a.approvalId &&
+    !a.lastError &&
+    a.status === "drafted" &&
+    !!leaseEnd &&
+    leaseEnd <= Date.now() &&
+    leaseEnd + graceMs > Date.now()
+  );
+}
+
+/**
  * 멱등키 기반 결정론적 attempt UUID — 하이웍스가 idempotency_key로 중복
  * 제거해 기존 문서를 돌려줘도, 그 문서에 심어진 state의 attemptId가
  * 이번 시도 행과 같도록 만든다 (로컬 롤백 후 재기안 케이스).
@@ -361,6 +385,12 @@ export interface ApprovalDraftOptions {
   draftLeaseMs?: number;
   /** 첨부 파일 읽기 상한(ms) — 리스 안에 무제한 대기를 넣지 않는다. 기본 30초 */
   storageTimeoutMs?: number;
+  /**
+   * 리스 만료 후 재인계 유예(ms) — 소유자가 응답을 받고 마킹 중인 창을
+   * 흡수한다. 이 시간이 지난 pending 시도만 새 호출이 재개한다(그 시도를
+   * 기다린 호출은 재전송하지 않고 "결과 불명"으로 끝낸다). 기본 30초.
+   */
+  reclaimGraceMs?: number;
 }
 
 export interface DraftApprovalResult {
@@ -417,6 +447,9 @@ export async function draftApproval(
   // 진행 중 호출의 리스 — 기안 HTTP 최대 시간(fetchTimeout×재시도)보다 길게.
   // 형제가 죽었을 때만 만료까지 기다렸다가 재개한다
   const leaseMs = opts.draftLeaseMs ?? 120_000;
+  // 리스 만료 직후의 재인계 유예 — 소유자의 사후 부기(external_calls 기록·
+  // 실패 마킹)가 리스보다 늦을 수 있어 만료 직후 재전송을 막는다
+  const reclaimGraceMs = opts.reclaimGraceMs ?? 30_000;
   const latestAttempt = (q: DbLike) =>
     q
       .select()
@@ -452,31 +485,31 @@ export async function draftApproval(
   };
 
   /**
-   * 리스가 유효한 형제 호출이 끝날 때까지 폴링한다 — 완료되면 그 기안을
-   * 돌려주고, 형제가 죽어 리스가 만료되면(또는 행이 교체되면) undefined로
-   * 돌아가 재-claim하게 한다. 형제 호출이 실패로 끝났으면(last_error) 같은
-   * 오류를 던진다 — 원격 문서 생성 여부가 불명한 비멱등 POST를 대기자가
-   * 자동 재전송하지 않는다.
+   * 형제 호출이 끝날 때까지 폴링한다 — 완료·실패·행 교체·데드라인이면
+   * 돌아가 재-claim이 수렴·복구·"결과 불명" 판정을 한다(성공 기안을 여기서
+   * 바로 돌려주면 전이·감사 복구를 건너뛰므로 항상 재-claim으로 돌아간다).
+   * 형제 호출이 실패로 끝났으면(last_error) 같은 오류를 던진다 — 원격 문서
+   * 생성 여부가 불명한 비멱등 POST를 대기자가 자동 재전송하지 않는다.
+   * 리스가 만료돼도 유예(reclaimGraceMs) 동안은 형제의 사후 부기일 수
+   * 있어 계속 기다린다.
    */
-  const waitSibling = async (
-    attemptId: string,
-  ): Promise<ReusableAttempt | undefined> => {
+  const waitSibling = async (attemptId: string): Promise<void> => {
     const deadline = Date.now() + leaseMs * 3;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, INFLIGHT_POLL_MS));
       const cur = await latestAttempt(db);
-      if (!cur || cur.id !== attemptId) return undefined; // 행 교체 → 재-claim
-      if (cur.approvalId && cur.popupUrl) {
-        // 만료·종결된 문서는 성공으로 돌려주지 않는다 — 재-claim이 재기안한다
-        if (isReusableAttempt(cur, minExpiry()) || isSubmittedAttempt(cur)) {
-          return cur;
-        }
-        return undefined;
-      }
+      if (!cur || cur.id !== attemptId) return; // 행 교체 → 재-claim
+      if (cur.approvalId && cur.popupUrl) return; // 완료 → 재-claim이 수렴·복구
       if (cur.lastError) throw new Error(cur.lastError); // 형제 실패 전파
-      if (!isInflightAttempt(cur)) return undefined; // 리스 만료·해제 → 재-claim
+      // 리스 유효·유예 중이면 계속 기다리고, 유예도 지나면 재-claim이
+      // "결과 불명"으로 끝낸다
+      if (
+        !isInflightAttempt(cur) &&
+        !isRecentlyExpiredAttempt(cur, reclaimGraceMs)
+      ) {
+        return;
+      }
     }
-    return undefined;
   };
 
   let pastChecks = false;
@@ -517,8 +550,7 @@ export async function draftApproval(
               .where(eq(schema.purchaseOrders.id, orderId));
           }
           // finalize 전이가 실패해 allowedFrom에 머문 건은 여기서 복구한다
-          // (이미 진행된 상태는 가드가 막는다). 전이가 롤백됐으면 감사도 함께
-          // 없으므로 누락된 approval.drafted를 보충한다
+          // (이미 진행된 상태는 가드가 막는다)
           const moved = await tx
             .update(schema.purchaseOrders)
             .set({ status: def.target, updatedAt: new Date() })
@@ -529,35 +561,38 @@ export async function draftApproval(
               ),
             )
             .returning({ id: schema.purchaseOrders.id });
-          if (moved.length > 0) {
-            const draftedLogs = await tx
-              .select({ detail: schema.auditLogs.detail })
-              .from(schema.auditLogs)
-              .where(
-                and(
-                  eq(schema.auditLogs.orderId, orderId),
-                  eq(schema.auditLogs.action, "approval.drafted"),
-                ),
-              );
-            const logged = draftedLogs.some(
-              (a) =>
-                (a.detail as { attemptId?: string } | null)?.attemptId ===
-                latest.id,
+          // 누락된 approval.drafted 감사는 전이 성공 여부와 무관하게 보충한다 —
+          // ③b 롤백으로 연결만 남은 건이 CANCELED 등으로 이동했어도 기안 이력은
+          // 남아야 한다. advisory 잠금 아래에서 확인·기록하므로 완료자의 ③b와
+          // 직렬화돼 중복되지 않는다
+          const draftedLogs = await tx
+            .select({ detail: schema.auditLogs.detail })
+            .from(schema.auditLogs)
+            .where(
+              and(
+                eq(schema.auditLogs.orderId, orderId),
+                eq(schema.auditLogs.action, "approval.drafted"),
+              ),
             );
-            if (!logged) {
-              await recordAudit(tx as DbLike, {
-                orderId,
-                actorId,
-                action: "approval.drafted",
-                detail: {
-                  docType,
-                  attemptId: latest.id,
-                  attemptNo: latest.attemptNo,
-                  approvalId: latest.approvalId,
-                  recovered: true,
-                },
-              });
-            }
+          const logged = draftedLogs.some(
+            (a) =>
+              (a.detail as { attemptId?: string } | null)?.attemptId ===
+              latest.id,
+          );
+          if (!logged) {
+            await recordAudit(tx as DbLike, {
+              orderId,
+              actorId,
+              action: "approval.drafted",
+              detail: {
+                docType,
+                attemptId: latest.id,
+                attemptNo: latest.attemptNo,
+                approvalId: latest.approvalId,
+                recovered: true,
+                statusSkipped: moved.length === 0 || undefined,
+              },
+            });
           }
           return { kind: "reused" as const, attempt: latest };
         }
@@ -569,21 +604,32 @@ export async function draftApproval(
           // PDF_READY 이후에는 확인 시점에 채번되지만 방어한다
           throw new Error("발주번호가 없는 건은 기안할 수 없다");
         }
-        pastChecks = true;
 
         // 다른 호출이 지금 기안 HTTP를 치는 중(리스 유효)이면 잠금을 풀고
-        // 밖에서 완료를 기다린다 — 멱등키를 무시하는 서버의 이중 기안 방지
-        if (isInflightAttempt(latest)) {
+        // 밖에서 완료를 기다린다 — 멱등키를 무시하는 서버의 이중 기안 방지.
+        // 리스가 방금 만료됐어도 유예 동안은 소유자의 사후 부기(호출 기록·
+        // 실패 마킹)가 진행 중일 수 있어 기다린다
+        if (
+          isInflightAttempt(latest) ||
+          isRecentlyExpiredAttempt(latest, reclaimGraceMs)
+        ) {
           return { kind: "inflight" as const, attemptId: latest.id };
         }
 
-        // 이 호출이 기다리던 시도가 실패로 확정됐다 — 비멱등 POST를 자동
-        // 재전송하지 않고 그 오류를 그대로 받는다(리스 만료 폴링과 재-claim
-        // 사이에 형제의 실패가 커밋되는 창을 닫는다). 새로 들어온 호출은
-        // 명시적 재시도로 간주해 그대로 재개한다
-        if (waitedAttemptId && latest?.id === waitedAttemptId && latest.lastError) {
-          throw new Error(latest.lastError);
+        // 이 호출이 기다리던 시도가 아직 결과를 못 남겼다 — 형제의 실패가
+        // 확정됐으면(lastError) 그 오류를, 연결도 오류도 없으면(형제가
+        // 죽었거나 사후 부기가 유예를 넘김) "결과 불명" 오류를 던진다.
+        // 대기자는 어떤 경우에도 비멱등 POST를 자동 재전송하지 않는다 —
+        // 재개는 이 시도를 기다리지 않은 새 호출(명시적 재시도)만 한다.
+        // 이 던지기는 실패 마킹(pastChecks) 이전이다 — 형제의 catch가
+        // 이미 표시했거나 표시할 내용을 대기자가 덮지 않는다
+        if (waitedAttemptId && latest?.id === waitedAttemptId && !latest.approvalId) {
+          throw new Error(
+            latest.lastError ??
+              "기다리던 기안 호출이 결과를 남기지 않은 채 끝났다(결과 불명) — 명시적 재시도로 재개할 것",
+          );
         }
+        pastChecks = true;
 
         // 선금 요청은 금액·요청일이 본문의 핵심 값 — 없으면 "-"로 상신되는
         // 빈 문서가 되므로 기안을 거부하고 실패 단계를 남긴다
@@ -647,6 +693,38 @@ export async function draftApproval(
         const resumable = isResumableAttempt(latest, minExpiry())
           ? latest
           : undefined;
+        // ㉠(실패 마커)만 커밋되고 ㉡(감사 부기)이 롤백된 잔여 시도 —
+        // lastError를 지우고 재개하기 전에 유실된 실패 감사를 보충한다
+        if (resumable?.lastError) {
+          const failedLogs = await tx
+            .select({ detail: schema.auditLogs.detail })
+            .from(schema.auditLogs)
+            .where(
+              and(
+                eq(schema.auditLogs.orderId, orderId),
+                eq(schema.auditLogs.action, "approval.draft_failed"),
+              ),
+            );
+          const logged = failedLogs.some(
+            (a) =>
+              (a.detail as { attemptId?: string } | null)?.attemptId ===
+              resumable.id,
+          );
+          if (!logged) {
+            await recordAudit(tx as DbLike, {
+              orderId,
+              actorId,
+              action: "approval.draft_failed",
+              detail: {
+                docType,
+                step: def.step,
+                attemptId: resumable.id,
+                error: resumable.lastError.slice(0, 500),
+                recovered: true,
+              },
+            });
+          }
+        }
         const attemptNo = resumable?.attemptNo ?? (latest?.attemptNo ?? 0) + 1;
         const idemKey = `approval-draft-${orderId}-${docType}-${attemptNo}`;
         const leaseUntil = new Date(Date.now() + leaseMs);
@@ -709,9 +787,10 @@ export async function draftApproval(
       }
       if (claim.kind === "inflight") {
         waitedAttemptId = claim.attemptId;
-        const done = await waitSibling(claim.attemptId);
-        if (done) return toResult(done, true);
-        continue; // 형제가 죽거나 행이 교체됨 — 재-claim
+        await waitSibling(claim.attemptId);
+        // 완료·실패·행 교체·데드라인 모두 재-claim이 판정한다 — 여기서 결과를
+        // 바로 반환하면 전이·감사 복구를 건너뛴다
+        continue;
       }
       claimAttemptId = claim.attempt.id;
       claimLeaseToken = claim.leaseToken;
@@ -903,19 +982,37 @@ export async function draftApproval(
             detail: { step: def.step },
           });
         }
-        await recordAudit(tx as DbLike, {
-          orderId,
-          actorId,
-          action: "approval.drafted",
-          detail: {
-            docType,
-            attemptId: latest.id,
-            attemptNo: latest.attemptNo,
-            approvalId: latest.approvalId,
-            // 허용 상태 밖으로 이미 나간 주문은 전이만 건너뛴다
-            statusSkipped: moved.length === 0 || undefined,
-          },
-        });
+        // claim 재사용 경로가 누락 감사를 먼저 보충했을 수 있다 — 잠금 아래
+        // 중복 확인해 같은 시도의 기안 감사를 두 번 남기지 않는다
+        const draftedLogs = await tx
+          .select({ detail: schema.auditLogs.detail })
+          .from(schema.auditLogs)
+          .where(
+            and(
+              eq(schema.auditLogs.orderId, orderId),
+              eq(schema.auditLogs.action, "approval.drafted"),
+            ),
+          );
+        const logged = draftedLogs.some(
+          (a) =>
+            (a.detail as { attemptId?: string } | null)?.attemptId ===
+            latest.id,
+        );
+        if (!logged) {
+          await recordAudit(tx as DbLike, {
+            orderId,
+            actorId,
+            action: "approval.drafted",
+            detail: {
+              docType,
+              attemptId: latest.id,
+              attemptNo: latest.attemptNo,
+              approvalId: latest.approvalId,
+              // 허용 상태 밖으로 이미 나간 주문은 전이만 건너뛴다
+              statusSkipped: moved.length === 0 || undefined,
+            },
+          });
+        }
         return {
           kind: "result" as const,
           result: toResult(latest as ReusableAttempt, false),
@@ -924,9 +1021,8 @@ export async function draftApproval(
       if (fin.kind === "result") return fin.result;
       if (fin.kind === "inflight") {
         waitedAttemptId = fin.attemptId;
-        const done = await waitSibling(fin.attemptId);
-        if (done) return toResult(done, true);
-        continue; // 형제 실패·리스 만료 — 재-claim으로 수렴
+        await waitSibling(fin.attemptId);
+        continue; // 형제 완료·실패·데드라인 — 재-claim이 수렴·복구를 판정
       }
       // stale — 문서 연결은 커밋됐지만 이 시도로는 진행할 수 없다
       throw new Error("기안 시도가 만료·교체됐다 — 재기안이 필요하다");
@@ -941,8 +1037,9 @@ export async function draftApproval(
     // 기안)를 본 뒤에야 실패 표시 여부를 결정해 성공 건을 덮지 않는다.
     let sibling: AttemptRow | undefined;
     try {
-      // ㉠ 판정 + 모호성 마커 — 주문 갱신·감사 부기와 분리된 커밋. 부기가
-      //    실패해 롤백돼도 대기자에게 전파할 lastError는 남는다.
+      // ㉠ 판정 + 모호성 마커 + 주문 실패 표시 — UPDATE만으로 구성해 실패
+      //    면적을 최소화하고, 감사 insert(㉡)와 분리 커밋한다. ㉡이 롤백돼도
+      //    대기자 전파용 lastError와 운영 표시용 failedStep은 남는다.
       sibling = await db.transaction(async (tx) => {
         await tx.execute(lockSql);
         const latest = await latestAttempt(tx as DbLike);
@@ -952,12 +1049,12 @@ export async function draftApproval(
         if (isLiveAttempt(latest)) {
           return latest;
         }
-        // 다른 호출이 소유한 진행 중 시도(리스 유효 + 다른 토큰)가 있으면
-        // 실패 표시는 형제 호출의 책임이다 — 여기서 찍으면 형제 성공과
-        // 경쟁하고, 형제가 실패하면 형제의 catch가 단다. 리스가 만료된 뒤
-        // 인계된 시도도 토큰으로 구별해 건드리지 않는다.
+        // 다른 호출이 소유한 진행 중 시도(리스 유효 또는 유예 중 + 다른 토큰)가
+        // 있으면 실패 표시는 형제 호출의 책임이다 — 여기서 찍으면 형제 성공과
+        // 경쟁하고, 형제가 실패하면 형제의 catch가 단다.
         if (
-          isInflightAttempt(latest) &&
+          (isInflightAttempt(latest) ||
+            isRecentlyExpiredAttempt(latest, reclaimGraceMs)) &&
           latest.leaseToken !== claimLeaseToken
         ) {
           return undefined;
@@ -982,9 +1079,24 @@ export async function draftApproval(
               ),
             );
         }
+        // 주문 실패 표시도 같은 커밋 — 감사 부기가 실패해도 failedStep은 남는다
+        await tx
+          .update(schema.purchaseOrders)
+          .set({
+            failedStep: def.step,
+            lastError: message,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(schema.purchaseOrders.id, orderId),
+              // 허용 상태일 때만 실패 표시 — 이미 진행된 건을 덮지 않는다
+              inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
+            ),
+          );
         return undefined;
       });
-      // ㉡ 실패 부기 — 별도 트랜잭션. 여기가 실패해도 ㉠의 마커는 남는다.
+      // ㉡ 실패 감사 — 별도 트랜잭션. 여기가 실패해도 ㉠의 마커·표시는 남는다.
       if (!sibling) {
         sibling = await db.transaction(async (tx) => {
           await tx.execute(lockSql);
@@ -994,40 +1106,43 @@ export async function draftApproval(
             return latest;
           }
           if (
-            isInflightAttempt(latest) &&
+            (isInflightAttempt(latest) ||
+              isRecentlyExpiredAttempt(latest, reclaimGraceMs)) &&
             latest.leaseToken !== claimLeaseToken
           ) {
             return undefined;
           }
-          // 같은 단계로 이미 표시돼 있으면 감사는 중복하지 않는다
-          // (대기자에게 실패가 전파돼 함께 catch로 들어오는 경로)
-          const [ord] = await tx
-            .select({ failedStep: schema.purchaseOrders.failedStep })
-            .from(schema.purchaseOrders)
-            .where(eq(schema.purchaseOrders.id, orderId))
-            .limit(1);
-          const alreadyMarked = ord?.failedStep === def.step;
-          const marked = await tx
-            .update(schema.purchaseOrders)
-            .set({
-              failedStep: def.step,
-              lastError: message,
-              updatedAt: new Date(),
-            })
+          // 같은 실패의 감사는 한 번만 — 시도 연결 실패는 attemptId로,
+          // 시도 행 이전(검증) 실패는 step+error로 중복을 걸러낸다
+          const failedLogs = await tx
+            .select({ detail: schema.auditLogs.detail })
+            .from(schema.auditLogs)
             .where(
               and(
-                eq(schema.purchaseOrders.id, orderId),
-                // 허용 상태일 때만 실패 표시 — 이미 진행된 건을 덮지 않는다
-                inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
+                eq(schema.auditLogs.orderId, orderId),
+                eq(schema.auditLogs.action, "approval.draft_failed"),
               ),
-            )
-            .returning({ id: schema.purchaseOrders.id });
-          if (marked.length > 0 && !alreadyMarked) {
+            );
+          const msg = message.slice(0, 500);
+          const dup = failedLogs.some((a) => {
+            const d = a.detail as
+              | { attemptId?: string; step?: string; error?: string }
+              | null;
+            return claimAttemptId
+              ? d?.attemptId === claimAttemptId
+              : d?.step === def.step && d?.error === msg;
+          });
+          if (!dup) {
             await recordAudit(tx, {
               orderId,
               actorId,
               action: "approval.draft_failed",
-              detail: { docType, step: def.step, error: message.slice(0, 500) },
+              detail: {
+                docType,
+                step: def.step,
+                attemptId: claimAttemptId,
+                error: msg,
+              },
             });
           }
           return undefined;

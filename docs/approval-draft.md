@@ -29,7 +29,8 @@
   - **재시도 제한**: 기안 POST는 비멱등 — 429(처리 전 거부)만 자동 재시도하고,
     5xx·타임아웃·네트워크 오류는 서버가 문서를 만들었을 수 있어 자동 재전송
     하지 않는다(이중 기안 방지). 실패는 `failedStep`으로 돌려보내고,
-    담당자 재실행이 새 attempt를 만든다. `RetryOptions.onlyRetryIf`로 구현.
+    담당자 재실행은 선커밋된 attempt 행을 같은 멱등키로 재개한다.
+    `RetryOptions.onlyRetryIf`로 구현.
 - 개별 HTTP 호출은 `fetchTimeoutMs`(기본 15초)로 제한 — 기안 호출은 DB
   트랜잭션·잠금 밖에서 일어나지만 느린 하이웍스 응답이 작업을 무한 점유하지
   않도록 상한을 둔다.
@@ -64,17 +65,25 @@
    반려·취소·삭제된 문서와 **만료(임박) 기안**은 재기안한다(만료 state로
    상신되면 콜백이 `expired`로 거부된다).
 3. 리스 확인 — `approvalId` 없는 pending 시도의 `leaseExpiresAt`이 유효하면
-   다른 호출이 지금 기안 HTTP를 치는 중이다. 잠금을 풀고 밖에서 그 시도의
-   완료를 폴링해 그 결과로 수렴한다(완료 시 `reused: true` 반환). 형제가
+   다른 호출이 지금 기안 HTTP를 치는 중이다. 리스가 막 지났어도
+   `reclaimGraceMs`(기본 30초 — 부기 지연 흡수) 안이면 아직 진행 중으로
+   본다. 잠금을 풀고 밖에서 그 시도의 완료를 폴링한 뒤 **다시 claim으로
+   돌아간다** — 폴링에서 직접 결과를 반환하지 않는다. 재-claim의 재사용
+   경로가 상태 전이 복구·감사 중복 방지까지 처리하기 때문이다. 형제가
    실패로 끝났으면(시도 행의 `lastError`) **같은 오류를 그대로 받는다** —
    원격 문서 생성 여부가 불명한 비멱등 POST를 대기자가 자동 재전송하지
-   않는다. 형제가 죽어 리스가 만료되면 같은 행을 재개한다. 멱등키를
-   무시하는 서버에서도 이중 기안을 막는 장치다.
+   않는다. 멱등키를 무시하는 서버에서도 이중 기안을 막는 장치다.
    - 대기자는 기다린 시도의 id를 기억한다(`waitedAttemptId`). 폴링이
-     "리스 만료·오류 없음"을 본 뒤 재-claim 사이에 형제의 실패 마킹이
+     "리스·유예 만료·오류 없음"을 본 뒤 재-claim 사이에 형제의 실패 마킹이
      커밋되는 창이 있으므로, 재-claim에서도 그 시도의 `lastError`를 다시
-     확인해 발견하면 같은 오류로 끝낸다(자동 재전송 금지). **새로 들어온**
-     호출(`waitedAttemptId` 없음)은 실패한 시도를 명시적 재시도로 재개한다.
+     확인해 발견하면 같은 오류로 끝낸다(자동 재전송 금지).
+   - 리스+유예를 넘겨도 결과(`approvalId`·`lastError`)가 없으면 대기자는
+     **"결과 불명" 오류로 끝난다** — 원격에 문서가 생겼을 수 있는 호출을
+     재전송하지 않고, 실패 부기(`failedStep` 등)도 남기지 않는다(원 소유자
+     책임). **새로 들어온** 호출(`waitedAttemptId` 없음)만 그 시도를
+     명시적 재시도로 인계·재개한다.
+   - 단, `lastError`가 이미 박힌 시도는 결과가 확정된 것이므로 유예 없이
+     바로 재개할 수 있다.
 4. 상태 확인 — 문서 종류별 허용 상태가 아니면 `InvalidTransitionError`:
 
    | docType  | 허용 상태                        | 성공 시 전이       | 실패 단계        |
@@ -136,11 +145,15 @@
   선커밋된 시도 행이 `approvalId` 없이 남는다 → 주문의 `failedStep`(종류별
   *_DRAFT)·`lastError` 보존 + `approval.draft_failed` 감사 로그.
   실패 기록은 **두 개의 독립 커밋**으로 나눈다 — ㉠에서 시도 행의
-  `lastError`·리스 해제(모호성 마커, 대기자 전파용)를 먼저 커밋하고,
-  ㉡에서 주문 `failedStep`·감사를 기록한다. ㉡(감사 insert의 FK 위반 등)이
-  실패해 롤백돼도 ㉠의 마커는 남아 대기자가 자동 재전송하지 않는다.
-  리스 해제·오류 기록은 `leaseToken` 일치 조건으로 제한해 인계된 리스를
-  건드리지 않는다. 상태는 진입 상태 그대로.
+  `lastError`·리스 해제(모호성 마커, 대기자 전파용)와 주문 `failedStep`
+  갱신을 먼저 커밋하고, ㉡에서 `approval.draft_failed` 감사를 기록한다.
+  ㉡(감사 insert의 FK 위반 등)이 실패해 롤백돼도 ㉠의 마커는 남아 대기자가
+  자동 재전송하지 않는다. 리스 해제·오류 기록은 `leaseToken` 일치 조건으로
+  제한해 인계된 리스를 건드리지 않는다. 상태는 진입 상태 그대로.
+  - ㉡이 유실된 채 끝난 시도(마커만 남음)를 다음 호출이 재개할 때는 누락된
+    `approval.draft_failed`를 `recovered: true`로 보충한다.
+  - 대기자가 받는 "결과 불명" 오류는 부기 없이 끝난다 — 원격 결과 책임은
+    원 소유자에게 있어 대기자가 `failedStep`을 남기면 안 된다.
 - 실패 표시는 **같은 advisory 잠금 아래**에서 판단·기록한다 — 진행 중인 다른
   기안 호출의 커밋을 기다린 뒤, "살아있는 기안"이 없을 때만 단다.
   살아있음 판정(`isLiveAttempt`): `approvalId`·`popupUrl`이 있고
@@ -153,7 +166,9 @@
 - 재실행은 선커밋된 시도 행을 **같은 멱등키·같은 state(nonce·만료 포함)로
   재개**한다 — 하이웍스가 `idempotency_key`로 중복 제거해 기존 문서를
   돌려줘도 그 문서의 콜백 state가 이 행과 일치한다. 만료·만료 임박(버퍼
-  이내)한 pending 시도만 새 attemptNo로 넘긴다.
+  이내)한 pending 시도만 새 attemptNo로 넘긴다. 재개 전에 그 시도의
+  `approval.drafted`/`approval.draft_failed` 감사가 유실됐으면
+  `recovered: true`로 보충한다(이전 호출의 ③b/㉡이 롤백된 경우).
 - 멱등키는 결정론적(`approval-draft-{orderId}-{docType}-{attemptNo}`)으로
   본문에 실어낸다. 시도 행 선커밋으로 expiresAt까지 보존되므로 재시도
   state가 바이트 단위로 동일하다.
@@ -214,6 +229,8 @@
   draftLeaseMs: 120_000,                  // 진행 중 호출 리스 — 기안 HTTP 최대
                                         // 시간(fetchTimeout×재시도+Retry-After
                                         // +첨부 읽기)보다 길게
+  reclaimGraceMs: 30_000,                 // 리스 만료 직후에도 완료 부기 중일 수
+                                        // 있는 유예 — 지나야 인계·결과 불명 판정
   storageTimeoutMs: 30_000,               // 첨부 읽기 상한
 }
 ```
@@ -221,10 +238,14 @@
 ## 감사 로그
 
 - `approval.drafted` — docType·attemptId·attemptNo·approvalId
-  (+`statusSkipped`: 주문이 허용 상태를 이미 벗어나 전이를 건너뛴 경우).
-- `approval.draft_failed` — docType·step·error(500자 절단).
+  (+`statusSkipped`: 주문이 허용 상태를 이미 벗어나 전이를 건너뛴 경우,
+  +`recovered`: 이전 호출 롤백으로 유실된 것을 재개 경로가 보충한 경우).
+  같은 attemptId의 감사가 이미 있으면 중복하지 않는다.
+- `approval.draft_failed` — docType·step·attemptId·error(500자 절단)
+  (+`recovered`: ㉡ 유실분 보충).
 - `approval.draft_orphan` — 동시 기안 경쟁의 패자 응답. 로컬 결과로 채택되지
   못하고 하이웍스에만 남은 문서의 approvalId를 기록한다(운영 취소 대상).
+  같은 approvalId의 고아 감사는 중복하지 않는다.
 - `step.retried` — 같은 실패 단계 재실행.
 
 ## 남은 것 (후속 이슈)
