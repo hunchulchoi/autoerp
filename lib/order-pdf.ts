@@ -125,28 +125,38 @@ export function renderOrderPdf(
     };
 
     // 행 높이 = 가장 큰 셀 높이 — 값을 자르지 않고 셀 안에서 줄바꿈한다
-    doc.fontSize(9);
-    const rowHeight = (cells: string[]) =>
-      Math.max(
-        ...cells.map(
-          (c, i) =>
-            doc.heightOfString(c || " ", { width: TABLE_COL_WIDTHS[i] }),
-        ),
-      ) + ROW_PAD;
+    const rowHeight = (cells: string[]) => {
+      doc.fontSize(9); // heightOfString은 현재 폰트 크기에 의존 — 명시한다
+      return (
+        Math.max(
+          ...cells.map(
+            (c, i) =>
+              doc.heightOfString(c || " ", { width: TABLE_COL_WIDTHS[i] }),
+          ),
+        ) + ROW_PAD
+      );
+    };
+    // 수량·단가·금액 열은 우측 정렬
+    const RIGHT_ALIGNED = new Set([2, 3, 4]);
 
     const drawRow = (cells: string[]) => {
       const y = doc.y;
       let x = MARGIN;
       doc.fontSize(9);
       cells.forEach((cell, i) => {
-        doc.text(cell, x, y, { width: TABLE_COL_WIDTHS[i] });
+        doc.text(cell, x, y, {
+          width: TABLE_COL_WIDTHS[i],
+          align: RIGHT_ALIGNED.has(i) ? "right" : "left",
+        });
         x += TABLE_COL_WIDTHS[i];
       });
       doc.y = y + rowHeight(cells); // 최대 셀 높이 기준 — 행 겹침 없음
       doc.x = MARGIN;
     };
-    const separator = () =>
+    const separator = () => {
       doc.moveTo(MARGIN, doc.y).lineTo(MARGIN + contentWidth, doc.y).stroke();
+      doc.y += 4; // 구분선과 첫 행 사이 여백
+    };
 
     const section = (title: string) => {
       if (doc.y + 30 > pageBottom()) newPage();
@@ -172,12 +182,28 @@ export function renderOrderPdf(
     }
     doc.moveDown();
 
-    // 품목표 6개 열 — 행 전체가 안 들어가면 새 페이지 + 헤더 반복
+    // 품목표 6개 열 — 제목+헤더+첫 행이 한 페이지에 들어가야 시작(고립 제목 방지)
+    const lineCells = (l: OrderPdfModel["lines"][number]) => [
+      l.sku,
+      l.name,
+      String(l.qty),
+      fmt(l.unitCost),
+      fmt(l.amount),
+      "",
+    ];
+    if (
+      model.lines.length > 0 &&
+      doc.y + 30 + rowHeight(model.tableColumns) +
+        rowHeight(lineCells(model.lines[0])) >
+        pageBottom()
+    ) {
+      newPage();
+    }
     section("■ 품목 내역");
     drawRow(model.tableColumns);
     separator();
     for (const l of model.lines) {
-      const cells = [l.sku, l.name, String(l.qty), fmt(l.unitCost), fmt(l.amount), ""];
+      const cells = lineCells(l);
       if (doc.y + rowHeight(cells) > pageBottom()) {
         newPage();
         drawRow(model.tableColumns);
@@ -191,8 +217,12 @@ export function renderOrderPdf(
     section("■ 거래 조건");
     doc.fontSize(10);
     for (const t of model.terms) {
-      if (doc.y + 14 > pageBottom()) newPage();
-      doc.text(`${t.label}: ${t.value}`, MARGIN, doc.y, { width: contentWidth });
+      const text = `${t.label}: ${t.value}`;
+      // 항목이 여러 줄로 길어질 수 있으니 실제 높이를 측정해 페이지를 넘긴다
+      if (doc.y + doc.heightOfString(text, { width: contentWidth }) > pageBottom()) {
+        newPage();
+      }
+      doc.text(text, MARGIN, doc.y, { width: contentWidth });
     }
     doc.end();
   });
@@ -295,14 +325,6 @@ export async function generateOrderPdf(
     const snap = order.slipRequest as
       | { lines?: { sku: string; name: string; qty: number; unitCost: number; amount: number }[]; warehouseCode?: string | null; currency?: string | null; deliveryDate?: string | null; totalAmount?: number | null }
       | null;
-    const effectiveOrder: ModelOrder = {
-      orderNo: order.orderNo,
-      orderDate: order.orderDate,
-      deliveryDate: snap?.deliveryDate ?? order.deliveryDate,
-      currency: snap?.currency ?? order.currency,
-      totalAmount: snap?.totalAmount ?? order.totalAmount,
-      slipNo: order.slipNo,
-    };
     if (snap && Array.isArray(snap.lines) && snap.lines.length > 0) {
       lines = snap.lines;
       warehouseCode = snap.warehouseCode ?? null;
@@ -327,15 +349,28 @@ export async function generateOrderPdf(
         throw new Error(`품목 기준정보가 없는 라인이 있다 — joined ${rows.length}/${c}`);
       }
       lines = rows;
-      if (order.warehouseId) {
-        const [w] = await db
-          .select()
-          .from(schema.warehouses)
-          .where(eq(schema.warehouses.id, order.warehouseId))
-          .limit(1);
-        warehouseCode = w?.code ?? null;
-      }
     }
+    // 스냅샷에 창고가 없으면 주문의 warehouseId로 보완한다
+    if (!warehouseCode && order.warehouseId) {
+      const [w] = await db
+        .select()
+        .from(schema.warehouses)
+        .where(eq(schema.warehouses.id, order.warehouseId))
+        .limit(1);
+      warehouseCode = w?.code ?? null;
+    }
+
+    const effectiveOrder: ModelOrder = {
+      orderNo: order.orderNo,
+      orderDate: order.orderDate,
+      deliveryDate: snap?.deliveryDate ?? order.deliveryDate,
+      currency: snap?.currency ?? order.currency,
+      totalAmount:
+        snap?.totalAmount ??
+        order.totalAmount ??
+        lines.reduce((acc, l) => acc + l.amount, 0), // 합계 없으면 라인 합산
+      slipNo: order.slipNo,
+    };
 
     const [factory] = await db
       .select()
