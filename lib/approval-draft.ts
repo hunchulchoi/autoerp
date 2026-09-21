@@ -521,6 +521,11 @@ export async function draftApproval(
   let waitedAttemptId: string | undefined;
   try {
     for (;;) {
+      // 반복 간 컨텍스트 누수 방지 — 대기 후 재-claim이 던진 오류(결과 불명·
+      // 형제 실패 전파)는 이 호출의 실패 부기 대상이 아니다
+      pastChecks = false;
+      claimAttemptId = undefined;
+      claimLeaseToken = undefined;
       // ① claim — 시도 행을 외부 호출 전에 커밋한다(재개 가능 단위).
       //    잠금 안에서는 DB 읽기·시도 행 기록만 한다 — 파일 읽기·HTTP는 잠금 밖.
       const claim = await db.transaction(async (tx) => {
@@ -616,18 +621,26 @@ export async function draftApproval(
           return { kind: "inflight" as const, attemptId: latest.id };
         }
 
-        // 이 호출이 기다리던 시도가 아직 결과를 못 남겼다 — 형제의 실패가
-        // 확정됐으면(lastError) 그 오류를, 연결도 오류도 없으면(형제가
-        // 죽었거나 사후 부기가 유예를 넘김) "결과 불명" 오류를 던진다.
-        // 대기자는 어떤 경우에도 비멱등 POST를 자동 재전송하지 않는다 —
-        // 재개는 이 시도를 기다리지 않은 새 호출(명시적 재시도)만 한다.
+        // 이 호출이 기다리던 시도가 결과를 못 남겼다 — 형제의 실패가
+        // 확정됐으면(lastError) 그 오류를, 연결도 오류도 없거나(형제가
+        // 죽었거나 사후 부기가 유예를 넘김) 시도 행 자체가 더 새 attempt로
+        // 교체됐으면 "결과 불명" 오류를 던진다. 대기자는 어떤 경우에도
+        // 비멱등 POST를 자동 재전송하지 않는다 — 재개는 아무것도 기다리지
+        // 않은 새 호출(명시적 재시도)만 한다. 기다린 시도에 approvalId가
+        // 붙어 있으면 결과는 확정된 것이므로 여기서 막지 않는다(위의
+        // 재사용 경로가 처리하거나, 종결 문서면 정상 재기안으로 진행).
         // 이 던지기는 실패 마킹(pastChecks) 이전이다 — 형제의 catch가
         // 이미 표시했거나 표시할 내용을 대기자가 덮지 않는다
-        if (waitedAttemptId && latest?.id === waitedAttemptId && !latest.approvalId) {
-          throw new Error(
-            latest.lastError ??
-              "기다리던 기안 호출이 결과를 남기지 않은 채 끝났다(결과 불명) — 명시적 재시도로 재개할 것",
-          );
+        if (waitedAttemptId) {
+          const waited =
+            latest && latest.id === waitedAttemptId ? latest : undefined;
+          if (!waited?.approvalId) {
+            throw new Error(
+              waited?.lastError ??
+                latest?.lastError ??
+                "기다리던 기안 호출이 결과를 남기지 않은 채 끝났다(결과 불명) — 명시적 재시도로 재개할 것",
+            );
+          }
         }
         pastChecks = true;
 
@@ -799,12 +812,14 @@ export async function draftApproval(
       //    이 다른 커넥션을 써도 풀을 두고 상호 대기하지 않는다.
       const files: HiworksFile[] = [];
       if (claim.fileRow) {
-        // 리스 안에 무제한 대기를 넣지 않는다 — 읽기도 상한을 둔다
+        // 리스 안에 무제한 대기를 넣지 않는다 — 읽기도 상한을 두고,
+        // 타임아웃 시 읽기 자체를 abort해 저장소 자원을 놓는다
+        const readCtl = new AbortController();
         const buf = await withTimeout(
-          storage.get(claim.fileRow.s3Key),
+          storage.get(claim.fileRow.s3Key, { signal: readCtl.signal }),
           opts.storageTimeoutMs ?? 30_000,
           "storage.get",
-        );
+        ).finally(() => readCtl.abort());
         files.push({
           name: claim.fileRow.fileName,
           contentType: claim.fileRow.fileName.toLowerCase().endsWith(".pdf")
@@ -934,13 +949,14 @@ export async function draftApproval(
 
         if (!linked) {
           // 형제 호출이 같은 행을 먼저 완료 — 상태 전이·감사는 형제 몫.
-          // 우리 응답이 다른 문서면(멱등키 미지원 서버) 고아로 기록.
+          // 우리 응답이 다른 문서면(멱등키 미지원 서버) 고아로 기록한다 —
+          // 채택 문서가 만료·종결돼 있어도 원격에만 남은 문서의 추적은 필요하다
+          if (latest.approvalId !== res.approvalId) await orphanAudit();
           // 형제가 채운 문서가 만료·종결됐으면 성공으로 돌려주지 않는다
           if (
             isReusableAttempt(latest, minExpiry()) ||
             isSubmittedAttempt(latest)
           ) {
-            if (latest.approvalId !== res.approvalId) await orphanAudit();
             return {
               kind: "result" as const,
               result: toResult(latest, true),
@@ -1045,8 +1061,18 @@ export async function draftApproval(
         const latest = await latestAttempt(tx as DbLike);
         // 살아있는 기안이 있으면(다른 흐름이 성공 — in_progress는 이미 상신돼
         // 결재선이 도는 중이고 approved는 완료) 실패를 찍지 않고 그 기안을
-        // 호출자에게 돌려준다
+        // 호출자에게 돌려준다. 이전 실패 표시가 남아 있으면 함께 지운다 —
+        // 성공한 기안이 있는 주문이 실패로 보이지 않게
         if (isLiveAttempt(latest)) {
+          await tx
+            .update(schema.purchaseOrders)
+            .set({ failedStep: null, lastError: null, updatedAt: new Date() })
+            .where(
+              and(
+                eq(schema.purchaseOrders.id, orderId),
+                eq(schema.purchaseOrders.failedStep, def.step),
+              ),
+            );
           return latest;
         }
         // 다른 호출이 소유한 진행 중 시도(리스 유효 또는 유예 중 + 다른 토큰)가
@@ -1101,8 +1127,18 @@ export async function draftApproval(
         sibling = await db.transaction(async (tx) => {
           await tx.execute(lockSql);
           const latest = await latestAttempt(tx as DbLike);
-          // ㉠과 ㉡ 사이에 형제가 완료했을 수 있다 — 살아있는 기안을 덮지 않는다
+          // ㉠과 ㉡ 사이에 형제가 완료했을 수 있다 — 살아있는 기안을 덮지
+          // 않고, 남은 실패 표시도 함께 지운다
           if (isLiveAttempt(latest)) {
+            await tx
+              .update(schema.purchaseOrders)
+              .set({ failedStep: null, lastError: null, updatedAt: new Date() })
+              .where(
+                and(
+                  eq(schema.purchaseOrders.id, orderId),
+                  eq(schema.purchaseOrders.failedStep, def.step),
+                ),
+              );
             return latest;
           }
           if (

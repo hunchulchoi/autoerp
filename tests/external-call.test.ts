@@ -244,6 +244,23 @@ describe("runExternalCall (mock)", () => {
     expect(s.error).not.toContain("SENTINEL_FILE");
     expect(s.error).toContain("https://app.test/cb");
   });
+
+  it("base64 패딩·합성 키(access_token)·이스케이프 JSON도 스크럽한다", async () => {
+    const { db, rows } = fakeDb();
+    const fn = vi.fn().mockRejectedValue(
+      new Error(
+        'base64=U0VDUkVU== access_token=SENTINEL_TOK {\\"hmac\\": \\"SENTINEL_ESC\\"}',
+      ),
+    );
+    await expect(
+      runExternalCall(db as never, meta, fn, { sleep }),
+    ).rejects.toThrow();
+    const s = rows[0].responseSummary as { error: string };
+    expect(s.error).not.toContain("U0VDUkVU");
+    expect(s.error).not.toContain("SENTINEL_TOK");
+    expect(s.error).not.toContain("SENTINEL_ESC");
+    expect(s.error).toContain("base64=***");
+  });
 });
 
 describe.skipIf(!hasDb)("runExternalCall (실DB)", () => {

@@ -247,8 +247,9 @@ export function renderOrderPdf(
 /** 파일 저장소 포트 — 데모는 로컬 디렉터리, 운영은 S3로 교체 */
 export interface FileStorage {
   put(key: string, body: Buffer): Promise<string>;
-  /** 첨부 생성 등 저장된 파일을 다시 읽을 때 사용 */
-  get(key: string): Promise<Buffer>;
+  /** 첨부 생성 등 저장된 파일을 다시 읽을 때 사용.
+   *  signal을 주면 호출부 타임아웃 시 읽기를 취소할 수 있다 */
+  get(key: string, opts?: { signal?: AbortSignal }): Promise<Buffer>;
 }
 
 export function createLocalFileStorage(rootDir: string): FileStorage {
@@ -273,8 +274,8 @@ export function createLocalFileStorage(rootDir: string): FileStorage {
       await writeFile(path, body);
       return key;
     },
-    async get(key) {
-      return readFile(safePath(key));
+    async get(key, opts) {
+      return readFile(safePath(key), { signal: opts?.signal });
     },
   };
 }
