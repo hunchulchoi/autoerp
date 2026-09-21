@@ -762,7 +762,12 @@ export async function draftApproval(
         const snap = resumableRow
           ? asRequestSnapshot(resumableRow.requestSnapshot)
           : undefined;
-        const resumable = snap ? resumableRow : undefined;
+        // 필수 첨부가 스냅샷에 없는 행(order 스냅샷 손상)도 재개하지 않는다 —
+        // PDF 없이 기안 POST가 나가지 않게 새 attempt가 다시 검증한다
+        const resumable =
+          resumableRow && snap && (!def.fileRequired || snap.file)
+            ? resumableRow
+            : undefined;
         // ㉠(실패 마커)만 커밋되고 ㉡(감사 부기)이 롤백된 잔여 시도 —
         // lastError를 지우고 재개하기 전에 유실된 실패 감사를 보충한다
         if (resumable?.lastError) {
@@ -811,7 +816,7 @@ export async function draftApproval(
         // 않게 스냅샷 값을 우선한다
         let formId = opts.formIds[docType];
         let callbackUrl = opts.callbackUrl;
-        if (snap) {
+        if (resumable && snap) {
           doc = { subject: snap.subject, contents: snap.contents };
           fileRow = snap.file ?? undefined;
           formId = snap.formId;
@@ -1128,6 +1133,18 @@ export async function draftApproval(
           (latest.status === "drafted" &&
             latest.stateExpiresAt.getTime() <= Date.now())
         ) {
+          // 원격 문서는 연결됐으므로 이전 재시도의 실패 표시는 stale —
+          // 우리 단계의 잔존 표시만 지운다(문서가 있는 주문이 실패로
+          // 보이지 않게)
+          await tx
+            .update(schema.purchaseOrders)
+            .set({ failedStep: null, lastError: null, updatedAt: new Date() })
+            .where(
+              and(
+                eq(schema.purchaseOrders.id, orderId),
+                eq(schema.purchaseOrders.failedStep, def.step),
+              ),
+            );
           return { kind: "stale" as const };
         }
         // 상태 전이는 허용 상태일 때만 — claim~finalize 사이에 취소·진행된

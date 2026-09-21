@@ -790,6 +790,195 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(fd.recovered).toBe(true);
   });
 
+  it("형식이 다른 구형 스냅샷(양식·콜백 누락)의 시도는 재개하지 않고 새 attempt를 만든다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // 스냅샷 도입 직후 형태 — formId·callbackUrl이 없는 pending 행
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: null,
+        requestSnapshot: {
+          subject: "발주 품의",
+          contents: "snapshot-body",
+          file: { s3Key: `orders/${o.id}/po.pdf`, fileName: "po.pdf" },
+        },
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    // 같은 멱등키에 다른 요청이 실리지 않게 옛 행은 재개하지 않는다
+    expect(res.attemptId).not.toBe(att.id);
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(String(calls[0].init?.body)).idempotency_key).toBe(
+      `approval-draft-${o.id}-order-2`,
+    );
+    const [old] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.id, att.id));
+    expect(old.approvalId).toBeNull(); // 옛 행은 그대로
+  });
+
+  it("필수 첨부가 빠진 스냅샷(order의 file:null)은 재개하지 않고 새 attempt로 검증한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: null,
+        requestSnapshot: {
+          subject: "발주 품의",
+          contents: "snapshot-body",
+          formId: "FORM_ORDER",
+          callbackUrl: "http://app.test/api/approval/callback",
+          file: null, // 손상 — order는 PDF 필수인데 첨부가 없다
+        },
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    // PDF 없이 같은 멱등키로 나가지 않고 새 attempt가 현재 데이터로 보낸다
+    expect(res.attemptId).not.toBe(att.id);
+    expect(calls).toHaveLength(1);
+    expect(
+      JSON.parse(String(calls[0].init?.body)).files?.length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("새 attempt로 교체된 시도의 이전 소유자 늦은 실패도 주문·감사를 오염시키지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    let n = 0;
+    const hiworks = makeHiworks(async () => {
+      const i = ++n;
+      if (i === 1) {
+        await new Promise((r) => setTimeout(r, 500));
+        return new Response(JSON.stringify({ error: "err-A-late" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: "err-B" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    }, calls);
+    const leaseOpts = { ...opts, draftLeaseMs: 100, reclaimGraceMs: 50 };
+    const pending = draftApproval(
+      db,
+      storage,
+      hiworks,
+      o.id,
+      "order",
+      leaseOpts,
+    );
+    void pending.catch(() => {});
+    // A의 claim 커밋을 폴링으로 기다린 뒤 — A의 시도를 비재개 상태로 만든다
+    // (state 만료). B는 같은 행 재개가 아니라 새 attemptNo로 교체한다
+    let att1Row: typeof schema.approvalAttempts.$inferSelect | undefined;
+    for (let i = 0; i < 8 && !att1Row; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      [att1Row] = await db
+        .select()
+        .from(schema.approvalAttempts)
+        .where(eq(schema.approvalAttempts.orderId, o.id));
+    }
+    if (!att1Row) throw new Error("claim이 시도 행을 만들지 않았다");
+    // 리스(100ms)+유예(50ms)가 지나도록 기다린 뒤 state를 만료시킨다
+    await new Promise((r) => setTimeout(r, 250));
+    await db
+      .update(schema.approvalAttempts)
+      .set({ stateExpiresAt: new Date(Date.now() - 1000) })
+      .where(eq(schema.approvalAttempts.id, att1Row.id));
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", leaseOpts),
+    ).rejects.toThrow("err-B");
+    await expect(pending).rejects.toThrow("err-A-late");
+    const atts = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(atts).toHaveLength(2); // 교체 — 새 행
+    const [att1] = atts.filter((a) => a.attemptNo === 1);
+    expect(att1.lastError).toBeNull(); // A의 늦은 실패는 옛 행에도 남지 않는다
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.lastError).toContain("err-B");
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const failed = audits.filter((a) => a.action === "approval.draft_failed");
+    expect(failed).toHaveLength(1);
+    expect(
+      (failed[0].detail as { error?: string }).error,
+    ).toContain("err-B");
+  });
+
+  it("연결 후 시도가 종결됐으면 잔존 실패 표시를 지우고 재기안 오류를 던진다", async () => {
+    const o = await makeOrder("PDF_READY", {
+      failedStep: "APPROVAL_DRAFT", // 이전 시도의 잔존 실패 표시
+      lastError: "old failure",
+    });
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(async () => {
+      await new Promise((r) => setTimeout(r, 400));
+      return okHandler();
+    }, calls);
+    const pending = draftApproval(db, storage, hiworks, o.id, "order", opts);
+    void pending.catch(() => {});
+    // 응답이 도착하기 전에 문서가 종결(반려)된 상황을 만든다
+    let att: typeof schema.approvalAttempts.$inferSelect | undefined;
+    for (let i = 0; i < 8 && !att; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      [att] = await db
+        .select()
+        .from(schema.approvalAttempts)
+        .where(eq(schema.approvalAttempts.orderId, o.id));
+    }
+    if (!att) throw new Error("claim이 시도 행을 만들지 않았다");
+    await db
+      .update(schema.approvalAttempts)
+      .set({ status: "rejected" })
+      .where(eq(schema.approvalAttempts.id, att.id));
+    await expect(pending).rejects.toThrow("재기안이 필요");
+    // 원격 문서는 연결됐다 — 실패 부기 없이 잔존 표시만 정리된다
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBeNull();
+    expect(order.lastError).toBeNull();
+    const [after] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.id, att.id));
+    expect(after.approvalId).toBeTruthy();
+  });
+
   it("진행 중 호출이 성공하면 대기자는 그 결과로 수렴한다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
