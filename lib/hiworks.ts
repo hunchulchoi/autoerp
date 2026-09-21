@@ -122,9 +122,9 @@ export class HiworksAdapter {
           typeof key !== "string" ||
           typeof id !== "string" ||
           typeof loginUrl !== "string" ||
-          !key ||
-          !id ||
-          !loginUrl
+          !key.trim() ||
+          !id.trim() ||
+          !loginUrl.trim()
         ) {
           // 계약 위반 응답 — 재시도해도 같으므로 즉시 실패
           throw new ExternalHttpError(

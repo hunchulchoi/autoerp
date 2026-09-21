@@ -57,6 +57,8 @@ describe("결재 state payload", () => {
     tampered.orderId = "o2";
     const v = verifyApprovalState(JSON.stringify(tampered), SECRET);
     expect(v).toMatchObject({ valid: false, reason: "hmac_mismatch" });
+    // 위변조 가능성 있는 payload는 노출하지 않는다
+    expect(v).not.toHaveProperty("payload");
   });
 
   it("verify: 다른 비밀키·만료·깨진 JSON도 거부한다", () => {
@@ -76,7 +78,36 @@ describe("결재 state payload", () => {
     );
     const v = verifyApprovalState(past, SECRET, new Date("2029-01-01"));
     expect(v).toMatchObject({ valid: false, reason: "expired" });
+    // 만료된 진짜 payload는 내용을 돌려준다 (만료 처리용)
+    expect(v).toHaveProperty("payload");
     expect(verifyApprovalState("not-json", SECRET).valid).toBe(false);
+  });
+
+  it("빈 비밀키는 서명도 검증도 하지 않는다", () => {
+    const exp2 = new Date("2030-01-01T00:00:00Z");
+    expect(() =>
+      buildApprovalState(
+        { orderId: "o1", attemptId: "a1", nonce: "n1", expiresAt: exp2 },
+        "",
+      ),
+    ).toThrow();
+    const good = buildApprovalState(
+      { orderId: "o1", attemptId: "a1", nonce: "n1", expiresAt: exp2 },
+      SECRET,
+    );
+    // 빈 키로 만든 위조 state도, 빈 키 검증도 통과하지 않는다
+    const forged = JSON.parse(good);
+    forged.hmac = createHmac("sha256", "")
+      .update(`o1.a1.n1.${exp2.toISOString()}`)
+      .digest("hex");
+    expect(verifyApprovalState(JSON.stringify(forged), "")).toMatchObject({
+      valid: false,
+      reason: "unconfigured",
+    });
+    expect(verifyApprovalState(good, "   ")).toMatchObject({
+      valid: false,
+      reason: "unconfigured",
+    });
   });
 });
 
@@ -288,6 +319,8 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(body.form_id).toBe("FORM_ORDER");
     expect(body.callback_url).toBe(opts.callbackUrl);
     expect(body.subject).toContain(o.orderNo);
+    // 결정론적 멱등키 — 롤백 후 재시도가 같은 키·같은 attemptId를 쓴다
+    expect(body.idempotency_key).toBe(`approval-draft-${o.id}-order-1`);
     // 첨부는 order_files의 PDF를 base64로
     expect(body.files[0].name).toBe("po.pdf");
     expect(Buffer.from(body.files[0].base64, "base64").toString()).toBe(
@@ -390,6 +423,60 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
     expect(calls).toHaveLength(1); // 만료 기안은 새로 기안
     expect(res.approvalId).not.toBe("AID-OLD");
+  });
+
+  it("만료 기안이 있는 건의 재기안이 실패해도 failedStep을 기록한다", async () => {
+    const o = await makeOrder("APPROVAL_DRAFTED");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // 만료된 이전 기안 — 활성으로 보면 안 된다
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "order",
+      attemptNo: 1,
+      approvalId: "AID-EXPIRED",
+      approvalKey: "K",
+      popupUrl: "http://mock.test/old",
+      status: "drafted",
+      stateNonce: "old",
+      stateExpiresAt: new Date(Date.now() - 1000),
+    });
+    const failHiworks = makeHiworks(
+      () =>
+        new Response(JSON.stringify({ error: "boom" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    await expect(
+      draftApproval(db, storage, failHiworks, o.id, "order", opts),
+    ).rejects.toThrow(ExternalHttpError);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBe("APPROVAL_DRAFT");
+    expect(order.lastError).toBeTruthy();
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(audits.map((a) => a.action)).toContain("approval.draft_failed");
+  });
+
+  it("빈/공백 stateSecret은 기안을 거부한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", {
+        ...opts,
+        stateSecret: "   ",
+      }),
+    ).rejects.toThrow(/stateSecret/);
+    expect(calls).toHaveLength(0);
   });
 
   it("pi_seal: PI_RECEIVED → SEAL_DRAFTED", async () => {

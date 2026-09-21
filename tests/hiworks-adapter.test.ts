@@ -33,6 +33,7 @@ function makeAdapter(
     recorded?: Record<string, unknown>[];
     retry?: ConstructorParameters<typeof HiworksAdapter>[0]["retry"];
     accessToken?: string;
+    fetchTimeoutMs?: number;
   } = {},
 ) {
   const calls: FetchCall[] = [];
@@ -47,6 +48,7 @@ function makeAdapter(
       accessToken: opts.accessToken ?? "hw-secret-token",
       fetchImpl: fetchImpl as typeof fetch,
       retry: opts.retry ?? { maxAttempts: 1 },
+      fetchTimeoutMs: opts.fetchTimeoutMs,
     },
     fakeDb(opts.recorded) as Db,
   );
@@ -143,6 +145,21 @@ describe("HiworksAdapter 기안 문서", () => {
     ).rejects.toThrow(ExternalHttpError);
   });
 
+  it("공백만 있는 식별자·login_url도 계약 위반으로 실패한다", async () => {
+    for (const body of [
+      { approval_key: "   ", approval_id: "A", login_url: "http://x" },
+      { approval_key: "K", approval_id: "A", login_url: "  " },
+    ]) {
+      const { adapter } = makeAdapter(() => jsonResponse(body));
+      await expect(
+        adapter.draftDocument(draftInput, {
+          operation: "approval.draft",
+          correlationId: "c1",
+        }),
+      ).rejects.toThrow(ExternalHttpError);
+    }
+  });
+
   it("invalid-token(401)은 재시도·토큰 재발급 없이 auth_error로 기록된다", async () => {
     const recorded: Record<string, unknown>[] = [];
     const { adapter, calls } = makeAdapter(
@@ -230,6 +247,36 @@ describe("HiworksAdapter 기안 문서", () => {
       }),
     ).rejects.toThrow(TypeError);
     expect(callsNet).toBe(1);
+  });
+
+  it("fetch 타임아웃(응답 없음)도 재시도하지 않고 1회 호출로 실패한다", async () => {
+    const calls: FetchCall[] = [];
+    // 서버가 응답하지 않는 상황 — 어댑터의 AbortSignal.timeout이 중단한다
+    const fetchImpl = (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), init });
+      return new Promise<Response>((_res, rej) => {
+        init?.signal?.addEventListener("abort", () =>
+          rej(init.signal!.reason),
+        );
+      });
+    };
+    const adapter = new HiworksAdapter(
+      {
+        baseUrl: "http://mock.test/mock/hiworks",
+        accessToken: "hw-secret-token",
+        fetchImpl: fetchImpl as typeof fetch,
+        fetchTimeoutMs: 30,
+        retry: { maxAttempts: 3, sleep: async () => {} },
+      },
+      fakeDb() as Db,
+    );
+    await expect(
+      adapter.draftDocument(draftInput, {
+        operation: "approval.draft",
+        correlationId: "c1",
+      }),
+    ).rejects.toThrow();
+    expect(calls).toHaveLength(1);
   });
 
   it("idempotencyKey가 있으면 요청 본문에 idempotency_key로 실어 보낸다", async () => {

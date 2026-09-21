@@ -342,6 +342,13 @@ describe("createLocalFileStorage", () => {
       await expect(
         storage.put("../escape.txt", Buffer.from("x")),
       ).rejects.toThrow("invalid storage key");
+      // 루트 디렉터리 자체·절대경로도 파일 키가 될 수 없다
+      for (const key of [".", "", "a/..", "/tmp/x"]) {
+        await expect(storage.get(key)).rejects.toThrow("invalid storage key");
+        await expect(storage.put(key, Buffer.from("x"))).rejects.toThrow(
+          "invalid storage key",
+        );
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

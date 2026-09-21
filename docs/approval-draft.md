@@ -70,14 +70,21 @@
   시도는 attemptNo를 소비하지 않는다) → 주문의 `failedStep`(종류별 *_DRAFT)·
   `lastError` 보존 + `approval.draft_failed` 감사 로그(별도 커넥션).
   상태는 진입 상태 그대로.
-- 실패 표시는 허용 상태일 때만, 그리고 유효한 기안(drafted/in_progress)이
-  없을 때만 단다 — 다른 흐름이 성공시킨 건에 늦은 실패를 찍지 않는다.
+- 실패 표시는 **같은 advisory 잠금 아래**에서 판단·기록한다 — 진행 중인 다른
+  기안 호출의 커밋을 기다린 뒤, 재사용 판정과 동일한 조건(진행 중 + 팝업 +
+  state 미만료)으로 유효한 활성 기안이 없을 때만 단다. 만료된 기안은 활성이
+  아니므로 그 건의 재기안 실패도 정상적으로 기록된다.
 - 재실행 시 `failedStep`이 같은 단계면 `step.retried` 감사 로그 후 재시도.
-  시도 행은 새 attemptNo·nonce로 새로 발급.
-- 주의: HTTP 성공 직후 로컬 커밋이 실패하면 하이웍스에 고아 문서가 남을 수
-  있다 — 멱등키를 결정론적(`approval-draft-{orderId}-{docType}-{attemptNo}`)으로
-  본문에 실어내므로 서버가 중복 제거를 지원하면 안전하다. Mock은 중복
-  제거를 지원하지 않는다. 운영 연동 시 서버측 중복 제거를 확인한다.
+  시도 행은 새 attemptNo로 새로 발급된다.
+- 멱등키는 결정론적(`approval-draft-{orderId}-{docType}-{attemptNo}`)으로
+  본문에 실어낸다. **attemptId·nonce도 멱등키에서 결정론적으로 만든다** —
+  HTTP 성공 후 로컬 커밋 실패로 롤백돼도 재시도가 같은 state payload를
+  만들어, 서버가 중복 제거로 돌려준 문서의 콜백 state가 새 시도 행과
+  일치한다. (expiresAt만 재시도 시각에 따라 달라지며, 서명은 이전
+  expiresAt 기준으로도 유효하다.)
+- 주의: 위 경로가 아니라 하이웍스가 멱등키를 무시하고 새 문서를 만들면
+  고아 문서가 남을 수 있다 — Mock은 중복 제거를 지원하지 않는다.
+  운영 연동 시 서버측 중복 제거를 반드시 확인한다.
 
 ### 동시성
 
@@ -94,18 +101,20 @@
 기안 전에 만드는 JSON 문자열 — 하이웍스가 콜백에 그대로 돌려준다:
 
 ```json
-{ "orderId": "…", "attemptId": "…", "nonce": "uuid",
+{ "orderId": "…", "attemptId": "uuid(멱등키 해시)", "nonce": "hex(멱등키 HMAC)",
   "expiresAt": "ISO", "hmac": "hex" }
 ```
 
 `hmac = HMAC_SHA256("{orderId}.{attemptId}.{nonce}.{expiresAt}", stateSecret)`.
 
 - `buildApprovalState(payload, secret)` — 생성. 빈 비밀키는 `draftApproval`
-  진입부에서 거부한다.
+  진입부와 `signState` 모두에서 거부한다.
 - `verifyApprovalState(state, secret, now)` — `{valid, reason?, payload?}`.
   HMAC 상수시간 비교(timingSafeEqual)·만료·형식을 검사한다.
   `hmac_mismatch`/`malformed`일 때는 payload를 돌려주지 않는다 — 위변조된
   값이 콜백 처리에 흘러들지 않게 한다(만료는 서명이 맞으므로 payload 허용).
+  비밀키 미설정(빈 값)이면 `unconfigured`로 어떤 state도 통과시키지 않는다 —
+  빈 키로 서명된 위조 state가 검증을 통과하는 것을 막는다.
 - nonce·만료는 `approval_attempts.stateNonce/stateExpiresAt`에 보관.
   콜백 처리(#12)는 여기에 더해 nonce 일회성 사용·approval_key 연결·
   문서 재조회 대조까지 검증해야 한다 — 콜백만으로 상태를 확정하지 않는다.
