@@ -169,6 +169,44 @@ describe("runExternalCall (mock)", () => {
     );
     expect(rows[0].externalId).toBe("SLIP-9");
   });
+
+  it("응답 요약은 state·hmac·base64·URL 쿼리·Bearer 토큰을 마스킹한다", async () => {
+    const { db, rows } = fakeDb();
+    await runExternalCall(
+      db as never,
+      meta,
+      async () => ({
+        approvalId: "AID-1",
+        state: '{"hmac":"abc"}',
+        hmac: "abc123",
+        base64: "JVBERi0=",
+        loginUrl: "http://mock.test/popup?token=secret123",
+        callback_url: "http://cb.test/x?sig=zzz#frag",
+      }),
+      { sleep },
+    );
+    const s = rows[0].responseSummary as Record<string, unknown>;
+    expect(s.approvalId).toBe("AID-1");
+    expect(s.state).toBe("***");
+    expect(s.hmac).toBe("***");
+    expect(s.base64).toBe("***");
+    // URL은 경로만 남기고 쿼리·프래그먼트를 자른다
+    expect(s.loginUrl).toBe("http://mock.test/popup");
+    expect(s.callback_url).toBe("http://cb.test/x");
+  });
+
+  it("실패 요약의 평문 Bearer 토큰도 마스킹한다", async () => {
+    const { db, rows } = fakeDb();
+    const fn = vi
+      .fn()
+      .mockRejectedValue(new Error("401 Authorization: Bearer leak-me-token"));
+    await expect(
+      runExternalCall(db as never, meta, fn, { sleep }),
+    ).rejects.toThrow();
+    const s = rows[0].responseSummary as { error: string };
+    expect(s.error).not.toContain("leak-me-token");
+    expect(s.error).toContain("Bearer ***");
+  });
 });
 
 describe.skipIf(!hasDb)("runExternalCall (실DB)", () => {

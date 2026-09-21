@@ -103,7 +103,11 @@ function safeExtract<T>(
 }
 
 const SENSITIVE_KEY_RE =
-  /token|secret|password|passwd|session|authorization|credential|api_?key|cert_?key/i;
+  /token|secret|password|passwd|session|authorization|credential|api_?key|cert_?key|state|hmac|signature|base64/i;
+// URL 형 값은 쿼리·프래그먼트를 잘라 기록한다 — 팝업/콜백 URL에 토큰이
+// 실릴 수 있어 원문을 남기지 않는다
+const URL_KEY_RE = /url|uri|link|href|redirect/i;
+const BEARER_RE = /Bearer\s+\S+/gi;
 const MAX_STRING = 500;
 const MAX_DEPTH = 3;
 const MAX_KEYS = 20;
@@ -115,7 +119,10 @@ const MAX_KEYS = 20;
 export function summarize(out: unknown, depth = 0): unknown {
   if (out === null || out === undefined) return out;
   if (typeof out === "string") {
-    return out.length > MAX_STRING ? `${out.slice(0, MAX_STRING)}…` : out;
+    const masked = out.replace(BEARER_RE, "Bearer ***");
+    return masked.length > MAX_STRING
+      ? `${masked.slice(0, MAX_STRING)}…`
+      : masked;
   }
   if (typeof out !== "object") return out; // number·boolean·bigint 등
   if (Array.isArray(out)) {
@@ -124,7 +131,13 @@ export function summarize(out: unknown, depth = 0): unknown {
   if (depth >= MAX_DEPTH) return "[truncated]";
   const result: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(out).slice(0, MAX_KEYS)) {
-    result[k] = SENSITIVE_KEY_RE.test(k) ? "***" : summarize(v, depth + 1);
+    if (SENSITIVE_KEY_RE.test(k)) {
+      result[k] = "***";
+    } else if (URL_KEY_RE.test(k) && typeof v === "string") {
+      result[k] = v.split(/[?#]/)[0];
+    } else {
+      result[k] = summarize(v, depth + 1);
+    }
   }
   return result;
 }

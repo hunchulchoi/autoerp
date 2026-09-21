@@ -14,7 +14,7 @@
  *   않는다. 리스 소유권은 leaseToken으로 확인한다.
  */
 import { createHmac, randomUUID, timingSafeEqual } from "crypto";
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import type { ApprovalDocType } from "../db/schema";
 import {
@@ -483,6 +483,9 @@ export async function draftApproval(
   // catch가 내 시도·내 리스와 진행 중인 형제 시도를 구별하는 데 쓴다
   let claimAttemptId: string | undefined;
   let claimLeaseToken: string | undefined;
+  // 이 호출이 완료를 기다린 시도 — 그 시도가 실패로 끝났음을 재-claim에서
+  // 발견하면 같은 오류를 던진다(대기자의 자동 재전송 금지)
+  let waitedAttemptId: string | undefined;
   try {
     for (;;) {
       // ① claim — 시도 행을 외부 호출 전에 커밋한다(재개 가능 단위).
@@ -514,17 +517,47 @@ export async function draftApproval(
               .where(eq(schema.purchaseOrders.id, orderId));
           }
           // finalize 전이가 실패해 allowedFrom에 머문 건은 여기서 복구한다
-          // (이미 진행된 상태는 가드가 막는다)
-          if (def.allowedFrom.includes(order.status)) {
-            await tx
-              .update(schema.purchaseOrders)
-              .set({ status: def.target, updatedAt: new Date() })
+          // (이미 진행된 상태는 가드가 막는다). 전이가 롤백됐으면 감사도 함께
+          // 없으므로 누락된 approval.drafted를 보충한다
+          const moved = await tx
+            .update(schema.purchaseOrders)
+            .set({ status: def.target, updatedAt: new Date() })
+            .where(
+              and(
+                eq(schema.purchaseOrders.id, orderId),
+                inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
+              ),
+            )
+            .returning({ id: schema.purchaseOrders.id });
+          if (moved.length > 0) {
+            const draftedLogs = await tx
+              .select({ detail: schema.auditLogs.detail })
+              .from(schema.auditLogs)
               .where(
                 and(
-                  eq(schema.purchaseOrders.id, orderId),
-                  inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
+                  eq(schema.auditLogs.orderId, orderId),
+                  eq(schema.auditLogs.action, "approval.drafted"),
                 ),
               );
+            const logged = draftedLogs.some(
+              (a) =>
+                (a.detail as { attemptId?: string } | null)?.attemptId ===
+                latest.id,
+            );
+            if (!logged) {
+              await recordAudit(tx as DbLike, {
+                orderId,
+                actorId,
+                action: "approval.drafted",
+                detail: {
+                  docType,
+                  attemptId: latest.id,
+                  attemptNo: latest.attemptNo,
+                  approvalId: latest.approvalId,
+                  recovered: true,
+                },
+              });
+            }
           }
           return { kind: "reused" as const, attempt: latest };
         }
@@ -542,6 +575,14 @@ export async function draftApproval(
         // 밖에서 완료를 기다린다 — 멱등키를 무시하는 서버의 이중 기안 방지
         if (isInflightAttempt(latest)) {
           return { kind: "inflight" as const, attemptId: latest.id };
+        }
+
+        // 이 호출이 기다리던 시도가 실패로 확정됐다 — 비멱등 POST를 자동
+        // 재전송하지 않고 그 오류를 그대로 받는다(리스 만료 폴링과 재-claim
+        // 사이에 형제의 실패가 커밋되는 창을 닫는다). 새로 들어온 호출은
+        // 명시적 재시도로 간주해 그대로 재개한다
+        if (waitedAttemptId && latest?.id === waitedAttemptId && latest.lastError) {
+          throw new Error(latest.lastError);
         }
 
         // 선금 요청은 금액·요청일이 본문의 핵심 값 — 없으면 "-"로 상신되는
@@ -667,6 +708,7 @@ export async function draftApproval(
         return toResult(claim.attempt, true);
       }
       if (claim.kind === "inflight") {
+        waitedAttemptId = claim.attemptId;
         const done = await waitSibling(claim.attemptId);
         if (done) return toResult(done, true);
         continue; // 형제가 죽거나 행이 교체됨 — 재-claim
@@ -717,14 +759,14 @@ export async function draftApproval(
       //    응답이든 유효). 리스도 함께 해제한다.
       const linked = await db.transaction(async (tx) => {
         await tx.execute(lockSql);
+        // 원격 연결은 먼저 도착한 호출이 쓴다 — 패자도 자기 문서의 ID를 남겨
+        // 고아 추적이 가능하게 한다(③b에서 고아 감사).
         const wrote = await tx
           .update(schema.approvalAttempts)
           .set({
             approvalId: res.approvalId,
             approvalKey: res.approvalKey,
             popupUrl: res.popupUrl,
-            leaseExpiresAt: null,
-            leaseToken: null,
             updatedAt: new Date(),
           })
           .where(
@@ -734,6 +776,21 @@ export async function draftApproval(
             ),
           )
           .returning({ id: schema.approvalAttempts.id });
+        // 리스 해제는 소유자만 — 리스 만료 후 형제가 인계(토큰 교체)한 리스를
+        // 늦은 응답이 지우지 않는다. 방금 내가 연결을 썼으면 리스는 이미
+        // 무의미하므로(approvalId가 있으면 pending으로 보지 않는다) 해제한다.
+        await tx
+          .update(schema.approvalAttempts)
+          .set({ leaseExpiresAt: null, leaseToken: null, updatedAt: new Date() })
+          .where(
+            and(
+              eq(schema.approvalAttempts.id, claim.attempt.id),
+              or(
+                eq(schema.approvalAttempts.leaseToken, claim.leaseToken),
+                eq(schema.approvalAttempts.approvalId, res.approvalId),
+              ),
+            ),
+          );
         return wrote.length > 0;
       });
 
@@ -741,8 +798,25 @@ export async function draftApproval(
       //    완료했거나 새 시도를 만들었을 수 있으니 최신 행을 다시 확인한다.
       const fin = await db.transaction(async (tx) => {
         await tx.execute(lockSql);
-        const orphanAudit = () =>
-          recordAudit(tx as DbLike, {
+        const orphanAudit = async () => {
+          // 같은 원격 문서의 고아 감사는 한 번만 — 늦은 응답이 여러
+          // 호출에 걸쳐 도착해도 중복 기록하지 않는다
+          const rows = await tx
+            .select({ detail: schema.auditLogs.detail })
+            .from(schema.auditLogs)
+            .where(
+              and(
+                eq(schema.auditLogs.orderId, orderId),
+                eq(schema.auditLogs.action, "approval.draft_orphan"),
+              ),
+            );
+          const dup = rows.some(
+            (r) =>
+              (r.detail as { approvalId?: string } | null)?.approvalId ===
+              res.approvalId,
+          );
+          if (dup) return;
+          await recordAudit(tx as DbLike, {
             orderId,
             actorId,
             action: "approval.draft_orphan",
@@ -753,6 +827,7 @@ export async function draftApproval(
               approvalId: res.approvalId,
             },
           });
+        };
         const latest = await latestAttempt(tx as DbLike);
         if (!latest) {
           throw new Error(`approval attempt row vanished: ${claim.attempt.id}`);
@@ -848,6 +923,7 @@ export async function draftApproval(
       });
       if (fin.kind === "result") return fin.result;
       if (fin.kind === "inflight") {
+        waitedAttemptId = fin.attemptId;
         const done = await waitSibling(fin.attemptId);
         if (done) return toResult(done, true);
         continue; // 형제 실패·리스 만료 — 재-claim으로 수렴
@@ -865,20 +941,11 @@ export async function draftApproval(
     // 기안)를 본 뒤에야 실패 표시 여부를 결정해 성공 건을 덮지 않는다.
     let sibling: AttemptRow | undefined;
     try {
+      // ㉠ 판정 + 모호성 마커 — 주문 갱신·감사 부기와 분리된 커밋. 부기가
+      //    실패해 롤백돼도 대기자에게 전파할 lastError는 남는다.
       sibling = await db.transaction(async (tx) => {
         await tx.execute(lockSql);
-        const latest = await tx
-          .select()
-          .from(schema.approvalAttempts)
-          .where(
-            and(
-              eq(schema.approvalAttempts.orderId, orderId),
-              eq(schema.approvalAttempts.docType, docType),
-            ),
-          )
-          .orderBy(desc(schema.approvalAttempts.attemptNo))
-          .limit(1)
-          .then((r) => r[0]);
+        const latest = await latestAttempt(tx as DbLike);
         // 살아있는 기안이 있으면(다른 흐름이 성공 — in_progress는 이미 상신돼
         // 결재선이 도는 중이고 approved는 완료) 실패를 찍지 않고 그 기안을
         // 호출자에게 돌려준다
@@ -915,39 +982,57 @@ export async function draftApproval(
               ),
             );
         }
-        // 같은 단계로 이미 표시돼 있으면 감사는 중복하지 않는다
-        // (대기자에게 실패가 전파돼 함께 catch로 들어오는 경로)
-        const [ord] = await tx
-          .select({ failedStep: schema.purchaseOrders.failedStep })
-          .from(schema.purchaseOrders)
-          .where(eq(schema.purchaseOrders.id, orderId))
-          .limit(1);
-        const alreadyMarked = ord?.failedStep === def.step;
-        const marked = await tx
-          .update(schema.purchaseOrders)
-          .set({
-            failedStep: def.step,
-            lastError: message,
-            updatedAt: new Date(),
-          })
-          .where(
-            and(
-              eq(schema.purchaseOrders.id, orderId),
-              // 허용 상태일 때만 실패 표시 — 이미 진행된 건을 덮지 않는다
-              inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
-            ),
-          )
-          .returning({ id: schema.purchaseOrders.id });
-        if (marked.length > 0 && !alreadyMarked) {
-          await recordAudit(tx, {
-            orderId,
-            actorId,
-            action: "approval.draft_failed",
-            detail: { docType, step: def.step, error: message.slice(0, 500) },
-          });
-        }
         return undefined;
       });
+      // ㉡ 실패 부기 — 별도 트랜잭션. 여기가 실패해도 ㉠의 마커는 남는다.
+      if (!sibling) {
+        sibling = await db.transaction(async (tx) => {
+          await tx.execute(lockSql);
+          const latest = await latestAttempt(tx as DbLike);
+          // ㉠과 ㉡ 사이에 형제가 완료했을 수 있다 — 살아있는 기안을 덮지 않는다
+          if (isLiveAttempt(latest)) {
+            return latest;
+          }
+          if (
+            isInflightAttempt(latest) &&
+            latest.leaseToken !== claimLeaseToken
+          ) {
+            return undefined;
+          }
+          // 같은 단계로 이미 표시돼 있으면 감사는 중복하지 않는다
+          // (대기자에게 실패가 전파돼 함께 catch로 들어오는 경로)
+          const [ord] = await tx
+            .select({ failedStep: schema.purchaseOrders.failedStep })
+            .from(schema.purchaseOrders)
+            .where(eq(schema.purchaseOrders.id, orderId))
+            .limit(1);
+          const alreadyMarked = ord?.failedStep === def.step;
+          const marked = await tx
+            .update(schema.purchaseOrders)
+            .set({
+              failedStep: def.step,
+              lastError: message,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(schema.purchaseOrders.id, orderId),
+                // 허용 상태일 때만 실패 표시 — 이미 진행된 건을 덮지 않는다
+                inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
+              ),
+            )
+            .returning({ id: schema.purchaseOrders.id });
+          if (marked.length > 0 && !alreadyMarked) {
+            await recordAudit(tx, {
+              orderId,
+              actorId,
+              action: "approval.draft_failed",
+              detail: { docType, step: def.step, error: message.slice(0, 500) },
+            });
+          }
+          return undefined;
+        });
+      }
     } catch (markErr) {
       // 실패 기록 자체가 실패해도 원본 오류는 반드시 호출자에게 전달한다
       console.error(

@@ -1,4 +1,5 @@
 import { randomUUID, createHmac } from "crypto";
+import postgres from "postgres";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -652,6 +653,84 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     ).toBe(`approval-draft-${o.id}-order-${att.attemptNo}`);
   });
 
+  it("리스 만료를 본 대기자가 재-claim에서 형제의 실패(lastError)를 발견하면 재전송하지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // 진행 중인 형제가 소유한 pending 시도를 직접 심는다 — 곧 리스가 만료된다
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        // 폴링 주기(400ms)보다 길게 — 대기자가 "만료·무오류"를 보고 재-claim에
+        // 들어간다
+        leaseExpiresAt: new Date(Date.now() + 600),
+        leaseToken: "sibling-token",
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const pending = draftApproval(db, storage, hiworks, o.id, "order", opts);
+    // 대기자가 "리스 만료·오류 없음"을 본 뒤 재-claim하기 직전에 형제의 실패가
+    // 커밋되는 창을 재현한다 — advisory 잠금을 선점해 대기자의 claim을 붙잡고,
+    // 그 사이에 lastError를 쓴다
+    await new Promise((r) => setTimeout(r, 250));
+    const lock = postgres(process.env.DATABASE_URL!, { max: 1 });
+    await lock`select pg_advisory_lock(hashtextextended(${o.id} || ':order', 0))`;
+    await new Promise((r) => setTimeout(r, 700)); // 대기자 claim이 잠금 대기에 들어감
+    await db
+      .update(schema.approvalAttempts)
+      .set({ lastError: "simulated remote failure", leaseToken: null })
+      .where(eq(schema.approvalAttempts.id, att.id));
+    await new Promise((r) => setTimeout(r, 200));
+    await lock`select pg_advisory_unlock(hashtextextended(${o.id} || ':order', 0))`;
+    await lock.end();
+    // 잠금 해제 후 claim이 실패 마커를 본다 — 모호한 비멱등 POST를 재전송하지
+    // 않고 같은 오류로 끝난다
+    await expect(pending).rejects.toThrow("simulated remote failure");
+    expect(calls).toHaveLength(0);
+    // 시도 행은 변경되지 않는다 — 다음 명시적 호출이 재개한다
+    const [after] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.id, att.id));
+    expect(after.approvalId).toBeNull();
+    expect(after.lastError).toBe("simulated remote failure");
+    // 명시적 재시도는 같은 시도 행으로 재개한다
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    expect(res.attemptId).toBe(att.id);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("실패 부기(감사 insert)가 실패해도 시도의 lastError 마커는 남는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const hiworks = makeHiworks(
+      () =>
+        new Response(JSON.stringify({ error: "boom" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    // 존재하지 않는 actor — 감사 insert의 FK 위반으로 실패 부기 tx가 롤백된다.
+    // 모호성 마커(lastError)는 별도 커밋이라 남아야 한다
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", opts, randomUUID()),
+    ).rejects.toThrow();
+    const [att] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(att.lastError).toBeTruthy();
+    expect(att.approvalId).toBeNull();
+  });
+
   it("첨부 읽기가 타임아웃하면 실패 단계를 기록하고 다음 호출이 재개한다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
@@ -810,6 +889,16 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       .from(schema.purchaseOrders)
       .where(eq(schema.purchaseOrders.id, o.id));
     expect(after.status).toBe("APPROVAL_DRAFTED");
+    // ③b 롤백으로 유실된 approval.drafted 감사도 재사용 경로가 보충한다
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const drafted = audits.filter((a) => a.action === "approval.drafted");
+    expect(drafted).toHaveLength(1);
+    expect(
+      (drafted[0].detail as { recovered?: boolean })?.recovered,
+    ).toBe(true);
   });
 
   it("pi_seal: PI_RECEIVED → SEAL_DRAFTED", async () => {
