@@ -150,6 +150,74 @@ export async function confirmOrder(
   });
 }
 
+type OrderRow = Pick<
+  typeof schema.purchaseOrders.$inferSelect,
+  | "id"
+  | "orderNo"
+  | "orderDate"
+  | "deliveryDate"
+  | "currency"
+  | "totalAmount"
+  | "idempotencyKey"
+  | "factoryId"
+  | "warehouseId"
+>;
+
+/**
+ * 건의 전표 요청 DTO를 DB에서 다시 조립한다.
+ * 등록(registerSlip)과 재조회 대조(verifySlip)가 같은 원본을 쓰게 공용화.
+ */
+export async function loadSlipDto(
+  db: DbLike,
+  order: OrderRow,
+): Promise<ReturnType<typeof buildSlipDto>> {
+  const [factory] = await db
+    .select()
+    .from(schema.factories)
+    .where(eq(schema.factories.id, order.factoryId))
+    .limit(1);
+  if (!factory) throw new Error(`factory not found: ${order.factoryId}`);
+  const warehouse = order.warehouseId
+    ? await db
+        .select()
+        .from(schema.warehouses)
+        .where(eq(schema.warehouses.id, order.warehouseId))
+        .limit(1)
+        .then((r) => r[0])
+    : null;
+  if (order.warehouseId && !warehouse) {
+    throw new Error(`warehouse not found: ${order.warehouseId}`);
+  }
+  // 라인 순서를 고정해 재시도·재조회 대조 간 DTO가 결정적으로 같게 한다
+  const lines = await db
+    .select({
+      sku: schema.items.sku,
+      name: schema.items.name,
+      finalQty: schema.orderLines.finalQty,
+      unitCost: schema.orderLines.unitCost,
+      lineAmount: schema.orderLines.lineAmount,
+    })
+    .from(schema.orderLines)
+    .innerJoin(schema.items, eq(schema.orderLines.itemId, schema.items.id))
+    .where(eq(schema.orderLines.orderId, order.id))
+    .orderBy(asc(schema.orderLines.createdAt), asc(schema.orderLines.id));
+  // innerJoin이 조용히 라인을 빠뜨리지 않는지 원본 라인 수와 대조
+  const [{ c: lineCount }] = await db
+    .select({ c: count() })
+    .from(schema.orderLines)
+    .where(eq(schema.orderLines.orderId, order.id));
+  if (lines.length !== lineCount) {
+    throw new Error(
+      `품목 기준정보가 없는 라인이 있다 — joined ${lines.length}/${lineCount}`,
+    );
+  }
+  return buildSlipDto(
+    { ...order, warehouseCode: warehouse?.code },
+    factory,
+    lines,
+  );
+}
+
 /**
  * 이카운트 발주 전표 등록.
  * CONFIRMED → ERP_REGISTERING, POST /purchase-orders → slipNo 저장.
@@ -187,51 +255,7 @@ export async function registerSlip(
     });
   }
 
-  const [factory] = await db
-    .select()
-    .from(schema.factories)
-    .where(eq(schema.factories.id, order.factoryId))
-    .limit(1);
-  if (!factory) throw new Error(`factory not found: ${order.factoryId}`);
-  const warehouse = order.warehouseId
-    ? await db
-        .select()
-        .from(schema.warehouses)
-        .where(eq(schema.warehouses.id, order.warehouseId))
-        .limit(1)
-        .then((r) => r[0])
-    : null;
-  if (order.warehouseId && !warehouse) {
-    throw new Error(`warehouse not found: ${order.warehouseId}`);
-  }
-  // 라인 순서를 고정해 재시도·재조회 대조 간 DTO가 결정적으로 같게 한다
-  const lines = await db
-    .select({
-      sku: schema.items.sku,
-      name: schema.items.name,
-      finalQty: schema.orderLines.finalQty,
-      unitCost: schema.orderLines.unitCost,
-      lineAmount: schema.orderLines.lineAmount,
-    })
-    .from(schema.orderLines)
-    .innerJoin(schema.items, eq(schema.orderLines.itemId, schema.items.id))
-    .where(eq(schema.orderLines.orderId, orderId))
-    .orderBy(asc(schema.orderLines.createdAt), asc(schema.orderLines.id));
-  // innerJoin이 조용히 라인을 빠뜨리지 않는지 원본 라인 수와 대조
-  const [{ c: lineCount }] = await db
-    .select({ c: count() })
-    .from(schema.orderLines)
-    .where(eq(schema.orderLines.orderId, orderId));
-  if (lines.length !== lineCount) {
-    throw new Error(
-      `품목 기준정보가 없는 라인이 있다 — joined ${lines.length}/${lineCount}`,
-    );
-  }
-  const dto = buildSlipDto(
-    { ...order, warehouseCode: warehouse?.code },
-    factory,
-    lines,
-  );
+  const dto = await loadSlipDto(db, order);
 
   if (order.status === "CONFIRMED") {
     const entered = await db
