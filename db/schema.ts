@@ -13,7 +13,7 @@ import {
   uniqueIndex,
   primaryKey,
 } from "drizzle-orm/pg-core";
-import { ORDER_STATUSES } from "../lib/order-state";
+import { ORDER_STATUSES, FAILED_STEPS } from "../lib/order-state";
 
 /** 데모 역할: 발주담당 / 영업 / 원가열람 관리자 (공고: 원가는 제한 인원만) */
 export const USER_ROLES = ["order_manager", "sales", "cost_admin"] as const;
@@ -148,13 +148,21 @@ export const purchaseOrders = pgTable(
     orderDate: date("order_date").notNull(),
     status: text("status", { enum: ORDER_STATUSES }).notNull().default("DRAFT"),
     /** 멈춘 단계 보존 — 재실행은 이 단계부터 */
-    failedStep: text("failed_step"),
+    failedStep: text("failed_step", { enum: FAILED_STEPS }),
     lastError: text("last_error"),
     confirmedBy: uuid("confirmed_by").references(() => users.id),
     confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
     /** 이카운트 전표번호 — 등록 성공 후 재조회 대조의 기준 */
     slipNo: text("slip_no"),
     idempotencyKey: text("idempotency_key").notNull().unique(),
+    /** 발주서 양식 필드: 입고 창고·납기 요청일·통화·총액 (인쇄 양식 확정 전 가정) */
+    warehouseId: uuid("warehouse_id").references(() => warehouses.id),
+    deliveryDate: date("delivery_date"),
+    currency: text("currency"),
+    totalAmount: numeric("total_amount", { mode: "number" }),
+    /** 선금: 공장 비율로 산출한 요청액과 일 4건 분산으로 배정된 요청일 */
+    advanceAmount: numeric("advance_amount", { mode: "number" }),
+    advanceRequestDate: date("advance_request_date"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -207,6 +215,10 @@ export type PromotionStatus = (typeof PROMOTION_STATUSES)[number];
 
 export const promotionRequests = pgTable("promotion_requests", {
   id: uuid("id").primaryKey().defaultRandom(),
+  /** 라인이 재생성돼도 발주 건 추적이 끊기지 않도록 orderId도 직접 보관 */
+  orderId: uuid("order_id").references(() => purchaseOrders.id, {
+    onDelete: "set null",
+  }),
   orderLineId: uuid("order_line_id").references(() => orderLines.id, {
     onDelete: "set null",
   }),
@@ -253,9 +265,9 @@ export const approvalAttempts = pgTable(
     attemptNo: integer("attempt_no").notNull().default(1),
     approvalId: text("approval_id"),
     approvalKey: text("approval_key"),
-    /** 콜백 검증용: state payload 난수 + 일회성 소비 시각 */
+    /** 콜백 state payload 난수·만료 — HMAC·만료·발주 연결 검증의 기준 */
     stateNonce: text("state_nonce"),
-    nonceConsumedAt: timestamp("nonce_consumed_at", { withTimezone: true }),
+    stateExpiresAt: timestamp("state_expires_at", { withTimezone: true }),
     status: text("status", { enum: APPROVAL_ATTEMPT_STATUSES }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
@@ -270,6 +282,42 @@ export const approvalAttempts = pgTable(
       t.orderId,
       t.docType,
       t.attemptNo,
+    ),
+  ],
+);
+
+/**
+ * 결재 콜백 이벤트 이력.
+ * 하나의 기안에 상신·승인·반려 등 콜백이 여러 번 오므로
+ * '일회성'은 (기안, 이벤트) 단위로 적용한다 — 같은 이벤트의 재전송만 차단.
+ */
+export const CALLBACK_EVENTS = [
+  "progress",
+  "complete",
+  "rejected",
+  "canceled",
+  "deleted",
+] as const;
+export type CallbackEvent = (typeof CALLBACK_EVENTS)[number];
+
+export const approvalCallbackEvents = pgTable(
+  "approval_callback_events",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    approvalAttemptId: uuid("approval_attempt_id")
+      .notNull()
+      .references(() => approvalAttempts.id, { onDelete: "cascade" }),
+    event: text("event", { enum: CALLBACK_EVENTS }).notNull(),
+    requestHash: text("request_hash"),
+    payload: jsonb("payload"),
+    receivedAt: timestamp("received_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("approval_callback_events_attempt_event_uq").on(
+      t.approvalAttemptId,
+      t.event,
     ),
   ],
 );
@@ -337,6 +385,38 @@ export const auditLogs = pgTable(
     index("audit_logs_created_idx").on(t.createdAt),
   ],
 );
+
+/** 공장 발주 메일 발송 이력 — 비즈니스 엔티티 (external_calls는 원시 호출 로그) */
+export const MAIL_SEND_RESULTS = ["success", "failed"] as const;
+
+export const mailSends = pgTable(
+  "mail_sends",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orderId: uuid("order_id")
+      .notNull()
+      .references(() => purchaseOrders.id, { onDelete: "cascade" }),
+    toAddress: text("to_address").notNull(),
+    cc: text("cc"),
+    subject: text("subject").notNull(),
+    /** 첨부 대신 본문에 넣는 만료형 PDF 다운로드 링크 */
+    downloadLink: text("download_link"),
+    linkExpiresAt: timestamp("link_expires_at", { withTimezone: true }),
+    result: text("result", { enum: MAIL_SEND_RESULTS }).notNull(),
+    error: text("error"),
+    sentAt: timestamp("sent_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [index("mail_sends_order_idx").on(t.orderId)],
+);
+
+/** 선금 지급 요청일 분산 — 같은 날 해외 송금 요청 4건 한도 카운터 */
+export const advanceRequestDates = pgTable("advance_request_dates", {
+  requestDate: date("request_date").primaryKey(),
+  usedCount: integer("used_count").notNull().default(0),
+});
 
 /** 발주 건에 연결되는 파일(PDF 발주서, PI 등) — S3 키만 보관 */
 export const ORDER_FILE_KINDS = ["order_pdf", "pi", "other"] as const;

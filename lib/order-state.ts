@@ -31,13 +31,14 @@ export const ORDER_STATUSES = [
   "ADVANCE_IN_PROGRESS", // 선금 결재 진행
   "ADVANCE_REJECTED", // 선금 반려
   "CLOSED", // 선금 승인·요청 완료, 건 종결
+  "CANCELED", // 건 취소 — ERP 등록 전 취소 또는 반려 후 수습 종결
 ] as const;
 
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
 
 const TRANSITIONS: Record<OrderStatus, readonly OrderStatus[]> = {
-  DRAFT: ["PENDING_CONFIRM"],
-  PENDING_CONFIRM: ["DRAFT", "CONFIRMED"],
+  DRAFT: ["PENDING_CONFIRM", "CANCELED"],
+  PENDING_CONFIRM: ["DRAFT", "CONFIRMED", "CANCELED"],
   CONFIRMED: ["ERP_REGISTERING"],
   ERP_REGISTERING: ["ERP_VERIFIED", "ERP_VERIFICATION_FAILED"],
   // 전표가 이미 생성됐으므로 재검증 경로만 열어 둔다
@@ -47,19 +48,21 @@ const TRANSITIONS: Record<OrderStatus, readonly OrderStatus[]> = {
   APPROVAL_DRAFTED: ["APPROVAL_IN_PROGRESS"],
   // 취소·삭제 콜백 시 재기안을 위해 APPROVAL_DRAFTED로 복귀
   APPROVAL_IN_PROGRESS: ["MAIL_PENDING", "APPROVAL_REJECTED", "APPROVAL_DRAFTED"],
-  APPROVAL_REJECTED: [],
+  // 반려는 전표를 되돌리지 않는다. 수습 협의 후 건을 종결(CANCELED)만 가능
+  APPROVAL_REJECTED: ["CANCELED"],
   MAIL_PENDING: ["MAIL_SENT"],
   MAIL_SENT: ["PI_WAITING"],
   PI_WAITING: ["PI_RECEIVED"],
   PI_RECEIVED: ["SEAL_DRAFTED"],
   SEAL_DRAFTED: ["SEAL_IN_PROGRESS"],
   SEAL_IN_PROGRESS: ["ADVANCE_SCHEDULED", "SEAL_REJECTED", "SEAL_DRAFTED"],
-  SEAL_REJECTED: [],
+  SEAL_REJECTED: ["CANCELED"],
   ADVANCE_SCHEDULED: ["ADVANCE_DRAFTED"],
   ADVANCE_DRAFTED: ["ADVANCE_IN_PROGRESS"],
   ADVANCE_IN_PROGRESS: ["CLOSED", "ADVANCE_REJECTED", "ADVANCE_DRAFTED"],
-  ADVANCE_REJECTED: [],
+  ADVANCE_REJECTED: ["CANCELED"],
   CLOSED: [],
+  CANCELED: [],
 };
 
 export class InvalidTransitionError extends Error {
@@ -96,15 +99,45 @@ export const STEP_ALLOWED_STATUSES: Record<FailedStep, readonly OrderStatus[]> =
   ERP_REGISTER: ["ERP_REGISTERING"],
   ERP_VERIFY: ["ERP_REGISTERING"],
   PDF_GENERATE: ["ERP_VERIFIED"],
-  APPROVAL_DRAFT: ["PDF_READY"],
-  CALLBACK_VERIFY: ["APPROVAL_IN_PROGRESS"],
+  // 문서 취소·삭제 후 재기안 경로 포함
+  APPROVAL_DRAFT: ["PDF_READY", "APPROVAL_DRAFTED"],
+  // 상신 콜백은 기안 대기 상태에서, 승인·반려는 진행 상태에서 도착
+  CALLBACK_VERIFY: [
+    "APPROVAL_DRAFTED",
+    "APPROVAL_IN_PROGRESS",
+    "SEAL_DRAFTED",
+    "SEAL_IN_PROGRESS",
+    "ADVANCE_DRAFTED",
+    "ADVANCE_IN_PROGRESS",
+  ],
   MAIL_SEND: ["MAIL_PENDING"],
-  SEAL_DRAFT: ["PI_RECEIVED"],
-  ADVANCE_DRAFT: ["ADVANCE_SCHEDULED"],
+  SEAL_DRAFT: ["PI_RECEIVED", "SEAL_DRAFTED"],
+  ADVANCE_DRAFT: ["ADVANCE_SCHEDULED", "ADVANCE_DRAFTED"],
 };
 
-export function assertFailedStep(step: FailedStep, status: OrderStatus): void {
+export class FailedStepError extends Error {
+  constructor(step: FailedStep, status: OrderStatus, reason?: string) {
+    super(`step ${step} cannot fail while order is ${status}${reason ? `: ${reason}` : ""}`);
+    this.name = "FailedStepError";
+  }
+}
+
+export interface FailedStepContext {
+  /** 이카운트 전표번호 — 존재하면 ERP_REGISTER 재실행은 중복 전표를 만든다 */
+  slipNo?: string | null;
+}
+
+export function assertFailedStep(
+  step: FailedStep,
+  status: OrderStatus,
+  ctx: FailedStepContext = {},
+): void {
   if (!STEP_ALLOWED_STATUSES[step].includes(status)) {
-    throw new Error(`step ${step} cannot fail while order is ${status}`);
+    throw new FailedStepError(step, status);
+  }
+  // 재검증(ERP_VERIFICATION_FAILED → ERP_REGISTERING)은 재조회만 허용.
+  // 전표가 이미 있으면 등록 호출은 새 전표를 만들 수 없다 (idempotencyKey 차단).
+  if (step === "ERP_REGISTER" && ctx.slipNo) {
+    throw new FailedStepError(step, status, "slip already registered");
   }
 }

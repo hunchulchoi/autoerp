@@ -61,6 +61,30 @@ describe("OrderStatus 상태 전이", () => {
     // 반려 건을 DRAFT로 되돌려 ERP 전표를 다시 만들 수 없다
     expect(canTransition("APPROVAL_REJECTED", "DRAFT")).toBe(false);
     expect(canTransition("APPROVAL_REJECTED", "ERP_REGISTERING")).toBe(false);
+    // 수습 협의 후 건 종결(CANCELED)만 가능 — 데드락 방지
+    expect(canTransition("APPROVAL_REJECTED", "CANCELED")).toBe(true);
+  });
+
+  it("취소는 ERP 등록 전과 반려 수습 후에만 가능하다", () => {
+    expect(canTransition("DRAFT", "CANCELED")).toBe(true);
+    expect(canTransition("PENDING_CONFIRM", "CANCELED")).toBe(true);
+    expect(canTransition("SEAL_REJECTED", "CANCELED")).toBe(true);
+    expect(canTransition("ADVANCE_REJECTED", "CANCELED")).toBe(true);
+    // 전표가 살아있는 진행 중 상태는 취소 불가
+    expect(canTransition("CONFIRMED", "CANCELED")).toBe(false);
+    expect(canTransition("ERP_VERIFIED", "CANCELED")).toBe(false);
+    expect(canTransition("MAIL_PENDING", "CANCELED")).toBe(false);
+    // 종결 상태는 종결이다
+    expect(canTransition("CANCELED", "DRAFT")).toBe(false);
+    expect(canTransition("CLOSED", "DRAFT")).toBe(false);
+  });
+
+  it("종결·반려 상태에서 임의 전이가 불가하다", () => {
+    for (const s of ORDER_STATUSES) {
+      for (const terminal of ["CLOSED", "CANCELED"] as const) {
+        expect(canTransition(terminal, s), `${terminal} → ${s}`).toBe(false);
+      }
+    }
   });
 
   it("결재 문서 취소·삭제 시 재기안을 위해 기안 생성 상태로 돌아간다", () => {
@@ -97,6 +121,50 @@ describe("실패 단계 보존(failedStep)", () => {
     expect(STEP_ALLOWED_STATUSES.ERP_VERIFY).toContain("ERP_REGISTERING");
     expect(STEP_ALLOWED_STATUSES.PDF_GENERATE).toContain("ERP_VERIFIED");
     expect(STEP_ALLOWED_STATUSES.MAIL_SEND).toContain("MAIL_PENDING");
+  });
+
+  it("기안 생성 단계는 초기 상태와 재기안 대기 상태 모두에서 실패를 기록한다", () => {
+    // 결재 문서 취소·삭제 후 APPROVAL_DRAFTED로 복귀해 재기안하므로
+    // 재기안 호출 실패도 '중단 단계 보존'이 되어야 한다
+    expect(STEP_ALLOWED_STATUSES.APPROVAL_DRAFT).toEqual(
+      expect.arrayContaining(["PDF_READY", "APPROVAL_DRAFTED"]),
+    );
+    expect(STEP_ALLOWED_STATUSES.SEAL_DRAFT).toEqual(
+      expect.arrayContaining(["PI_RECEIVED", "SEAL_DRAFTED"]),
+    );
+    expect(STEP_ALLOWED_STATUSES.ADVANCE_DRAFT).toEqual(
+      expect.arrayContaining(["ADVANCE_SCHEDULED", "ADVANCE_DRAFTED"]),
+    );
+  });
+
+  it("콜백 검증 실패는 상신 대기·진행 중 상태 모두에서 기록된다", () => {
+    // 상신(progress) 콜백은 APPROVAL_DRAFTED에서 도착하고,
+    // 승인·반려 콜백은 APPROVAL_IN_PROGRESS에서 도착한다. 날인·선금도 동일
+    expect(STEP_ALLOWED_STATUSES.CALLBACK_VERIFY).toEqual(
+      expect.arrayContaining([
+        "APPROVAL_DRAFTED",
+        "APPROVAL_IN_PROGRESS",
+        "SEAL_DRAFTED",
+        "SEAL_IN_PROGRESS",
+        "ADVANCE_DRAFTED",
+        "ADVANCE_IN_PROGRESS",
+      ]),
+    );
+  });
+
+  it("전표가 이미 있으면 ERP_REGISTER 재실행을 막는다 (재검증은 재조회만)", () => {
+    // 재검증 진입: ERP_VERIFICATION_FAILED → ERP_REGISTERING, slipNo 존재
+    expect(() =>
+      assertFailedStep("ERP_REGISTER", "ERP_REGISTERING", { slipNo: "SLIP-1" }),
+    ).toThrow();
+    // 전표가 없는 최초 등록 실패는 재시도 가능
+    expect(() =>
+      assertFailedStep("ERP_REGISTER", "ERP_REGISTERING", { slipNo: null }),
+    ).not.toThrow();
+    // 재조회는 slipNo 유무와 무관하게 허용
+    expect(() =>
+      assertFailedStep("ERP_VERIFY", "ERP_REGISTERING", { slipNo: "SLIP-1" }),
+    ).not.toThrow();
   });
 
   it("어울리지 않는 상태에 실패 단계를 기록하면 예외다", () => {
