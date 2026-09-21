@@ -1,0 +1,362 @@
+import {
+  pgTable,
+  uuid,
+  text,
+  integer,
+  numeric,
+  boolean,
+  date,
+  timestamp,
+  jsonb,
+  index,
+  unique,
+  uniqueIndex,
+  primaryKey,
+} from "drizzle-orm/pg-core";
+import { ORDER_STATUSES } from "../lib/order-state";
+
+/** 데모 역할: 발주담당 / 영업 / 원가열람 관리자 (공고: 원가는 제한 인원만) */
+export const USER_ROLES = ["order_manager", "sales", "cost_admin"] as const;
+export type UserRole = (typeof USER_ROLES)[number];
+
+export const users = pgTable("users", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  email: text("email").notNull().unique(),
+  name: text("name").notNull(),
+  role: text("role", { enum: USER_ROLES }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+/** 해외 공장 (거래처). 공장별 선금 비율·선금일은 선금 요청 분산에 사용 */
+export const factories = pgTable("factories", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  code: text("code").notNull().unique(),
+  name: text("name").notNull(),
+  contactEmail: text("contact_email").notNull(),
+  advanceRatio: numeric("advance_ratio", { mode: "number" }).notNull().default(0),
+  advanceDays: integer("advance_days").notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+/** 창고. 가용재고 산정에 포함할지 기준정보로 관리 */
+export const warehouses = pgTable("warehouses", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  code: text("code").notNull().unique(),
+  name: text("name").notNull(),
+  includeInAvailable: boolean("include_in_available").notNull().default(true),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+/** 품목 기준정보: 가산지수·최소발주수량·발주단위·소속 공장·원가 */
+export const items = pgTable("items", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  sku: text("sku").notNull().unique(),
+  name: text("name").notNull(),
+  factoryId: uuid("factory_id")
+    .notNull()
+    .references(() => factories.id),
+  coefficient: numeric("coefficient", { mode: "number" }).notNull().default(1),
+  minOrderQty: integer("min_order_qty").notNull().default(1),
+  orderUnit: integer("order_unit").notNull().default(1),
+  unitCost: numeric("unit_cost", { mode: "number" }).notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+/** 일별 재고 이력 — 출고량 역산(월평균 판매량)의 원천 */
+export const inventorySnapshots = pgTable(
+  "inventory_snapshots",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    itemId: uuid("item_id")
+      .notNull()
+      .references(() => items.id),
+    warehouseId: uuid("warehouse_id")
+      .notNull()
+      .references(() => warehouses.id),
+    baseDate: date("base_date").notNull(),
+    qty: integer("qty").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    unique("inventory_snapshots_item_wh_date_uq").on(
+      t.itemId,
+      t.warehouseId,
+      t.baseDate,
+    ),
+    index("inventory_snapshots_base_date_idx").on(t.baseDate),
+  ],
+);
+
+/** 월 1회 업로드하는 판매현황 엑셀 (역산값과 대조) */
+export const salesImports = pgTable("sales_imports", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  fileName: text("file_name").notNull(),
+  periodMonth: text("period_month").notNull(), // yyyy-MM
+  uploadedBy: uuid("uploaded_by").references(() => users.id),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+export const salesImportLines = pgTable(
+  "sales_import_lines",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    importId: uuid("import_id")
+      .notNull()
+      .references(() => salesImports.id, { onDelete: "cascade" }),
+    itemId: uuid("item_id")
+      .notNull()
+      .references(() => items.id),
+    qty: integer("qty").notNull(),
+  },
+  (t) => [index("sales_import_lines_import_idx").on(t.importId)],
+);
+
+/** 발주번호 순번 원자 채번용 (factory+date 단위) */
+export const orderNumberSequences = pgTable(
+  "order_number_sequences",
+  {
+    factoryId: uuid("factory_id")
+      .notNull()
+      .references(() => factories.id),
+    orderDate: date("order_date").notNull(),
+    lastSeq: integer("last_seq").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.factoryId, t.orderDate] })],
+);
+
+export const purchaseOrders = pgTable(
+  "purchase_orders",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** 확인 시점에 원자 채번. 확인 전에는 NULL */
+    orderNo: text("order_no").unique(),
+    factoryId: uuid("factory_id")
+      .notNull()
+      .references(() => factories.id),
+    orderDate: date("order_date").notNull(),
+    status: text("status", { enum: ORDER_STATUSES }).notNull().default("DRAFT"),
+    /** 멈춘 단계 보존 — 재실행은 이 단계부터 */
+    failedStep: text("failed_step"),
+    lastError: text("last_error"),
+    confirmedBy: uuid("confirmed_by").references(() => users.id),
+    confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
+    /** 이카운트 전표번호 — 등록 성공 후 재조회 대조의 기준 */
+    slipNo: text("slip_no"),
+    idempotencyKey: text("idempotency_key").notNull().unique(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("purchase_orders_status_idx").on(t.status),
+    index("purchase_orders_factory_date_idx").on(t.factoryId, t.orderDate),
+  ],
+);
+
+/** 판정 근거를 그대로 보존하는 발주 라인 (가용재고+기발주-월평균x가산지수) */
+export const orderLines = pgTable(
+  "order_lines",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orderId: uuid("order_id")
+      .notNull()
+      .references(() => purchaseOrders.id, { onDelete: "cascade" }),
+    itemId: uuid("item_id")
+      .notNull()
+      .references(() => items.id),
+    availableQty: integer("available_qty").notNull(),
+    openOrderQty: integer("open_order_qty").notNull().default(0),
+    monthlyAvgSales: numeric("monthly_avg_sales", { mode: "number" }).notNull(),
+    coefficient: numeric("coefficient", { mode: "number" }).notNull(),
+    /** 엑셀 판정 기준 수량 — 덮어쓰기 금지, 읽기 전용 */
+    baseQty: integer("base_qty").notNull(),
+    /** 담당자 가산분(프로모션 반영). 기준 수량과 별도 입력 */
+    adjustmentQty: integer("adjustment_qty").notNull().default(0),
+    finalQty: integer("final_qty").notNull(),
+    unitCost: numeric("unit_cost", { mode: "number" }).notNull().default(0),
+    lineAmount: numeric("line_amount", { mode: "number" }).notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [index("order_lines_order_idx").on(t.orderId)],
+);
+
+/** 영업팀 ↔ 발주담당 프로모션 반영 협의 (메일 협의 대체) */
+export const PROMOTION_STATUSES = [
+  "requested",
+  "accepted",
+  "rejected",
+] as const;
+export type PromotionStatus = (typeof PROMOTION_STATUSES)[number];
+
+export const promotionRequests = pgTable("promotion_requests", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  orderLineId: uuid("order_line_id").references(() => orderLines.id, {
+    onDelete: "set null",
+  }),
+  itemId: uuid("item_id")
+    .notNull()
+    .references(() => items.id),
+  requestedBy: uuid("requested_by")
+    .notNull()
+    .references(() => users.id),
+  qty: integer("qty").notNull(),
+  message: text("message").notNull().default(""),
+  status: text("status", { enum: PROMOTION_STATUSES })
+    .notNull()
+    .default("requested"),
+  respondedBy: uuid("responded_by").references(() => users.id),
+  responseNote: text("response_note"),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  respondedAt: timestamp("responded_at", { withTimezone: true }),
+});
+
+/** 전자결재 기안 3종: 발주 품의 / PI 명판 날인 / 선금 지급 요청 */
+export const APPROVAL_DOC_TYPES = ["order", "pi_seal", "advance"] as const;
+export type ApprovalDocType = (typeof APPROVAL_DOC_TYPES)[number];
+
+export const APPROVAL_ATTEMPT_STATUSES = [
+  "drafted", // 기안 생성, 담당자 상신 대기
+  "in_progress",
+  "approved",
+  "rejected",
+  "canceled",
+  "deleted",
+] as const;
+
+export const approvalAttempts = pgTable(
+  "approval_attempts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orderId: uuid("order_id")
+      .notNull()
+      .references(() => purchaseOrders.id, { onDelete: "cascade" }),
+    docType: text("doc_type", { enum: APPROVAL_DOC_TYPES }).notNull(),
+    attemptNo: integer("attempt_no").notNull().default(1),
+    approvalId: text("approval_id"),
+    approvalKey: text("approval_key"),
+    /** 콜백 검증용: state payload 난수 + 일회성 소비 시각 */
+    stateNonce: text("state_nonce"),
+    nonceConsumedAt: timestamp("nonce_consumed_at", { withTimezone: true }),
+    status: text("status", { enum: APPROVAL_ATTEMPT_STATUSES }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("approval_attempts_order_idx").on(t.orderId),
+    uniqueIndex("approval_attempts_order_doc_attempt_uq").on(
+      t.orderId,
+      t.docType,
+      t.attemptNo,
+    ),
+  ],
+);
+
+export const EXTERNAL_PROVIDERS = ["ecount", "hiworks"] as const;
+export type ExternalProvider = (typeof EXTERNAL_PROVIDERS)[number];
+
+export const EXTERNAL_CALL_RESULTS = [
+  "success",
+  "timeout",
+  "http_4xx",
+  "http_5xx",
+  "auth_error",
+  "field_mismatch",
+] as const;
+export type ExternalCallResult = (typeof EXTERNAL_CALL_RESULTS)[number];
+
+/** 모든 외부 호출 이력: correlationId/idempotencyKey/요청·응답 요약/시도 횟수 */
+export const externalCalls = pgTable(
+  "external_calls",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orderId: uuid("order_id").references(() => purchaseOrders.id, {
+      onDelete: "set null",
+    }),
+    provider: text("provider", { enum: EXTERNAL_PROVIDERS }).notNull(),
+    operation: text("operation").notNull(),
+    correlationId: text("correlation_id").notNull(),
+    idempotencyKey: text("idempotency_key"),
+    requestSummary: jsonb("request_summary"),
+    responseSummary: jsonb("response_summary"),
+    attempt: integer("attempt").notNull().default(1),
+    externalId: text("external_id"),
+    result: text("result", { enum: EXTERNAL_CALL_RESULTS }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("external_calls_order_idx").on(t.orderId),
+    index("external_calls_correlation_idx").on(t.correlationId),
+    index("external_calls_idem_idx").on(t.idempotencyKey),
+  ],
+);
+
+/** 건별 감사 로그: 판정 근거, 수량 조정, ERP 등록, 결재 진행, 재시도 */
+export const auditLogs = pgTable(
+  "audit_logs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orderId: uuid("order_id").references(() => purchaseOrders.id, {
+      onDelete: "set null",
+    }),
+    actorId: uuid("actor_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    action: text("action").notNull(),
+    detail: jsonb("detail"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("audit_logs_order_idx").on(t.orderId),
+    index("audit_logs_created_idx").on(t.createdAt),
+  ],
+);
+
+/** 발주 건에 연결되는 파일(PDF 발주서, PI 등) — S3 키만 보관 */
+export const ORDER_FILE_KINDS = ["order_pdf", "pi", "other"] as const;
+export type OrderFileKind = (typeof ORDER_FILE_KINDS)[number];
+
+export const orderFiles = pgTable(
+  "order_files",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orderId: uuid("order_id")
+      .notNull()
+      .references(() => purchaseOrders.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: ORDER_FILE_KINDS }).notNull(),
+    s3Key: text("s3_key").notNull(),
+    fileName: text("file_name").notNull(),
+    /** 만료형 다운로드 링크의 만료 시각 (메일 링크용) */
+    linkExpiresAt: timestamp("link_expires_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [index("order_files_order_idx").on(t.orderId)],
+);
