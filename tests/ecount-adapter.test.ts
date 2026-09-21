@@ -198,6 +198,30 @@ describe("EcountAdapter 인증·세션", () => {
     expect(calls.filter((c) => c.url.includes("/items"))).toHaveLength(0);
   });
 
+  it("get 경유 로그인 실패도 업무 호출 레코드로 기록된다", async () => {
+    const recorded: Record<string, unknown>[] = [];
+    const { adapter } = makeAdapter(
+      (call) => {
+        if (call.url.endsWith("/auth/zone"))
+          return jsonResponse({ Data: { ZONE: "AA" } });
+        if (call.url.endsWith("/auth/login"))
+          return jsonResponse({ error: "bad credentials" }, 401);
+        return jsonResponse({ ok: true });
+      },
+      { recorded },
+    );
+    await expect(
+      adapter.get("/items", { operation: "items.list", correlationId: "c1" }),
+    ).rejects.toThrow(ExternalHttpError);
+    // auth.login 실패 + 업무 호출 레코드 둘 다 남는다
+    expect(recorded.find((r) => r.operation === "auth.login")?.result).toBe(
+      "auth_error",
+    );
+    expect(recorded.find((r) => r.operation === "items.list")?.result).toBe(
+      "auth_error",
+    );
+  });
+
   it("cfg.zone 지정 시 zone 조회를 건너뛴다", async () => {
     const { adapter, calls } = makeAdapter(authHandler(), { zone: "BB" });
     await adapter.login();
@@ -404,6 +428,78 @@ describe("EcountAdapter 호출 제한·기록", () => {
     expect(dump).not.toContain("SES-9");
     expect(dump).not.toContain("leak-key");
     expect(dump).toContain("bad"); // 비민감 필드는 남는다
+  });
+
+  it("세션 만료 재시도는 attempt를 이어서 기록한다", async () => {
+    const recorded: Record<string, unknown>[] = [];
+    let seq = 0;
+    const { adapter } = makeAdapter(
+      (call) => {
+        if (call.url.endsWith("/auth/zone"))
+          return jsonResponse({ Data: { ZONE: "AA" } });
+        if (call.url.endsWith("/auth/login"))
+          return jsonResponse({ Data: { SESSION_ID: `SES-${++seq}`, ZONE: "AA" } });
+        if (call.url.includes("session_id=SES-1"))
+          return jsonResponse({ error: "expired" }, 401);
+        return jsonResponse({ ok: true });
+      },
+      { recorded },
+    );
+    await adapter.get("/items", { operation: "items.list", correlationId: "c1" });
+    const recs = recorded.filter((r) => r.operation === "items.list");
+    expect(recs.map((r) => r.attempt)).toEqual([1, 2]);
+    expect(recs.map((r) => r.result)).toEqual(["auth_error", "success"]);
+  });
+
+  it("네트워크 예외 메시지의 세션 ID가 기록 전에 레닥트된다", async () => {
+    const recorded: Record<string, unknown>[] = [];
+    const { adapter } = makeAdapter(
+      (call) => {
+        if (call.url.includes("/auth/")) return authHandler()(call);
+        throw new TypeError(`fetch failed: ${call.url}`); // URL에 session_id 포함
+      },
+      { recorded, retry: { maxAttempts: 1 } },
+    );
+    await expect(
+      adapter.get("/items", { operation: "items.list", correlationId: "c1" }),
+    ).rejects.toThrow(TypeError);
+    expect(JSON.stringify(recorded)).not.toContain("SES-1");
+  });
+
+  it("SessionExpiredError의 sessionId는 직렬화되지 않는다", async () => {
+    const err = new SessionExpiredError(undefined, "SES-SECRET");
+    expect(err.sessionId).toBe("SES-SECRET");
+    expect(JSON.stringify(err)).not.toContain("SES-SECRET");
+  });
+
+  it("429가 계속되면 모든 시도를 기록하고 소진 후 실패한다", async () => {
+    const recorded: Record<string, unknown>[] = [];
+    const { adapter } = makeAdapter(
+      (call) => {
+        if (call.url.includes("/auth/")) return authHandler()(call);
+        return jsonResponse({ error: "limited" }, 429, { "retry-after": "0" });
+      },
+      { recorded, retry: { maxAttempts: 3, sleep: async () => {} } },
+    );
+    await expect(
+      adapter.get("/items", { operation: "items.list", correlationId: "c1" }),
+    ).rejects.toThrow(ExternalHttpError);
+    const recs = recorded.filter((r) => r.operation === "items.list");
+    expect(recs).toHaveLength(3);
+    expect(recs.map((r) => r.attempt)).toEqual([1, 2, 3]);
+    expect(recs.every((r) => r.result === "http_4xx")).toBe(true);
+  });
+
+  it("본문이 null인 200 응답도 크래시 없이 빈 객체를 돌려준다", async () => {
+    const { adapter } = makeAdapter((call) => {
+      if (call.url.includes("/auth/")) return authHandler()(call);
+      return new Response("null", { status: 200 });
+    });
+    const res = await adapter.get("/items", {
+      operation: "items.list",
+      correlationId: "c1",
+    });
+    expect(res).toEqual({});
   });
 
   it("Retry-After가 상한을 넘으면 재시도하지 않고 실패한다", async () => {

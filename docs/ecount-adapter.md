@@ -30,7 +30,10 @@ new EcountAdapter({
 - 본문 만료 판별은 **모든 오류 응답**(401뿐 아니라 4xx/5xx 본문의 `SESSION_EXPIRED`도)에 적용한다.
 - **auth 엔드포인트의 401은 자격증명 오류** — 세션 만료와 구분(명시 `isAuth` 플래그)해 재로그인 없이 즉시 중단한다.
 - 세션 폐기는 "실패한 호출이 쓴 세션"과 캐시가 일치할 때만 — 동시 요청이 막 갱신한 새 세션을 늦게 도착한 만료 응답이 지우지 않는다. 재인증 재시도가 다시 만료되면 그 거부된 세션도 폐기한다.
-- 본문 판별은 `error`/`Error`, `code`/`Code` 케이스 모두 대응한다.
+- 본문 판별은 `error`/`Error`, `code`/`Code`, `message`/`Message` 케이스 모두 대응한다.
+- TTL 만료 전 `sessionRefreshMarginMs`(기본 30초)부터 선제 갱신 — 전송 중 만료 방지.
+- 로그인 실패 시 zone 캐시를 초기화해 다음 시도에서 재조회한다.
+- 재인증 재시도는 `attemptOffset`으로 attempt를 이어서 기록한다(실패 attempt 1 → 재시도 attempt 2).
 - 인증 갱신은 어댑터 소관(이슈 #3 결정): 재시도 레이어는 토큰 갱신을 모른다.
 
 ### 호출 제한·오류
@@ -47,10 +50,13 @@ new EcountAdapter({
 - zone/login/업무 호출 전부 `external_calls`에 기록(provider=`ecount`, correlationId·idempotencyKey·attempt·result·externalId).
 - 자격증명(`apiKey` 등)은 `requestSummary`에 넣지 않고, 세션 ID는 `SESSION_ID` 키로 반환해 응답 요약에서 마스킹된다.
 - `post()`는 요청 본문을 `summarize`로 요약해 `request_summary.body`에 기록(감사 추적). `meta.extractExternalId`로 slipNo 등을 `external_id`에 적재한다.
+- 로그인은 업무 호출의 `fn` 안에서 수행 — 로그인 실패도 업무 호출 레코드(`auth_error`)로 기록된다.
+- 네트워크 예외 메시지에 URL의 세션 ID가 포함되면 기록 전 `***`로 레닥트한다.
+- `SessionExpiredError.sessionId`는 비열거 프로퍼티 — 에러 직렬화(로그 수집기)에 평문으로 남지 않는다.
 
-## 테스트 (`tests/ecount-adapter.test.ts`, 31개)
+## 테스트 (`tests/ecount-adapter.test.ts`, 37개)
 
-로그인 흐름·세션 캐시·TTL 만료 재로그인·동시 로그인 1회·401/본문(파스칼 케이스·비401 오류 응답 포함) 만료 재로그인·재인증 상한·로그인 실패 즉시 중단(get 경유·재로그인 중 실패 포함)·zone 생략·429 Retry-After·Retry-After 상한 초과 중단·429→성공 재시도·인증 오류 무재시도·동시 만료 경쟁·post 직렬화·멱등키 없는 POST 재시도 금지·external_id 적재·오류 본문 민감 키 마스킹·비정상 JSON/필드 누락 nonRetryable·baseUrl 정규화·호출/실패 기록 + `parseRetryAfter` 단위 테스트.
+로그인 흐름·세션 캐시·TTL 만료 재로그인(마진·zone 캐시 재사용)·동시 로그인 1회·401/본문(파스칼·비401 오류·Message 필드) 만료 재로그인·재인증 상한·로그인 실패 즉시 중단(get 경유·업무 레코드 기록·재로그인 중 실패)·zone 생략·429 Retry-After·상한 초과 중단·429 소진·429→성공 재시도·인증 오류 무재시도·동시 만료 경쟁·attempt 이어서 기록·post 직렬화·멱등키 없는 POST 재시도 금지·external_id 적재·오류 본문·네트워크 예외·에러 객체 세션 레닥트·null 본문·비정상 JSON/필드 누락 nonRetryable·baseUrl 정규화 + `parseRetryAfter` 단위 테스트.
 
 > `/mock/ecount` 서버 라우트 자체는 별도 이슈(#10 대역) — 본 이슈는 어댑터·인증·제한 기반만.
 

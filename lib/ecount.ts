@@ -17,13 +17,16 @@ import { runExternalCall, summarize } from "./external-call";
 import { ExternalHttpError, type RetryOptions } from "./retry";
 
 export class SessionExpiredError extends ExternalHttpError {
-  constructor(
-    message = "ecount session expired",
-    /** 만료된 세션 ID — 늦게 도착한 만료 응답이 새 세션을 지우지 않게 비교용 */
-    public sessionId?: string,
-  ) {
+  /** 만료된 세션 ID — 비열거 프로퍼티라 직렬화(Sentry 등)에 평문 노출되지 않는다 */
+  declare public readonly sessionId?: string;
+  constructor(message = "ecount session expired", sessionId?: string) {
     super(401, undefined, message);
     this.name = "SessionExpiredError";
+    Object.defineProperty(this, "sessionId", {
+      value: sessionId,
+      enumerable: false,
+      writable: false,
+    });
   }
 }
 
@@ -37,6 +40,8 @@ export interface EcountConfig {
   fetchImpl?: typeof fetch;
   /** 세션 유효시간 — 미지정 시 30분 */
   sessionTtlMs?: number;
+  /** 만료 직전 선제 갱신 마진 — 미지정 시 30초 (전송 중 만료 방지) */
+  sessionRefreshMarginMs?: number;
   /** 외부 호출 재시도 정책 (기본 withRetry 기본값) */
   retry?: RetryOptions;
 }
@@ -56,6 +61,7 @@ export class EcountAdapter {
   private zoneCache?: string;
   private readonly fetchImpl: typeof fetch;
   private readonly sessionTtlMs: number;
+  private readonly sessionRefreshMarginMs: number;
   private readonly baseUrl: string;
 
   constructor(
@@ -64,13 +70,17 @@ export class EcountAdapter {
   ) {
     this.fetchImpl = cfg.fetchImpl ?? fetch;
     this.sessionTtlMs = cfg.sessionTtlMs ?? 30 * 60_000;
+    this.sessionRefreshMarginMs = cfg.sessionRefreshMarginMs ?? 30_000;
     this.baseUrl = cfg.baseUrl.replace(/\/+$/, "");
     this.zoneCache = cfg.zone;
   }
 
-  /** zone 조회 + 로그인으로 세션 확보. TTL 안에서는 캐시된 세션을 돌려준다 */
+  /** zone 조회 + 로그인으로 세션 확보. TTL(갱신 마진 포함) 안에서는 캐시된 세션을 돌려준다 */
   async login(): Promise<string> {
-    if (this.session && this.session.expiresAt > Date.now()) {
+    if (
+      this.session &&
+      this.session.expiresAt - this.sessionRefreshMarginMs > Date.now()
+    ) {
       return this.session.id;
     }
     if (!this.loginPromise) {
@@ -103,38 +113,45 @@ export class EcountAdapter {
       ));
     this.zoneCache = zone; // 회사 zone은 불변 — 재로그인마다 재조회하지 않는다
 
-    const id = await runExternalCall(
-      this.db,
-      {
-        provider: "ecount",
-        operation: "auth.login",
-        correlationId,
-        // 자격증명은 요약에 남기지 않는다
-        requestSummary: {
-          companyId: this.cfg.companyId,
-          userId: this.cfg.userId,
-          zone,
-        },
-      },
-      async () => {
-        const body = await this.rawFetch("/auth/login", {
-          method: "POST",
-          isAuth: true,
-          body: {
-            COM_CODE: this.cfg.companyId,
-            USER_ID: this.cfg.userId,
-            API_CERT_KEY: this.cfg.apiKey,
-            ZONE: zone,
+    let id: { SESSION_ID: string };
+    try {
+      id = await runExternalCall(
+        this.db,
+        {
+          provider: "ecount",
+          operation: "auth.login",
+          correlationId,
+          // 자격증명은 요약에 남기지 않는다
+          requestSummary: {
+            companyId: this.cfg.companyId,
+            userId: this.cfg.userId,
+            zone,
           },
-        });
-        const id = (body.Data as { SESSION_ID?: string } | undefined)?.SESSION_ID;
-        if (!id)
-          throw new ExternalHttpError(502, undefined, "session id missing", true);
-        // 키 이름을 붙여 반환 — 응답 요약 저장 시 SESSION_ID가 마스킹된다
-        return { SESSION_ID: id };
-      },
-      this.cfg.retry,
-    );
+        },
+        async () => {
+          const body = await this.rawFetch("/auth/login", {
+            method: "POST",
+            isAuth: true,
+            body: {
+              COM_CODE: this.cfg.companyId,
+              USER_ID: this.cfg.userId,
+              API_CERT_KEY: this.cfg.apiKey,
+              ZONE: zone,
+            },
+          });
+          const id = (body.Data as { SESSION_ID?: string } | undefined)?.SESSION_ID;
+          if (!id)
+            throw new ExternalHttpError(502, undefined, "session id missing", true);
+          // 키 이름을 붙여 반환 — 응답 요약 저장 시 SESSION_ID가 마스킹된다
+          return { SESSION_ID: id };
+        },
+        this.cfg.retry,
+      );
+    } catch (e) {
+      // 로그인 실패는 zone 이상일 수 있다 — 다음 시도에서 zone을 재조회하게 한다
+      this.zoneCache = this.cfg.zone;
+      throw e;
+    }
     this.session = { id: id.SESSION_ID, expiresAt: Date.now() + this.sessionTtlMs };
     return id.SESSION_ID;
   }
@@ -170,7 +187,8 @@ export class EcountAdapter {
       if (method === "POST" && !meta.idempotencyKey) throw e;
       await this.login();
       try {
-        return await this.callOnce(method, path, meta, body);
+        // 재인증 재시도는 같은 업무 호출의 후속 시도 — attempt를 이어서 기록
+        return await this.callOnce(method, path, meta, body, 1);
       } catch (e2) {
         // 재시도도 만료로 실패하면 거부당한 세션을 캐시에서 지운다
         if (e2 instanceof SessionExpiredError && this.session?.id === e2.sessionId) {
@@ -186,10 +204,8 @@ export class EcountAdapter {
     path: string,
     meta: CallMeta,
     body?: unknown,
+    attemptOffset = 0,
   ): Promise<Record<string, unknown>> {
-    const sessionId = await this.login();
-    const sep = path.includes("?") ? "&" : "?";
-    const url = `${path}${sep}session_id=${encodeURIComponent(sessionId)}`;
     return runExternalCall(
       this.db,
       {
@@ -204,8 +220,23 @@ export class EcountAdapter {
           body: body === undefined ? undefined : (summarize(body) as Record<string, unknown>),
         },
         extractExternalId: meta.extractExternalId,
+        attemptOffset,
       },
-      () => this.rawFetch(url, { method, body, sessionId }),
+      // 로그인을 fn 안에서 수행 — 로그인 실패도 업무 호출 레코드로 기록된다
+      async () => {
+        const sessionId = await this.login();
+        const sep = path.includes("?") ? "&" : "?";
+        const url = `${path}${sep}session_id=${encodeURIComponent(sessionId)}`;
+        try {
+          return await this.rawFetch(url, { method, body, sessionId });
+        } catch (e) {
+          // 네트워크 예외 메시지에 URL의 세션 ID가 남을 수 있다 — 레닥트
+          if (e instanceof Error && e.message.includes(sessionId)) {
+            e.message = e.message.replaceAll(sessionId, "***");
+          }
+          throw e;
+        }
+      },
       this.cfg.retry,
     );
   }
@@ -251,7 +282,11 @@ export class EcountAdapter {
     let body: Record<string, unknown>;
     try {
       const text = await res.text();
-      body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+      const parsed: unknown = text ? JSON.parse(text) : {};
+      body =
+        parsed !== null && typeof parsed === "object"
+          ? (parsed as Record<string, unknown>)
+          : {};
     } catch {
       // JSON 파싱 실패는 timeout으로 오분류되지 않게 502로 정규화 (재시도 무의미)
       throw new ExternalHttpError(502, undefined, "invalid json response", true);
@@ -267,14 +302,17 @@ function isSessionExpiredBody(body: unknown): boolean {
   if (typeof body !== "object" || body === null) return false;
   const rec = body as Record<string, unknown>;
   const err = rec.error ?? rec.Error;
-  if (typeof err === "string") return /session.?expired/i.test(err);
+  const msgRe = /session.?expired/i;
+  if (typeof err === "string") return msgRe.test(err);
   if (err && typeof err === "object") {
-    const code =
-      (err as Record<string, unknown>).code ??
-      (err as Record<string, unknown>).Code;
-    return typeof code === "string" && /session.?expired/i.test(code);
+    const e = err as Record<string, unknown>;
+    const code = e.code ?? e.Code;
+    if (typeof code === "string" && msgRe.test(code)) return true;
+    const msg = e.message ?? e.Message;
+    if (typeof msg === "string" && msgRe.test(msg)) return true;
   }
-  return false;
+  const topMsg = rec.message ?? rec.Message;
+  return typeof topMsg === "string" && msgRe.test(topMsg);
 }
 
 /** Retry-After: 초 단위 숫자 또는 HTTP-date */

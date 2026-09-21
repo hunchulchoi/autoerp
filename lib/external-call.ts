@@ -11,6 +11,8 @@ export interface ExternalCallMeta<T = unknown> {
   requestSummary?: Record<string, unknown>;
   /** 성공 응답에서 외부 식별자(slipNo·approvalId 등)를 뽑아 external_id에 기록 */
   extractExternalId?: (res: T) => string | null | undefined;
+  /** 기록되는 attempt에 더할 오프셋 — 재인증 후 이어지는 호출 등 */
+  attemptOffset?: number;
 }
 
 /**
@@ -43,7 +45,7 @@ export async function runExternalCall<T>(
       idempotencyKey: meta.idempotencyKey ?? null,
       requestSummary: meta.requestSummary ?? null,
       responseSummary: (responseSummary as Record<string, unknown>) ?? null,
-      attempt,
+      attempt: attempt + (meta.attemptOffset ?? 0),
       result,
       externalId: externalId ?? null,
     });
