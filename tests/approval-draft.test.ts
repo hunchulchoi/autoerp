@@ -833,6 +833,57 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(order.failedStep).toBeNull();
   });
 
+  it("대기 중 행이 교체돼도 기다린 시도의 lastError는 대기자에게 전파된다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // 형제가 claim까지 커밋하고 사라진 시도 — 곧 리스가 만료된다
+    const [att1] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: new Date(Date.now() + 600),
+        leaseToken: "sibling-token",
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const pending = draftApproval(db, storage, hiworks, o.id, "order", {
+      ...opts,
+      reclaimGraceMs: 100,
+    });
+    // 대기 중에 소유자의 실패 마커가 붙고 다른 호출이 더 새 attempt로
+    // 교체한다 — 최신 행만 보면 옛 행의 실패를 놓친다
+    await new Promise((r) => setTimeout(r, 750));
+    await db
+      .update(schema.approvalAttempts)
+      .set({ lastError: "old sibling failure", leaseToken: null })
+      .where(eq(schema.approvalAttempts.id, att1.id));
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "order",
+      attemptNo: 2,
+      stateNonce: "seed-nonce-2",
+      stateExpiresAt: new Date(Date.now() + 3_600_000),
+      leaseExpiresAt: new Date(Date.now() - 1000), // 만들고 죽은 호출
+      leaseToken: "dead-token",
+      status: "drafted",
+    });
+    // 대기자는 기다린 행의 확정 실패를 그대로 받는다 — 결과 불명이 아니다
+    await expect(pending).rejects.toThrow("old sibling failure");
+    expect(calls).toHaveLength(0);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBeNull();
+  });
+
   it("기다리던 문서가 연결 후 종결되면 대기자는 재기안하지 않고 끝난다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);

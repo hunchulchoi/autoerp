@@ -120,8 +120,14 @@ const EMBEDDED_URL_RE = /https?:\/\/[^\s"'<>)\]}]+/gi;
 // 구분자까지 통째로 치환해 base64 패딩(=)·공백 포함 비밀·이스케이프
 // 따옴표(\")가 있어도 새지 않게 한다
 const SENSITIVE_KEY_CHARS = `[A-Za-z0-9_-]*(?:${SENSITIVE_WORD})[A-Za-z0-9_-]*`;
+// 따옴표 값 — 여는 따옴표와 같은 종류의 닫는 따옴표까지 치환한다.
+// 값 안의 반대쪽 따옴표(' inside "…")나 이스케이프(\"·\')·줄바꿈은 값의
+// 일부로 소비한다. 이스케이프된 닫는 따옴표(\" )가 진짜 종료인지 값 내부
+// 이스케이프인지는 정규식으로 구분할 수 없으므로 종료로 취급하지 않고
+// 뒤쪽 따옴표까지 함께 지운다 — 비밀을 남기는 것보다 문맥을 더 지우는
+// 쪽(과도 마스킹)이 안전하다
 const SENSITIVE_QUOTED_RE = new RegExp(
-  `(${SENSITIVE_KEY_CHARS})(\\\\?["']?\\s*[=:]\\s*\\\\?)(["'])((?:\\\\[\\s\\S]|[^"'])*)(\\\\?\\3)`,
+  `(${SENSITIVE_KEY_CHARS})(\\\\?["']?\\s*[=:]\\s*\\\\?)("(?:\\\\[\\s\\S]|[^"])*"|'(?:\\\\[\\s\\S]|[^'])*')`,
   "gi",
 );
 const SENSITIVE_ASSIGN_RE = new RegExp(
@@ -145,7 +151,7 @@ export function summarize(out: unknown, depth = 0): unknown {
       .replace(BEARER_RE, "Bearer ***")
       .replace(EMBEDDED_URL_RE, (u) => u.split(/[?#]/)[0]);
     masked = masked
-      .replace(SENSITIVE_QUOTED_RE, "$1$2$3***$5")
+      .replace(SENSITIVE_QUOTED_RE, '$1$2"***"')
       .replace(SENSITIVE_ASSIGN_RE, "$1$2***");
     return masked.length > MAX_STRING
       ? `${masked.slice(0, MAX_STRING)}…`

@@ -282,7 +282,7 @@ describe("runExternalCall (mock)", () => {
     const { db, rows } = fakeDb();
     const fn = vi.fn().mockRejectedValue(
       new Error(
-        'bad {"password":"first \\"SENTINEL_ESC_INNER\\" third"} token="line1\nSENTINEL_NL"',
+        'bad {"password":"first \\"SENTINEL_ESC_INNER\\" third"} token="line1\nSENTINEL_NL" secret=\'x"SENTINEL_OPP"y\'',
       ),
     );
     await expect(
@@ -291,6 +291,7 @@ describe("runExternalCall (mock)", () => {
     const s = rows[0].responseSummary as { error: string };
     expect(s.error).not.toContain("SENTINEL_ESC_INNER");
     expect(s.error).not.toContain("SENTINEL_NL");
+    expect(s.error).not.toContain("SENTINEL_OPP");
   });
 });
 

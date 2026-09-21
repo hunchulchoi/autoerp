@@ -295,11 +295,6 @@ function isLiveAttempt(a: AttemptRow | undefined): a is ReusableAttempt {
   return a.status === "drafted" && a.stateExpiresAt.getTime() > Date.now();
 }
 
-/** 승인 완료된 기안 — 재기안하면 중복 결재 문서가 되므로 기존 건을 돌려준다 */
-function isApprovedAttempt(a: AttemptRow | undefined): a is ReusableAttempt {
-  return !!a?.approvalId && !!a.popupUrl && a.status === "approved";
-}
-
 /**
  * 이미 하이웍스에 상신·완료된 기안 — state 만료와 무관하게 재기안하지 않고
  * 기존 결과를 돌려준다(in_progress는 결재선이 도는 중, approved는 완료).
@@ -633,9 +628,28 @@ export async function draftApproval(
         // 이전이다 — 형제의 catch가 이미 표시했거나 표시할 내용을 대기자가
         // 덮지 않는다
         if (waitedAttemptId) {
+          // 기다린 행은 더 새 attempt로 밀려나도 지워지지 않는다 — id로
+          // 직접 조회해 그 결과(approvalId·lastError)를 확인한다. 최신 행만
+          // 보면 교체 뒤에 커밋된 옛 행의 실패를 놓쳐 "결과 불명"으로
+          // 오인한다
           const waited =
-            latest && latest.id === waitedAttemptId ? latest : undefined;
-          if (!waited?.approvalId) {
+            latest && latest.id === waitedAttemptId
+              ? latest
+              : await tx
+                  .select()
+                  .from(schema.approvalAttempts)
+                  .where(eq(schema.approvalAttempts.id, waitedAttemptId))
+                  .limit(1)
+                  .then((r) => r[0]);
+          // 기다린 행이 교체됐어도 어느 쪽이든 문서가 만들어졌으면 결과는
+          // 확정된 것 — 종결 안내로 구분한다(결과 불명으로 오인 금지)
+          const done =
+            waited?.approvalId != null
+              ? waited
+              : latest?.approvalId != null
+                ? latest
+                : undefined;
+          if (!done) {
             throw new Error(
               waited?.lastError ??
                 latest?.lastError ??
@@ -643,7 +657,7 @@ export async function draftApproval(
             );
           }
           throw new Error(
-            `기다리던 기안 문서(${waited.approvalId})를 재사용할 수 없다(종결 또는 만료) — 명시적 재시도로 재기안할 것`,
+            `기안 문서(${done.approvalId})를 재사용할 수 없다(종결 또는 만료) — 명시적 재시도로 재기안할 것`,
           );
         }
         pastChecks = true;
