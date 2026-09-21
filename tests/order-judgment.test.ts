@@ -1,7 +1,8 @@
 import { randomUUID } from "crypto";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb, schema } from "../db";
+import { ORDER_STATUSES } from "../lib/order-state";
 import {
   applyAdjustment,
   getOpenOrderQty,
@@ -11,6 +12,27 @@ import {
   respondPromotion,
 } from "../lib/order-judgment";
 import { hasDb } from "./env";
+
+// 감사 로그 저장 실패 시 업무 변경이 함께 롤백되는지 검증하기 위한 센티널 mock
+vi.mock("../lib/audit", async (importOriginal) => {
+  const orig = await importOriginal<typeof import("../lib/audit")>();
+  const maybeFail = (entry: { detail?: Record<string, unknown> | null }) => {
+    if (entry.detail?.qty === 999999 || entry.detail?.note === "__FAIL_AUDIT__") {
+      throw new Error("audit insert failed (sentinel)");
+    }
+  };
+  return {
+    ...orig,
+    recordAudit: async (db: unknown, entry: never) => {
+      maybeFail(entry);
+      return orig.recordAudit(db as never, entry);
+    },
+    recordOrphanAudit: async (db: unknown, entry: never) => {
+      maybeFail(entry);
+      return orig.recordOrphanAudit(db as never, entry);
+    },
+  };
+});
 
 describe("judge (공고 판정식: 가용 + 기발주 − 월평균 × 가산지수 < 0)", () => {
   const base = {
@@ -68,6 +90,18 @@ describe("judge (공고 판정식: 가용 + 기발주 − 월평균 × 가산지
     expect(r.isTarget).toBe(false);
   });
 
+  it("소수 6자리 범위의 실제 부족은 발주 대상이다", () => {
+    // avail 0.299999 vs 기대 0.3 → balance -0.000001 (실제 음수)
+    const r = judge({
+      ...base,
+      monthlyAvgSales: 0.1,
+      coefficient: 3,
+      availableQty: 0.299999,
+      openOrderQty: 0,
+    });
+    expect(r.isTarget).toBe(true);
+  });
+
   it("가산분이 유효하면 errors 없이 합산되고 baseQty는 보존", () => {
     const r = judge({ ...base, availableQty: 0, openOrderQty: 0, adjustmentQty: 100 });
     expect(r.baseQty).toBe(100);
@@ -114,6 +148,19 @@ describe("judge (공고 판정식: 가용 + 기발주 − 월평균 × 가산지
     });
     expect(r.errors.some((e) => e.includes("orderUnit"))).toBe(true);
     expect(r.finalQty).toBe(0);
+    expect(r.lineAmount).toBe(0);
+  });
+
+  it("비대상이어도 minOrderQty가 orderUnit 배수가 아니면 기준정보 오류", () => {
+    const r = judge({
+      ...base,
+      minOrderQty: 120,
+      orderUnit: 50,
+      availableQty: 200,
+      openOrderQty: 0,
+    });
+    expect(r.isTarget).toBe(false);
+    expect(r.errors.some((e) => e.includes("orderUnit"))).toBe(true);
   });
 
   it("비대상 품목에 양수 가산분 입력 시 수동 추가 발주가 가능하다", () => {
@@ -128,6 +175,8 @@ describe("judge (공고 판정식: 가용 + 기발주 − 월평균 × 가산지
     const r = judge({ ...base, availableQty: 200, openOrderQty: 0, adjustmentQty: 60 });
     // 60 < MOQ 100
     expect(r.errors.some((e) => e.includes("minOrderQty"))).toBe(true);
+    expect(r.finalQty).toBe(0);
+    expect(r.lineAmount).toBe(0);
   });
 
   it("orderUnit이 0 이하이면 검증 오류", () => {
@@ -140,6 +189,13 @@ describe("judge (공고 판정식: 가용 + 기발주 − 월평균 × 가산지
   it("orderUnit이 소수면 검증 오류", () => {
     const r = judge({ ...base, orderUnit: 1.5, availableQty: 0, openOrderQty: 0 });
     expect(r.errors.some((e) => e.includes("orderUnit"))).toBe(true);
+    expect(r.finalQty).toBe(0);
+    expect(r.lineAmount).toBe(0);
+  });
+
+  it("minOrderQty가 소수면 검증 오류", () => {
+    const r = judge({ ...base, minOrderQty: 1.5, availableQty: 0, openOrderQty: 0 });
+    expect(r.errors.some((e) => e.includes("minOrderQty"))).toBe(true);
   });
 
   it("minOrderQty가 0 이하이면 검증 오류", () => {
@@ -147,6 +203,7 @@ describe("judge (공고 판정식: 가용 + 기발주 − 월평균 × 가산지
     expect(r.errors.some((e) => e.includes("minOrderQty"))).toBe(true);
     expect(r.baseQty).toBe(0);
     expect(r.finalQty).toBe(0);
+    expect(r.lineAmount).toBe(0);
   });
 });
 
@@ -176,7 +233,7 @@ describe("applyAdjustment (가산분 — 기준 수량 별도 보관)", () => {
 });
 
 describe("OPEN_ORDER_STATUSES (기발주 상태)", () => {
-  it("ERP 검증 이후부터 종결 전까지는 기발주 (PI 접수·반려 포함)", () => {
+  it("CONFIRMED부터 종결 전까지는 기발주 (PI 접수·반려 포함)", () => {
     for (const s of [
       "CONFIRMED", "ERP_VERIFIED", "APPROVAL_REJECTED", "MAIL_SENT",
       "PI_RECEIVED", "SEAL_IN_PROGRESS", "ADVANCE_IN_PROGRESS",
@@ -192,6 +249,12 @@ describe("OPEN_ORDER_STATUSES (기발주 상태)", () => {
     ] as const) {
       expect(OPEN_ORDER_STATUSES.has(s), s).toBe(false);
     }
+  });
+
+  it("전체 상태와의 전수 동등성 — 새 상태 추가 시 기발주 포함 여부 재검토 강제", () => {
+    const closed = new Set(["DRAFT", "PENDING_CONFIRM", "CLOSED", "CANCELED"]);
+    const expected = new Set(ORDER_STATUSES.filter((s) => !closed.has(s)));
+    expect(new Set(OPEN_ORDER_STATUSES)).toEqual(expected);
   });
 });
 
@@ -416,6 +479,48 @@ describe.skipIf(!hasDb)("프로모션 협의·기발주량 (실DB)", () => {
     expect(resLog).toBeDefined();
     expect(resLog.actorId).toBe(ids.user2);
     expect((resLog.detail as { result?: string }).result).toBe("accepted");
+  });
+
+  it("감사 로그 저장 실패 시 요청 생성이 롤백된다", async () => {
+    const o = await makeOrder("CONFIRMED");
+    await expect(
+      requestPromotion(db, {
+        orderId: o.id,
+        itemId: ids.item!,
+        requestedBy: ids.user!,
+        qty: 999999, // 센티널 — 감사 로그 mock이 실패를 유발
+      }),
+    ).rejects.toThrow("audit insert failed");
+    const rows = await db
+      .select()
+      .from(schema.promotionRequests)
+      .where(eq(schema.promotionRequests.orderId, o.id));
+    expect(rows.filter((r) => r.qty === 999999)).toHaveLength(0);
+  });
+
+  it("감사 로그 저장 실패 시 응답 상태 변경이 롤백된다", async () => {
+    const o = await makeOrder("CONFIRMED");
+    const req = await requestPromotion(db, {
+      orderId: o.id,
+      itemId: ids.item!,
+      requestedBy: ids.user!,
+      qty: 10,
+    });
+    promoIds.push(req.id);
+    await expect(
+      respondPromotion(db, req.id, {
+        respondedBy: ids.user2!,
+        accept: true,
+        note: "__FAIL_AUDIT__",
+      }),
+    ).rejects.toThrow("audit insert failed");
+    const [row] = await db
+      .select()
+      .from(schema.promotionRequests)
+      .where(eq(schema.promotionRequests.id, req.id));
+    expect(row.status).toBe("requested");
+    expect(row.respondedBy).toBeNull();
+    expect(row.respondedAt).toBeNull();
   });
 
   it("요청자 본인은 응답할 수 없다", async () => {

@@ -11,8 +11,10 @@ import { schema, type Db } from "../db";
 import { recordAudit, recordOrphanAudit } from "./audit";
 import type { OrderStatus } from "./order-state";
 
-const EPS = 1e-9; // float 잔차가 극소 음수 balance를 만들어 오판정하는 것 방지
-const DEMAND_SCALE = 1e6; // 월평균 판매량×가산지수는 소수 6자리까지 유효한 것으로 본다
+// 판정 입력은 소수 6자리까지 유효한 것으로 보고 정수 스케일 연산한다 —
+// float 곱셈·뺄셈 잔차(0.1×3 = 0.30000000000000004)가 음수 판정을 흔들지 못한다.
+const SCALE = 1e6;
+const scaled = (v: number) => Math.round(v * SCALE);
 
 export interface JudgmentInput {
   availableQty: number;
@@ -46,12 +48,22 @@ export function judge(i: JudgmentInput): JudgmentResult {
     errors.push(`minOrderQty must be a positive integer: ${i.minOrderQty}`);
   }
   const orderUnit = Math.max(1, Math.floor(i.orderUnit || 1));
+  if (
+    Number.isInteger(i.minOrderQty) &&
+    i.minOrderQty >= 1 &&
+    i.minOrderQty % orderUnit !== 0
+  ) {
+    errors.push(
+      `minOrderQty(${i.minOrderQty}) is not a multiple of orderUnit(${orderUnit})`,
+    );
+  }
 
-  // float 곱셈 잔차가 판정을 흔들지 않게 기대 수요를 소수 6자리로 반올림
-  const expected =
-    Math.round(i.monthlyAvgSales * i.coefficient * DEMAND_SCALE) / DEMAND_SCALE;
-  const balance = i.availableQty + i.openOrderQty - expected;
-  const isTarget = balance < -EPS;
+  const balanceScaled =
+    scaled(i.availableQty) +
+    scaled(i.openOrderQty) -
+    scaled(i.monthlyAvgSales * i.coefficient);
+  const balance = balanceScaled / SCALE;
+  const isTarget = balanceScaled < 0;
   const adjustmentQty = i.adjustmentQty ?? 0;
 
   // 비대상 품목이라도 가산분이 입력되면(수동 추가 발주 또는 오입력) 검증 진행
@@ -91,16 +103,19 @@ export function applyAdjustment(
   if (!Number.isInteger(adjustmentQty)) {
     errors.push(`adjustmentQty must be an integer: ${adjustmentQty}`);
   }
+  if (!Number.isInteger(rule.orderUnit) || rule.orderUnit < 1) {
+    errors.push(`orderUnit must be a positive integer: ${rule.orderUnit}`);
+  }
   const finalQty = baseQty + (Number.isInteger(adjustmentQty) ? adjustmentQty : 0);
   if (finalQty < rule.minOrderQty) {
     errors.push(`finalQty(${finalQty}) < minOrderQty(${rule.minOrderQty})`);
   }
-  if (rule.orderUnit >= 1 && finalQty % rule.orderUnit !== 0) {
+  if (Number.isInteger(rule.orderUnit) && rule.orderUnit >= 1 && finalQty % rule.orderUnit !== 0) {
     errors.push(
       `finalQty(${finalQty}) is not a multiple of orderUnit(${rule.orderUnit})`,
     );
   }
-  return { finalQty, errors };
+  return { finalQty: errors.length ? 0 : finalQty, errors };
 }
 
 /**

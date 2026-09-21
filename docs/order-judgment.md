@@ -7,8 +7,8 @@
 
 `judge(input)` — 순수 함수:
 
-- `expected = round(monthlyAvgSales × coefficient, 소수 6자리)` — float 곱셈 잔차(0.1×3 = 0.30000000000000004)가 판정을 흔들지 않게 기대 수요를 소수 6자리 정밀도로 반올림
-- `balance = availableQty + openOrderQty − expected`, `balance < 0` → `isTarget = true`
+- 입력(가용·기발주·기대수요)은 소수 6자리까지 유효한 것으로 보고 ×1e6 정수 스케일로 연산 — float 잔차(0.1×3 = 0.30000000000000004)가 음수 판정을 흔들지 못하고, 6자리 범위의 실제 부족은 정상 판정된다.
+- `balance = (scaled(availableQty) + scaled(openOrderQty) − scaled(monthlyAvgSales × coefficient)) / 1e6`, `balance < 0` → `isTarget = true`
 - `baseQty = minOrderQty` — 공고 문언대로 **발주량은 최소발주수량 기준**. 부족분이 MOQ보다 커도 시스템이 임의로 보충하지 않는다(기존 엑셀 수식 이관 원칙 — 공고에 없는 자동 보충 규칙을 만들지 않음). 부족 규모는 `balance`가 그대로 보존되므로 담당자가 가산분으로 추가 입력한다.
 - `finalQty = baseQty + adjustmentQty`, `lineAmount = finalQty × unitCost`
 - 비대상이면 수량·금액 0 — 단, 양수 가산분이 입력되면 수동 추가 발주(프로모션 등)로 `finalQty = adjustmentQty`. 비대상에 음수·비정수 가산분이 오면 무시하지 않고 `errors`로 반환한다.
@@ -20,8 +20,8 @@
 `applyAdjustment(baseQty, adjustmentQty, {minOrderQty, orderUnit})` → `{finalQty, errors}`
 
 - 기준 수량은 덮어쓰지 않고 가산분을 별도 합산 — `order_lines.base_qty`는 읽기 전용, `adjustment_qty` 별도 컬럼.
-- 가산 후 수량도 최소발주수량 이상·발주단위 배수여야 한다. 위반 시 `errors` 반환 → 호출부가 저장 거부·화면 즉시 표시.
-- 가산분은 정수만 허용(음수 가산도 가능하되 결과가 규칙을 만족해야 함).
+- 가산 후 수량도 최소발주수량 이상·발주단위 배수여야 한다. 위반 시 `errors` 반환(이때 `finalQty`는 0) → 호출부가 저장 거부·화면 즉시 표시.
+- 가산분은 정수만 허용. 기준 수량이 MOQ라 음수 가산은 항상 MOQ 미달로 거부된다 — 감산이 필요하면 건을 수정하는 절차를 따른다.
 
 ## 기발주량
 
