@@ -80,6 +80,95 @@ describe("runExternalCall (mock)", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].result).toBe("auth_error");
   });
+
+  it("429는 http_4xx로 기록하고 Retry-After 대기 후 재시도한다", async () => {
+    const { db, rows } = fakeDb();
+    const fn = vi
+      .fn()
+      .mockRejectedValueOnce(new ExternalHttpError(429, 300))
+      .mockResolvedValue({ ok: true });
+    await runExternalCall(db as never, meta, fn, { sleep });
+    expect(sleep).toHaveBeenCalledWith(300);
+    expect(rows[0].result).toBe("http_4xx");
+    expect(rows[1].result).toBe("success");
+  });
+
+  it("성공 이력 기록 실패가 외부 호출 재실행으로 이어지지 않는다 (이중 실행 방지)", async () => {
+    const rows: Record<string, unknown>[] = [];
+    let insertCount = 0;
+    const db = {
+      insert: vi.fn(() => ({
+        values: vi.fn((v: Record<string, unknown>) => {
+          insertCount += 1;
+          if (insertCount === 1) return Promise.reject(new Error("db down"));
+          rows.push(v);
+          return Promise.resolve();
+        }),
+      })),
+    };
+    const fn = vi.fn().mockResolvedValue({ slipNo: "S1" });
+    const out = await runExternalCall(db as never, meta, fn, { sleep });
+    expect(out).toEqual({ slipNo: "S1" });
+    expect(fn).toHaveBeenCalledTimes(1); // 비멱등 API 이중 실행 방지
+  });
+
+  it("응답 요약은 민감 키를 마스킹하고 큰 값을 축소한다", async () => {
+    const { db, rows } = fakeDb();
+    await runExternalCall(
+      db as never,
+      meta,
+      async () => ({
+        access_token: "secret-token-value",
+        slipNo: "S1",
+        nested: { deep: { deeper: { tooDeep: "x" } } },
+        big: "x".repeat(10_000),
+      }),
+      { sleep },
+    );
+    const summary = rows[0].responseSummary as Record<string, unknown>;
+    expect(summary.access_token).toBe("***");
+    expect(summary.slipNo).toBe("S1");
+    expect((summary.big as string).length).toBeLessThan(600);
+    expect(summary.nested).toEqual({ deep: { deeper: "[truncated]" } });
+  });
+
+  it("응답 요약은 중첩 원시값(숫자·불리언·null)을 그대로 보존한다", async () => {
+    const { db, rows } = fakeDb();
+    await runExternalCall(
+      db as never,
+      meta,
+      async () => ({ count: 5, ok: true, nothing: null }),
+      { sleep },
+    );
+    expect(rows[0].responseSummary).toEqual({
+      count: 5,
+      ok: true,
+      nothing: null,
+    });
+  });
+
+  it("실패 기록의 에러 메시지도 길이 제한을 적용한다", async () => {
+    const { db, rows } = fakeDb();
+    const fn = vi
+      .fn()
+      .mockRejectedValue(new ExternalHttpError(400, undefined, "x".repeat(5_000)));
+    await expect(
+      runExternalCall(db as never, meta, fn, { sleep }),
+    ).rejects.toThrow();
+    const summary = rows[0].responseSummary as { error: string };
+    expect(summary.error.length).toBeLessThan(600);
+  });
+
+  it("extractExternalId로 성공 응답의 외부 식별자를 기록한다", async () => {
+    const { db, rows } = fakeDb();
+    await runExternalCall(
+      db as never,
+      { ...meta, extractExternalId: (r: { slipNo: string }) => r.slipNo },
+      async () => ({ slipNo: "SLIP-9" }),
+      { sleep },
+    );
+    expect(rows[0].externalId).toBe("SLIP-9");
+  });
 });
 
 describe.skipIf(!hasDb)("runExternalCall (실DB)", () => {

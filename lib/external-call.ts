@@ -2,13 +2,15 @@ import { schema, type Db } from "../db";
 import type { ExternalCallResult, ExternalProvider } from "../db/schema";
 import { classifyError, withRetry, type RetryOptions } from "./retry";
 
-export interface ExternalCallMeta {
+export interface ExternalCallMeta<T = unknown> {
   orderId?: string | null;
   provider: ExternalProvider;
   operation: string;
   correlationId: string;
   idempotencyKey?: string;
   requestSummary?: Record<string, unknown>;
+  /** 성공 응답에서 외부 식별자(slipNo·approvalId 등)를 뽑아 external_id에 기록 */
+  extractExternalId?: (res: T) => string | null | undefined;
 }
 
 /**
@@ -16,19 +18,22 @@ export interface ExternalCallMeta {
  * 모든 호출을 correlationId/idempotencyKey/시도 횟수/결과와 함께
  * external_calls에 남긴다. 재시도 시 각 시도가 별도 행이 된다.
  *
- * 실패는 호출부로 다시 던지며, 어느 단계에서 멈췄는지는
- * purchase_orders.failed_step으로 보존한다.
+ * 주의: 이력 기록 실패는 삼키고(fn의 재호출을 유발하지 않기 위해)
+ * 외부 호출 결과만 호출부로 돌려준다. 비멱등 API의 이중 실행을 막기
+ * 위한 선택이며, 기록 누락은 운영 감시(이슈 #16)에서 추적한다.
+ * 멈춘 단계는 호출부가 purchase_orders.failed_step으로 보존한다.
  */
 export async function runExternalCall<T>(
   db: Pick<Db, "insert">,
-  meta: ExternalCallMeta,
+  meta: ExternalCallMeta<T>,
   fn: () => Promise<T>,
   retry: RetryOptions = {},
 ): Promise<T> {
   const record = (
     attempt: number,
-    result: string,
+    result: ExternalCallResult,
     responseSummary?: unknown,
+    externalId?: string | null,
   ) =>
     db.insert(schema.externalCalls).values({
       orderId: meta.orderId ?? null,
@@ -39,33 +44,85 @@ export async function runExternalCall<T>(
       requestSummary: meta.requestSummary ?? null,
       responseSummary: (responseSummary as Record<string, unknown>) ?? null,
       attempt,
-      result: result as ExternalCallResult,
-      externalId: null,
+      result,
+      externalId: externalId ?? null,
     });
 
+  const safeRecord = async (
+    attempt: number,
+    result: ExternalCallResult,
+    summary?: unknown,
+    externalId?: string | null,
+  ) => {
+    try {
+      await record(attempt, result, summary, externalId);
+    } catch (err) {
+      // 이력 기록 실패는 외부 호출 흐름을 깨지 않는다
+      console.warn("external_calls 기록 실패", meta.correlationId, err);
+    }
+  };
+
   let attempt = 0;
-  return withRetry(
+  const out = await withRetry(
     async () => {
       attempt += 1;
-      const out = await fn();
-      await record(attempt, "success", summarize(out));
-      return out;
+      return fn();
     },
     {
       ...retry,
       onAttemptFailed: async (a, e) => {
-        await record(a, classifyError(e), { error: String(e) });
+        await safeRecord(a, classifyError(e), {
+          error: String(summarize(String(e))),
+        });
         await retry.onAttemptFailed?.(a, e);
       },
     },
   );
+  // 성공 기록은 재시도 범위 밖에서 — 기록 실패가 fn 재호출로 이어지지 않게
+  await safeRecord(
+    attempt,
+    "success",
+    summarize(out),
+    safeExtract(meta, out),
+  );
+  return out;
 }
 
-/** 응답 요약은 저장용으로 축소한다 (민감·대형 페이로드 방지) */
-function summarize(out: unknown): Record<string, unknown> {
-  if (out !== null && typeof out === "object") {
-    const entries = Object.entries(out as Record<string, unknown>).slice(0, 20);
-    return Object.fromEntries(entries);
+function safeExtract<T>(
+  meta: ExternalCallMeta<T>,
+  out: T,
+): string | null {
+  if (!meta.extractExternalId) return null;
+  try {
+    return meta.extractExternalId(out) ?? null;
+  } catch {
+    return null;
   }
-  return { value: out };
+}
+
+const SENSITIVE_KEY_RE =
+  /token|secret|password|passwd|session|authorization|credential|api_?key/i;
+const MAX_STRING = 500;
+const MAX_DEPTH = 3;
+const MAX_KEYS = 20;
+
+/**
+ * 응답 요약 저장용 축소 — 민감 키 마스킹, 문자열·깊이·키 수·배열 제한.
+ * 중첩 원시값(숫자·불리언·null)은 그대로 보존한다.
+ */
+export function summarize(out: unknown, depth = 0): unknown {
+  if (out === null || out === undefined) return out;
+  if (typeof out === "string") {
+    return out.length > MAX_STRING ? `${out.slice(0, MAX_STRING)}…` : out;
+  }
+  if (typeof out !== "object") return out; // number·boolean·bigint 등
+  if (Array.isArray(out)) {
+    return `[${out.length} items]`;
+  }
+  if (depth >= MAX_DEPTH) return "[truncated]";
+  const result: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(out).slice(0, MAX_KEYS)) {
+    result[k] = SENSITIVE_KEY_RE.test(k) ? "***" : summarize(v, depth + 1);
+  }
+  return result;
 }

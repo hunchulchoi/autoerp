@@ -1,6 +1,5 @@
 import type { ExternalCallResult } from "../db/schema";
 
-
 /** 외부 HTTP 호출 실패. retryAfterMs는 Retry-After 헤더 해석값 */
 export class ExternalHttpError extends Error {
   constructor(
@@ -20,33 +19,63 @@ export class TimeoutError extends Error {
   }
 }
 
-/** external_calls.result 분류 (공고: 인증 오류는 별도 감지) */
-export function classifyError(e: unknown): Exclude<ExternalCallResult, "success" | "field_mismatch"> {
+/** 일시적 네트워크 오류 패턴 (Node fetch/undici·socket 계열) */
+const NETWORK_ERROR_RE =
+  /fetch failed|ECONNRESET|ENOTFOUND|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ECONNABORTED|socket|network/i;
+
+function isNetworkError(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  // Node fetch(undici) 타임아웃/중단은 DOMException이므로 name으로 식별
+  if (e.name === "TimeoutError" || e.name === "AbortError") return true;
+  if (NETWORK_ERROR_RE.test(e.message)) return true;
+  const code = (e as NodeJS.ErrnoException).code;
+  return typeof code === "string" && NETWORK_ERROR_RE.test(code);
+}
+
+/**
+ * external_calls.result 분류 (공고: 인증 오류는 별도 감지).
+ * 비HTTP 오류는 스키마 enum 한계상 timeout으로 기록하되,
+ * 실제 재시도 여부는 isRetryable이 별도로 판단한다.
+ */
+export function classifyError(
+  e: unknown,
+): Exclude<ExternalCallResult, "success" | "field_mismatch"> {
   if (e instanceof ExternalHttpError) {
     if (e.status === 401 || e.status === 403) return "auth_error";
     if (e.status >= 500) return "http_5xx";
     return "http_4xx";
   }
-  return "timeout"; // TimeoutError·네트워크 오류·기타
+  return "timeout";
 }
 
-/** 재시도 가능: 429·5xx·timeout·네트워크. 4xx·인증은 즉시 실패 */
+/**
+ * 재시도 가능: 429·5xx·TimeoutError·알려진 네트워크 오류만.
+ * 4xx·인증 오류·프로그래밍 오류(TypeError 등)는 즉시 실패한다
+ * (하이웍스 Mock 계약: 자동 토큰 재발급 금지).
+ */
 export function isRetryable(e: unknown): boolean {
   if (e instanceof TimeoutError) return true;
   if (e instanceof ExternalHttpError) {
     return e.status === 429 || e.status >= 500;
   }
-  return true; // 네트워크/기타 오류는 일단 재시도
+  return isNetworkError(e);
 }
 
-/** 지수 백오프. Retry-After가 있으면 우선한다 */
+/**
+ * 지수 백오프. Retry-After가 있으면 우선하되 maxRetryAfterMs 상한을 지킨다
+ * (maxMs는 자체 백오프용, 서버 지시 대기는 더 길게 허용).
+ * 음수·NaN 등 비정상 입력은 자체 백오프로 되돌린다.
+ */
 export function backoffDelay(
   attempt: number,
   baseMs: number,
   maxMs: number,
   retryAfterMs?: number,
+  maxRetryAfterMs = 30_000,
 ): number {
-  if (retryAfterMs !== undefined) return retryAfterMs;
+  if (retryAfterMs !== undefined && retryAfterMs >= 0 && Number.isFinite(retryAfterMs)) {
+    return Math.min(retryAfterMs, maxRetryAfterMs);
+  }
   return Math.min(baseMs * 2 ** (attempt - 1), maxMs);
 }
 
@@ -54,8 +83,12 @@ export interface RetryOptions {
   maxAttempts?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
+  /** 서버 지시 Retry-After의 허용 상한 (기본 30s) */
+  maxRetryAfterMs?: number;
   sleep?: (ms: number) => Promise<void>;
-  /** 각 시도 실패 시 호출 (attempt는 1부터) */
+  /** 지터 난수 소스 [0,1) — 자체 백오프에만 적용, 테스트에서 결정론 주입 */
+  jitter?: () => number;
+  /** 각 시도 실패 시 호출 (attempt는 1부터). 오류를 던져도 무시된다 */
   onAttemptFailed?: (attempt: number, error: unknown) => void | Promise<void>;
 }
 
@@ -67,19 +100,35 @@ export async function withRetry<T>(
     maxAttempts = 3,
     baseDelayMs = 100,
     maxDelayMs = 5000,
+    maxRetryAfterMs = 30_000,
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    jitter = Math.random,
     onAttemptFailed,
   } = opts;
 
-  let attempt = 0;
-  for (;;) {
-    attempt += 1;
+  for (let attempt = 1; ; attempt++) {
     try {
       return await fn();
     } catch (e) {
-      await onAttemptFailed?.(attempt, e);
+      try {
+        await onAttemptFailed?.(attempt, e);
+      } catch {
+        // 관측 훅 실패가 원본 오류·재시도 판단을 덮지 않도록 삼킨다
+      }
       if (attempt >= maxAttempts || !isRetryable(e)) throw e;
-      await sleep(backoffDelay(attempt, baseDelayMs, maxDelayMs, e instanceof ExternalHttpError ? e.retryAfterMs : undefined));
+      const retryAfterMs =
+        e instanceof ExternalHttpError ? e.retryAfterMs : undefined;
+      let delay = backoffDelay(
+        attempt,
+        baseDelayMs,
+        maxDelayMs,
+        retryAfterMs,
+        maxRetryAfterMs,
+      );
+      // 자체 백오프에만 full jitter — 동시 장애 시 재시도 충돌 완화.
+      // 서버가 지시한 Retry-After는 지터 없이 지킨다.
+      if (retryAfterMs === undefined) delay = Math.floor(delay * jitter());
+      await sleep(delay);
     }
   }
 }
