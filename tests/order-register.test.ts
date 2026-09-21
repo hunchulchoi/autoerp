@@ -437,6 +437,67 @@ describe.skipIf(!hasDb)("order-register (실DB)", () => {
       }
     });
 
+    it("재시도는 저장된 요청 스냅샷을 쓴다 — 기준정보 삭제돼도 동일 요청", async () => {
+      // 최초 등록 이후 품목 마스터·라인이 삭제된 상황 — loadSlipDto를 다시
+      // 부르면 크래시나므로 slipRequest 스냅샷으로 재전송해야 한다
+      const [item2] = await db
+        .insert(schema.items)
+        .values({
+          sku: `RG2-${Date.now()}`,
+          name: "삭제될품목",
+          factoryId: ids.factory!,
+          minOrderQty: 1,
+          orderUnit: 1,
+          unitCost: 100,
+        })
+        .returning();
+      const o = await makeOrder("ERP_REGISTERING", {
+        orderNo: "PO-RG-20260220-92",
+        failedStep: "ERP_REGISTER",
+      });
+      const [line] = await db
+        .insert(schema.orderLines)
+        .values({
+          orderId: o.id,
+          itemId: item2.id,
+          availableQty: 0,
+          openOrderQty: 0,
+          monthlyAvgSales: 0,
+          coefficient: 1,
+          baseQty: 5,
+          adjustmentQty: 0,
+          finalQty: 5,
+          unitCost: 100,
+          lineAmount: 500,
+        })
+        .returning();
+      const snapshot = {
+        orderNo: o.orderNo,
+        factoryCode: "RG",
+        orderDate: "2026-02-20",
+        deliveryDate: null,
+        currency: null,
+        totalAmount: 500,
+        warehouseCode: null,
+        idempotencyKey: o.idempotencyKey,
+        lines: [
+          { sku: item2.sku, name: "삭제될품목", qty: 5, unitCost: 100, amount: 500 },
+        ],
+      };
+      await db
+        .update(schema.purchaseOrders)
+        .set({ slipRequest: snapshot })
+        .where(eq(schema.purchaseOrders.id, o.id));
+      await db.delete(schema.orderLines).where(eq(schema.orderLines.id, line.id));
+      await db.delete(schema.items).where(eq(schema.items.id, item2.id));
+      const { adapter, calls } = okAdapter("SLIP-SNAP-REG");
+      const res = await registerSlip(adapter, db, o.id);
+      expect(res.slipNo).toBe("SLIP-SNAP-REG");
+      expect(calls[0].body).toMatchObject({
+        lines: [{ name: "삭제될품목" }],
+      });
+    });
+
     it("입고 창고가 지정된 건은 warehouseCode가 DTO에 들어간다", async () => {
       const o = await makeOrder("CONFIRMED", {
         orderNo: "PO-RG-20260220-93",

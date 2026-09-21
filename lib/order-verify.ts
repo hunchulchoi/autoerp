@@ -9,7 +9,7 @@
  * - 조회 호출 자체가 실패하면 failedStep=ERP_VERIFY를 보존하고 그 단계부터 재실행.
  */
 import { randomUUID } from "crypto";
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, desc, eq, isNotNull } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import { recordAudit } from "./audit";
 import type { EcountAdapter } from "./ecount";
@@ -97,6 +97,11 @@ export function compareSlipDto(
       const sku = typeof l.sku === "string" ? l.sku : String(l.sku);
       bySku.set(sku, [...(bySku.get(sku) ?? []), l]);
     }
+    // 요청 측 중복 sku는 짝 맞춤을 왜곡한다 — 그 자체를 불일치로 보고
+    const reqSkus = request.lines.map((l) => l.sku);
+    if (new Set(reqSkus).size !== reqSkus.length) {
+      mismatches.push("요청 DTO에 같은 sku 라인이 중복됨");
+    }
     for (const line of request.lines) {
       const group = bySku.get(line.sku);
       if (!group) {
@@ -117,7 +122,7 @@ export function compareSlipDto(
       }
     }
     const extra = validLines.filter(
-      (l) => !request.lines.some((r) => r.sku === l.sku),
+      (l) => !request.lines.some((r) => r.sku === String(l.sku)),
     );
     for (const l of extra) {
       mismatches.push(`저장 전표에 요청에 없는 라인: ${String(l.sku)}`);
@@ -150,11 +155,41 @@ async function readOrder(db: DbLike, orderId: string) {
   return o;
 }
 
-function converge(cur: { status: string; slipNo: string | null }, slipNo: string) {
-  // 동시 요청이 먼저 결과를 기록했다 — 저장된 결론으로 수렴
+/**
+ * 동시 요청이 먼저 결과를 기록했다 — 저장된 결론으로 수렴.
+ * 불일치면 승자가 남긴 감사 로그의 상세(누락·불일치·원본 요청)를 그대로 반환해
+ * 호출부가 공고대로 전표번호·누락 필드·원본 요청을 표시할 수 있게 한다.
+ */
+async function convergeResult(
+  db: DbLike,
+  orderId: string,
+  cur: { status: string; slipNo: string | null } | undefined,
+  slipNo: string,
+): Promise<VerifySlipResult> {
+  const verified = cur?.status === "ERP_VERIFIED";
+  if (verified) return { verified: true, slipNo: cur?.slipNo ?? slipNo };
+  const [log] = await db
+    .select({ detail: schema.auditLogs.detail })
+    .from(schema.auditLogs)
+    .where(
+      and(
+        eq(schema.auditLogs.orderId, orderId),
+        eq(schema.auditLogs.action, "erp.verification_failed"),
+      ),
+    )
+    .orderBy(desc(schema.auditLogs.createdAt))
+    .limit(1);
+  const d = (log?.detail ?? {}) as {
+    missingFields?: string[];
+    mismatches?: string[];
+    request?: unknown;
+  };
   return {
-    verified: cur?.status === "ERP_VERIFIED",
+    verified: false,
     slipNo: cur?.slipNo ?? slipNo,
+    missingFields: d.missingFields,
+    mismatches: d.mismatches,
+    request: d.request,
   };
 }
 
@@ -191,27 +226,23 @@ export async function verifySlip(
   const slipNo = order.slipNo;
 
   // 재실행 진입 — ERP_VERIFICATION_FAILED 건은 ERP_REGISTERING으로 되돌리고,
-  // 이전 실패 단계가 있으면 step.retried로 감사한다 (전이+감사는 한 트랜잭션).
-  const needsReentry = order.status === "ERP_VERIFICATION_FAILED";
-  const isRetry = needsReentry || order.failedStep === "ERP_VERIFY";
-  if (needsReentry || isRetry) {
+  // 이전 실패 단계가 있으면 step.retried로 감사한다 (전이·클레임+감사는 한 트랜잭션).
+  if (order.status === "ERP_VERIFICATION_FAILED") {
     let raced = false;
     await db.transaction(async (tx) => {
-      if (needsReentry) {
-        const entered = await tx
-          .update(schema.purchaseOrders)
-          .set({ status: "ERP_REGISTERING", updatedAt: new Date() })
-          .where(
-            and(
-              eq(schema.purchaseOrders.id, orderId),
-              eq(schema.purchaseOrders.status, "ERP_VERIFICATION_FAILED"),
-            ),
-          )
-          .returning({ id: schema.purchaseOrders.id });
-        if (entered.length === 0) {
-          raced = true; // 동시 재검증의 패자 — 아무것도 쓰지 않고 커밋
-          return;
-        }
+      const entered = await tx
+        .update(schema.purchaseOrders)
+        .set({ status: "ERP_REGISTERING", updatedAt: new Date() })
+        .where(
+          and(
+            eq(schema.purchaseOrders.id, orderId),
+            eq(schema.purchaseOrders.status, "ERP_VERIFICATION_FAILED"),
+          ),
+        )
+        .returning({ id: schema.purchaseOrders.id });
+      if (entered.length === 0) {
+        raced = true; // 동시 재검증의 패자 — 아무것도 쓰지 않고 커밋
+        return;
       }
       await recordAudit(tx, {
         orderId,
@@ -226,17 +257,44 @@ export async function verifySlip(
         cur?.status === "ERP_VERIFIED" ||
         cur?.status === "ERP_VERIFICATION_FAILED"
       ) {
-        return converge(cur, slipNo); // 이미 난 결론으로 수렴
+        return convergeResult(db, orderId, cur, slipNo); // 이미 난 결론으로 수렴
       }
       if (cur?.status !== "ERP_REGISTERING") {
         throw new Error(`재검증 진입 실패 — 상태가 바뀌었다: ${cur?.status}`);
       }
       // 다른 요청이 진행 중 — GET은 멱등이므로 이 요청도 검증을 이어간다
     }
+  } else if (order.failedStep === "ERP_VERIFY") {
+    // ERP_VERIFY 재시도 — 실패 표시를 먼저 가져간 요청만 retried 로그를 남긴다.
+    // 패자는 로그 없이 검증을 이어간다(중복 감사 방지).
+    await db.transaction(async (tx) => {
+      const claimed = await tx
+        .update(schema.purchaseOrders)
+        .set({ failedStep: null, lastError: null, updatedAt: new Date() })
+        .where(
+          and(
+            eq(schema.purchaseOrders.id, orderId),
+            eq(schema.purchaseOrders.status, "ERP_REGISTERING"),
+            eq(schema.purchaseOrders.failedStep, "ERP_VERIFY"),
+          ),
+        )
+        .returning({ id: schema.purchaseOrders.id });
+      if (claimed.length === 0) return; // 동시 재시도가 먼저 클레임했다
+      await recordAudit(tx, {
+        orderId,
+        actorId,
+        action: "step.retried",
+        detail: { step: "ERP_VERIFY" },
+      });
+    });
   }
 
   // 대조 기준은 등록 시점 요청 스냅샷. 없으면(레거시) 현재 DB로 재구성
   const dto = (order.slipRequest ?? (await loadSlipDto(db, order))) as SlipDto;
+  if (!isRecord(dto) || !Array.isArray(dto.lines)) {
+    // 우리가 저장한 원본이 손상된 것 — ERP 조회 없이 거부하고 고착시키지 않는다
+    throw new Error(`요청 스냅샷(slipRequest)이 손상됐다 — 라인 배열이 없다`);
+  }
 
   let stored: Record<string, unknown>;
   try {
@@ -321,13 +379,9 @@ export async function verifySlip(
   });
 
   if (!updated) {
+    // 동시 요청이 먼저 결과를 기록했다 — 승자의 결론·상세로 수렴
     const cur = await readOrder(db, orderId);
-    return {
-      ...converge(cur!, slipNo),
-      missingFields: verdict.missingFields,
-      mismatches: verdict.mismatches,
-      request: dto,
-    };
+    return convergeResult(db, orderId, cur, slipNo);
   }
   return {
     verified: verdict.ok,

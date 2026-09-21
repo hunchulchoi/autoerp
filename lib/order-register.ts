@@ -7,7 +7,8 @@
  *   결과 불명 후 재시도해도 Mock ERP가 기존 slipNo를 반환해 이중 전표가 없다.
  * - slipNo가 이미 있는 건은 재등록하지 않는다 (전표는 수정·삭제 불가).
  * - 실패 시 failedStep=ERP_REGISTER·lastError를 남기고 그 단계부터 재실행.
- *   등록 후 재조회 대조(ERP_VERIFY)는 다음 이슈의 범위다.
+ *   등록 후에는 반드시 재조회 대조가 이어져야 한다 — `registerAndVerifySlip`
+ *   (order-verify.ts)이 공고의 POST→GET 플로우를 연결한다.
  */
 import { randomUUID } from "crypto";
 import { and, asc, count, eq, isNull } from "drizzle-orm";
@@ -255,9 +256,13 @@ export async function registerSlip(
     });
   }
 
-  let dto = await loadSlipDto(db, order);
+  // 재시도는 저장된 요청 스냅샷을 그대로 쓴다 — 최초 등록 후 기준정보가
+  // 변경·삭제돼도 같은 요청을 재전송해야 ERP가 같은 전표로 수렴한다.
+  // 스냅샷이 있으면 기준정보를 다시 읽지도 않는다(삭제 시 크래시 방지).
+  let dto = order.slipRequest as Awaited<ReturnType<typeof loadSlipDto>> | null;
 
   if (order.status === "CONFIRMED") {
+    dto ??= await loadSlipDto(db, order);
     const entered = await db
       .update(schema.purchaseOrders)
       .set({
@@ -284,12 +289,11 @@ export async function registerSlip(
       if (cur?.slipNo) return { slipNo: cur.slipNo };
       throw new Error(`전표 등록 진입 실패 — 상태가 바뀌었거나 전표가 이미 존재`);
     }
-  } else if (order.slipRequest) {
-    // 재시도는 최초 요청 원본 스냅샷으로 재전송 — 기준정보가 바뀌어도 동일 요청
-    dto = order.slipRequest as typeof dto;
-  } else {
-    // 스냅샷이 없는 레거시·직접 상태 변경 건은 현재 DTO를 원본으로 채운다
-    await db
+  } else if (!dto) {
+    // 스냅샷이 없는 레거시·직접 상태 변경 건은 현재 DTO를 원본으로 채운다.
+    // 동시 재시도가 먼저 저장했으면 그 원본을 다시 읽어 같은 요청을 보낸다
+    dto = await loadSlipDto(db, order);
+    const written = await db
       .update(schema.purchaseOrders)
       .set({ slipRequest: dto })
       .where(
@@ -297,7 +301,15 @@ export async function registerSlip(
           eq(schema.purchaseOrders.id, orderId),
           isNull(schema.purchaseOrders.slipRequest),
         ),
-      );
+      )
+      .returning({ slipRequest: schema.purchaseOrders.slipRequest });
+    if (written.length === 0) {
+      const [cur] = await db
+        .select({ slipRequest: schema.purchaseOrders.slipRequest })
+        .from(schema.purchaseOrders)
+        .where(eq(schema.purchaseOrders.id, orderId));
+      if (cur?.slipRequest) dto = cur.slipRequest as typeof dto;
+    }
   }
 
   try {
