@@ -1,0 +1,1 @@
+ALTER TABLE "approval_attempts" ADD COLUMN "request_snapshot" jsonb;

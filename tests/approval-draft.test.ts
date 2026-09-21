@@ -576,6 +576,14 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
         status: "drafted",
         stateNonce: "pending-nonce",
         stateExpiresAt: new Date(Date.now() + 60 * 60_000),
+        requestSnapshot: {
+          subject: "발주 품의",
+          contents: "snapshot-body",
+          file: {
+            s3Key: `orders/${o.id}/po.pdf`,
+            fileName: "po.pdf",
+          },
+        },
       })
       .returning();
     const calls: FetchCall[] = [];
@@ -596,6 +604,47 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       .from(schema.approvalAttempts)
       .where(eq(schema.approvalAttempts.orderId, o.id));
     expect(atts).toHaveLength(1); // 새 행 없이 같은 시도를 완료했다
+  });
+
+  it("재개는 저장된 요청 스냅샷을 보낸다 — 재시도 사이의 데이터 수정이 본문을 바꾸지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    let n = 0;
+    const hiworks = makeHiworks(async () => {
+      if (++n === 1) {
+        return new Response(JSON.stringify({ error: "boom" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return okHandler();
+    }, calls);
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", opts),
+    ).rejects.toThrow();
+    // 재시도 사이에 발주 수량이 바뀐다 — 같은 멱등키로 다른 본문이 나가면
+    // 서버 중복 제거·③a "같은 본문" 전제가 깨진다
+    await db
+      .update(schema.orderLines)
+      .set({ finalQty: 999, lineAmount: 4_995_000 })
+      .where(eq(schema.orderLines.orderId, o.id));
+    await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    expect(calls).toHaveLength(2);
+    const b0 = JSON.parse(String(calls[0].init?.body));
+    const b1 = JSON.parse(String(calls[1].init?.body));
+    // 같은 시도의 재개 — 본문·state·멱등키·첨부가 모두 동일하다
+    expect(b1.contents).toBe(b0.contents);
+    expect(b1.subject).toBe(b0.subject);
+    expect(b1.state).toBe(b0.state);
+    expect(b1.idempotency_key).toBe(b0.idempotency_key);
+    expect(b1.files).toEqual(b0.files);
+    const atts = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(atts).toHaveLength(1); // 같은 행 재개
   });
 
   it("진행 중 호출이 성공하면 대기자는 그 결과로 수렴한다", async () => {
@@ -692,6 +741,11 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
         // 들어간다
         leaseExpiresAt: new Date(Date.now() + 600),
         leaseToken: "sibling-token",
+        requestSnapshot: {
+          subject: "발주 품의",
+          contents: "snapshot-body",
+          file: { s3Key: `orders/${o.id}/po.pdf`, fileName: "po.pdf" },
+        },
         status: "drafted",
       })
       .returning();
@@ -754,6 +808,11 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
         stateExpiresAt: new Date(Date.now() + 3_600_000),
         leaseExpiresAt: new Date(Date.now() + 600),
         leaseToken: "sibling-token",
+        requestSnapshot: {
+          subject: "발주 품의",
+          contents: "snapshot-body",
+          file: { s3Key: `orders/${o.id}/po.pdf`, fileName: "po.pdf" },
+        },
         status: "drafted",
       })
       .returning();
@@ -937,6 +996,52 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(order.failedStep).toBeNull();
   });
 
+  it("교체 문서가 종결됐어도 기다린 옛 행의 확정 실패를 우선 전파한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const [att1] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: new Date(Date.now() + 600),
+        leaseToken: "sibling-token",
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const pending = draftApproval(db, storage, hiworks, o.id, "order", {
+      ...opts,
+      reclaimGraceMs: 100,
+    });
+    void pending.catch(() => {});
+    // 소유자 실패 마커 + 다른 호출이 문서를 만든 뒤 종결된 새 attempt로 교체 —
+    // 최신 행의 종결 안내가 옛 행의 확정 실패를 가리면 안 된다
+    await new Promise((r) => setTimeout(r, 750));
+    await db
+      .update(schema.approvalAttempts)
+      .set({ lastError: "old sibling failure", leaseToken: null })
+      .where(eq(schema.approvalAttempts.id, att1.id));
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "order",
+      attemptNo: 2,
+      stateNonce: "seed-nonce-2",
+      stateExpiresAt: new Date(Date.now() + 3_600_000),
+      approvalId: "AID-B-TERM",
+      approvalKey: "KEY-B",
+      popupUrl: "http://mock.test/popup",
+      status: "canceled", // 연결됐지만 곧바로 종결된 문서
+    });
+    await expect(pending).rejects.toThrow("old sibling failure");
+    expect(calls).toHaveLength(0);
+  });
+
   it("기다리던 문서가 연결 후 종결되면 대기자는 재기안하지 않고 끝난다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
@@ -1058,6 +1163,14 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
         stateNonce: "seed-nonce",
         stateExpiresAt: new Date(Date.now() + 3_600_000),
         lastError: "hiworks POST /approval/documents → 500 boom",
+        requestSnapshot: {
+          subject: "발주 품의",
+          contents: "snapshot-body",
+          file: {
+            s3Key: `orders/${o.id}/po.pdf`,
+            fileName: "po.pdf",
+          },
+        },
         status: "drafted",
       })
       .returning();

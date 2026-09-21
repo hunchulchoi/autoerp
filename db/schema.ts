@@ -286,6 +286,10 @@ export const approvalAttempts = pgTable(
     /** 마지막 기안 호출의 오류 — 결과 불명 실패를 대기자에게 전파해 자동
      *  재전송을 막는다(비멱등 POST는 재시도 주체가 사람이어야 한다) */
     lastError: text("last_error"),
+    /** 기안 요청 스냅샷(subject·contents·첨부 파일 참조) — 크래시 후
+     *  재개·인계 시 같은 멱등키로 보내는 본문이 중간 수정으로 달라지지
+     *  않게, claim 시점의 요청을 보존한다 */
+    requestSnapshot: jsonb("request_snapshot"),
     status: text("status", { enum: APPROVAL_ATTEMPT_STATUSES }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()

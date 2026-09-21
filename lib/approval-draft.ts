@@ -241,6 +241,14 @@ const DOC_DEFS: Record<ApprovalDocType, DocDef> = {
 };
 
 type AttemptRow = typeof schema.approvalAttempts.$inferSelect;
+/** 시도 행에 보존하는 기안 요청 스냅샷 — 재개·인계가 같은 본문·첨부를
+ *  재사용하게 해 같은 멱등키에 다른 본문이 나가는 걸 막는다 */
+interface DraftRequestSnapshot {
+  subject: string;
+  contents: string;
+  file?: { s3Key: string; fileName: string } | null;
+}
+
 type ReusableAttempt = AttemptRow & {
   approvalId: string;
   popupUrl: string;
@@ -672,6 +680,12 @@ export async function draftApproval(
                   .where(eq(schema.approvalAttempts.id, waitedAttemptId))
                   .limit(1)
                   .then((r) => r[0]);
+          // 기다린 행 자체의 확정 결과를 우선한다 — 실패 마커가 있으면 그
+          // 오류를 먼저 전파한다. 교체된 최신 행의 종결 문서가 옛 행의 확정
+          // 실패를 가리지 않게 한다
+          if (waited?.approvalId == null && waited?.lastError) {
+            throw new Error(waited.lastError);
+          }
           // 기다린 행이 교체됐어도 어느 쪽이든 문서가 만들어졌으면 결과는
           // 확정된 것 — 종결 안내로 구분한다(결과 불명으로 오인 금지)
           const done =
@@ -682,8 +696,7 @@ export async function draftApproval(
                 : undefined;
           if (!done) {
             throw new Error(
-              waited?.lastError ??
-                latest?.lastError ??
+              latest?.lastError ??
                 "기다리던 기안 호출이 결과를 남기지 않은 채 끝났다(결과 불명) — 명시적 재시도로 재개할 것",
             );
           }
@@ -704,57 +717,16 @@ export async function draftApproval(
           );
         }
 
-        const [factory] = await tx
-          .select()
-          .from(schema.factories)
-          .where(eq(schema.factories.id, order.factoryId))
-          .limit(1);
-        if (!factory) throw new Error(`factory not found: ${order.factoryId}`);
-        const lines = await tx
-          .select({
-            sku: schema.items.sku,
-            name: schema.items.name,
-            qty: schema.orderLines.finalQty,
-            unitCost: schema.orderLines.unitCost,
-            amount: schema.orderLines.lineAmount,
-          })
-          .from(schema.orderLines)
-          .innerJoin(schema.items, eq(schema.orderLines.itemId, schema.items.id))
-          .where(eq(schema.orderLines.orderId, orderId))
-          .orderBy(asc(schema.orderLines.createdAt), asc(schema.orderLines.id));
-
-        const doc = buildApprovalDocument(docType, { order, factory, lines });
-
-        // 첨부 파일 레코드 — order는 발주서 PDF 필수, pi_seal은 있으면 첨부.
-        // 파일 본문 읽기는 잠금 밖(외부 저장소 지연이 잠금을 물리지 않게)
-        let fileRow: typeof schema.orderFiles.$inferSelect | undefined;
-        if (doc.fileKind) {
-          fileRow = await tx
-            .select()
-            .from(schema.orderFiles)
-            .where(
-              and(
-                eq(schema.orderFiles.orderId, orderId),
-                eq(schema.orderFiles.kind, doc.fileKind),
-              ),
-            )
-            .orderBy(desc(schema.orderFiles.createdAt))
-            .limit(1)
-            .then((r) => r[0]);
-          if (!fileRow && def.fileRequired) {
-            throw new Error(
-              `기안 첨부 파일이 없다 (kind=${doc.fileKind}) — 먼저 발주서 PDF를 생성할 것`,
-            );
-          }
-        }
-
         // 커밋됐지만 기안 결과가 안 붙은 시도(호출 중 크래시·롤백 잔여)는 같은
-        // 멱등키·같은 state로 재개한다 — 서버가 문서를 이미 만들었어도 콜백
-        // state와 이 행이 일치한다. 만료(임박)한 pending 시도는 새 attempt로
-        // 넘긴다. 리스를 새로 잡아 진행 중임을 표시한다.
-        const resumable = isResumableAttempt(latest, minExpiry())
-          ? latest
-          : undefined;
+        // 멱등키·같은 state·같은 요청 본문으로 재개한다 — 서버가 문서를 이미
+        // 만들었어도 콜백 state와 이 행이 일치한다. 만료(임박)한 pending
+        // 시도는 새 attempt로 넘긴다. 요청 스냅샷이 없는 시도(도입 전 행)도
+        // 재개하지 않는다 — 본문을 현재 데이터로 다시 만들면 같은 멱등키에
+        // 다른 본문이 나간다
+        const resumable =
+          isResumableAttempt(latest, minExpiry()) && latest.requestSnapshot
+            ? latest
+            : undefined;
         // ㉠(실패 마커)만 커밋되고 ㉡(감사 부기)이 롤백된 잔여 시도 —
         // lastError를 지우고 재개하기 전에 유실된 실패 감사를 보충한다
         if (resumable?.lastError) {
@@ -793,6 +765,73 @@ export async function draftApproval(
         // 리스 소유자 토큰 — 리스 만료 후 다른 호출이 이 시도를 인계받으면 토큰이
         // 바뀐다. 늦게 실패한 이전 호출이 인계된 리스를 해제하지 못하게 한다
         const leaseToken = randomUUID();
+
+        // 요청 본문·첨부 — 새 시도는 현재 데이터로 만들어 스냅샷에 보존하고,
+        // 재개는 스냅샷을 그대로 쓴다(재개 사이의 데이터 수정이 같은
+        // 멱등키의 본문을 바꾸지 않게). 파일 본문 읽기는 잠금 밖에서 한다
+        const snap = resumable?.requestSnapshot as
+          | DraftRequestSnapshot
+          | undefined;
+        let doc: { subject: string; contents: string };
+        let fileRow: { s3Key: string; fileName: string } | undefined;
+        if (snap) {
+          doc = { subject: snap.subject, contents: snap.contents };
+          fileRow = snap.file ?? undefined;
+        } else {
+          const [factory] = await tx
+            .select()
+            .from(schema.factories)
+            .where(eq(schema.factories.id, order.factoryId))
+            .limit(1);
+          if (!factory)
+            throw new Error(`factory not found: ${order.factoryId}`);
+          const lines = await tx
+            .select({
+              sku: schema.items.sku,
+              name: schema.items.name,
+              qty: schema.orderLines.finalQty,
+              unitCost: schema.orderLines.unitCost,
+              amount: schema.orderLines.lineAmount,
+            })
+            .from(schema.orderLines)
+            .innerJoin(
+              schema.items,
+              eq(schema.orderLines.itemId, schema.items.id),
+            )
+            .where(eq(schema.orderLines.orderId, orderId))
+            .orderBy(
+              asc(schema.orderLines.createdAt),
+              asc(schema.orderLines.id),
+            );
+
+          const built = buildApprovalDocument(docType, {
+            order,
+            factory,
+            lines,
+          });
+          doc = { subject: built.subject, contents: built.contents };
+
+          // 첨부 파일 레코드 — order는 발주서 PDF 필수, pi_seal은 있으면 첨부
+          if (built.fileKind) {
+            fileRow = await tx
+              .select()
+              .from(schema.orderFiles)
+              .where(
+                and(
+                  eq(schema.orderFiles.orderId, orderId),
+                  eq(schema.orderFiles.kind, built.fileKind),
+                ),
+              )
+              .orderBy(desc(schema.orderFiles.createdAt))
+              .limit(1)
+              .then((r) => r[0]);
+            if (!fileRow && def.fileRequired) {
+              throw new Error(
+                `기안 첨부 파일이 없다 (kind=${built.fileKind}) — 먼저 발주서 PDF를 생성할 것`,
+              );
+            }
+          }
+        }
         const attempt = resumable
           ? (
               await tx
@@ -820,6 +859,11 @@ export async function draftApproval(
                   stateExpiresAt: new Date(Date.now() + ttlMs),
                   leaseExpiresAt: leaseUntil,
                   leaseToken,
+                  requestSnapshot: {
+                    subject: doc.subject,
+                    contents: doc.contents,
+                    file: fileRow ?? null,
+                  },
                   status: "drafted",
                 })
                 .returning()
