@@ -81,6 +81,73 @@ describe("renderOrderPdf (pdfkit 렌더링)", () => {
     expect(buf.subarray(0, 5).toString()).toBe("%PDF-");
     expect(buf.length).toBeGreaterThan(1000);
   });
+
+  const pageCount = (buf: Buffer) =>
+    buf.toString("latin1").match(/\/Type\s*\/Page[^s]/g)?.length ?? 0;
+
+  it("품목이 많으면 페이지를 넘기며 깨지지 않는다", async () => {
+    const lines = Array.from({ length: 60 }, (_, i) => ({
+      sku: `SKU-${i}`,
+      name: `품목${i}`,
+      qty: 10,
+      unitCost: 5000,
+      amount: 50_000,
+    }));
+    const m = buildOrderPdfModel(
+      {
+        orderNo: "PO-PF-20260220-01",
+        orderDate: "2026-02-20",
+        deliveryDate: "2026-02-25",
+        currency: "KRW",
+        totalAmount: 3_000_000,
+        slipNo: "SLIP-1",
+      },
+      {
+        code: "PF",
+        name: "테스트공장",
+        contactEmail: "pf@test.local",
+        advanceRatio: 0.3,
+        advanceDays: 7,
+      },
+      "W1",
+      lines,
+    );
+    const buf = await renderOrderPdf(m);
+    expect(buf.subarray(0, 5).toString()).toBe("%PDF-");
+    expect(pageCount(buf)).toBeGreaterThan(1); // 다중 페이지로 정상 분할
+  });
+
+  it("열 폭을 넘는 긴 품목명은 말줄임 처리돼 표가 깨지지 않는다", async () => {
+    const m = buildOrderPdfModel(
+      {
+        orderNo: "PO-PF-20260220-01",
+        orderDate: "2026-02-20",
+        deliveryDate: "2026-02-25",
+        currency: "KRW",
+        totalAmount: 150_000,
+        slipNo: "SLIP-1",
+      },
+      {
+        code: "PF",
+        name: "테스트공장",
+        contactEmail: "pf@test.local",
+        advanceRatio: 0.3,
+        advanceDays: 7,
+      },
+      "W1",
+      [
+        {
+          sku: "A1",
+          name: "매우 긴 품목명 ".repeat(30),
+          qty: 10,
+          unitCost: 10_000,
+          amount: 100_000,
+        },
+      ],
+    );
+    const buf = await renderOrderPdf(m);
+    expect(buf.subarray(0, 5).toString()).toBe("%PDF-");
+  });
 });
 
 describe("createLocalFileStorage", () => {
@@ -307,7 +374,7 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
     expect(logs.some((l) => l.action === "step.retried")).toBe(true);
   });
 
-  it("동시 생성 요청은 하나만 파일을 만든다", async () => {
+  it("동시 생성 요청은 하나만 파일을 만들고 연결된 파일은 온전하다", async () => {
     const o = await makeOrder("ERP_VERIFIED", {
       orderNo: "PO-PF-20260220-05",
       slipNo: "SLIP-P5",
@@ -315,9 +382,17 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
       totalAmount: 50_000,
     });
     await makeLine(o.id, 10);
-    await Promise.allSettled([
-      generateOrderPdf(db, storage, o.id),
-      generateOrderPdf(db, storage, o.id),
+    // 저장소 쓰기를 지연시켜 실제 경쟁을 만든다
+    const inner = storage;
+    const slow = {
+      put: async (key: string, body: Buffer) => {
+        await new Promise((r) => setTimeout(r, 30));
+        return inner.put(key, body);
+      },
+    };
+    const results = await Promise.allSettled([
+      generateOrderPdf(db, slow, o.id),
+      generateOrderPdf(db, slow, o.id),
     ]);
     const files = await db
       .select()
@@ -325,5 +400,125 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
       .where(eq(schema.orderFiles.orderId, o.id));
     expect(files).toHaveLength(1);
     expect((await getOrder(o.id)).status).toBe("PDF_READY");
+    // 두 호출 모두 같은 파일로 수렴한다
+    const ok = results.filter((r) => r.status === "fulfilled");
+    expect(ok.length).toBeGreaterThan(0);
+    for (const r of ok) {
+      expect(r.value.s3Key).toBe(files[0].s3Key);
+    }
+    // 연결된 파일은 완전한 PDF다 (패자 쓰기가 덮어쓰지 않았다)
+    const file = readFileSync(join(dir, files[0].s3Key));
+    expect(file.subarray(0, 5).toString()).toBe("%PDF-");
+    expect(file.subarray(-6).toString("latin1")).toContain("%%EOF");
+  });
+
+  it("slipRequest 스냅샷이 있으면 DB 라인이 없어도 스냅샷으로 생성한다", async () => {
+    const o = await makeOrder("ERP_VERIFIED", {
+      orderNo: "PO-PF-20260220-06",
+      slipNo: "SLIP-P6",
+      currency: "KRW",
+      totalAmount: 50_000,
+      slipRequest: {
+        lines: [
+          { sku: "SNAP-1", name: "스냅샷품목", qty: 5, unitCost: 10_000, amount: 50_000 },
+        ],
+        warehouseCode: "W1",
+        currency: "KRW",
+        deliveryDate: "2026-03-01",
+        totalAmount: 50_000,
+      },
+    });
+    // order_lines 행을 일부러 만들지 않는다 — 스냅샷 경로만으로 생성돼야 한다
+    const res = await generateOrderPdf(db, storage, o.id);
+    expect(res.fileName).toBe("PO-PF-20260220-06.pdf");
+    expect((await getOrder(o.id)).status).toBe("PDF_READY");
+  });
+
+  it("데이터 준비 실패도 failedStep=PDF_GENERATE로 기록된다", async () => {
+    const o = await makeOrder("ERP_VERIFIED", {
+      orderNo: "PO-PF-20260220-07",
+      slipNo: "SLIP-P7",
+    });
+    // 스냅샷도 라인도 없는 건 → 라인 검증이 실패한다
+    await expect(
+      generateOrderPdf(db, storage, o.id),
+    ).rejects.toThrow(/라인/);
+    const after = await getOrder(o.id);
+    expect(after.status).toBe("ERP_VERIFIED");
+    expect(after.failedStep).toBe("PDF_GENERATE");
+    expect(after.lastError).toBeTruthy();
+    const logs = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(logs.some((l) => l.action === "pdf.failed")).toBe(true);
+  });
+
+  it("ERP_VERIFIED인데 파일이 이미 연결된 건은 기존 파일을 돌려준다", async () => {
+    const o = await makeOrder("ERP_VERIFIED", {
+      orderNo: "PO-PF-20260220-08",
+      slipNo: "SLIP-P8",
+    });
+    await makeLine(o.id, 10);
+    const [f] = await db
+      .insert(schema.orderFiles)
+      .values({
+        orderId: o.id,
+        kind: "order_pdf",
+        s3Key: `orders/${o.id}/pre.pdf`,
+        fileName: "pre.pdf",
+      })
+      .returning();
+    const res = await generateOrderPdf(db, storage, o.id);
+    expect(res.fileId).toBe(f.id);
+    expect(res.s3Key).toBe(`orders/${o.id}/pre.pdf`);
+    const files = await db
+      .select()
+      .from(schema.orderFiles)
+      .where(eq(schema.orderFiles.orderId, o.id));
+    expect(files).toHaveLength(1); // 중복 생성 없음
+  });
+
+  it("PDF_READY인데 파일이 없는 깨진 건은 재생성으로 복구된다", async () => {
+    const o = await makeOrder("PDF_READY", {
+      orderNo: "PO-PF-20260220-09",
+      slipNo: "SLIP-P9",
+      currency: "KRW",
+      totalAmount: 50_000,
+    });
+    await makeLine(o.id, 10);
+    const res = await generateOrderPdf(db, storage, o.id);
+    expect(res.fileName).toBe("PO-PF-20260220-09.pdf");
+    const files = await db
+      .select()
+      .from(schema.orderFiles)
+      .where(eq(schema.orderFiles.orderId, o.id));
+    expect(files).toHaveLength(1);
+    expect((await getOrder(o.id)).status).toBe("PDF_READY");
+  });
+
+  it("부분 쓰기 후 실패한 저장은 파일을 연결하지 않고 실패 단계를 보존한다", async () => {
+    const o = await makeOrder("ERP_VERIFIED", {
+      orderNo: "PO-PF-20260220-10",
+      slipNo: "SLIP-P10",
+    });
+    await makeLine(o.id, 10);
+    let captured: { key?: string; body?: Buffer } = {};
+    const partialStorage = {
+      put: async (key: string, body: Buffer) => {
+        captured = { key, body };
+        throw new Error("write aborted"); // 파일 미기록 또는 부분 파일
+      },
+    };
+    await expect(
+      generateOrderPdf(db, partialStorage, o.id),
+    ).rejects.toThrow("write aborted");
+    const files = await db
+      .select()
+      .from(schema.orderFiles)
+      .where(eq(schema.orderFiles.orderId, o.id));
+    expect(files).toHaveLength(0); // 실패한 파일은 연결되지 않는다
+    expect((await getOrder(o.id)).failedStep).toBe("PDF_GENERATE");
+    expect(captured.key).toContain(o.id);
   });
 });

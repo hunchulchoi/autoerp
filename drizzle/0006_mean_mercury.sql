@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "order_files_order_pdf_uniq" ON "order_files" USING btree ("order_id","kind") WHERE kind = 'order_pdf';

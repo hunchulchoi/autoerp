@@ -450,5 +450,11 @@ export const orderFiles = pgTable(
       .notNull()
       .defaultNow(),
   },
-  (t) => [index("order_files_order_idx").on(t.orderId)],
+  (t) => [
+    index("order_files_order_idx").on(t.orderId),
+    // 발주서 PDF는 건당 1종 — pi/other는 다건 허용이므로 부분 유니크
+    uniqueIndex("order_files_order_pdf_uniq")
+      .on(t.orderId, t.kind)
+      .where(sql`kind = 'order_pdf'`),
+  ],
 );

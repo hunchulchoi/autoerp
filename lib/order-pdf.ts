@@ -11,8 +11,9 @@ import { mkdirSync } from "fs";
 import { writeFile } from "fs/promises";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
+import { randomUUID } from "crypto";
 import PDFDocument from "pdfkit";
-import { and, asc, count, eq } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import { recordAudit } from "./audit";
 
@@ -78,7 +79,7 @@ export function buildOrderPdfModel(
       { label: "발주일자", value: order.orderDate },
       { label: "공급공장", value: `${factory.name} (${factory.code})` },
       { label: "납기요청일", value: order.deliveryDate ?? "협의" },
-      { label: "합계금액", value: `${fmt(order.totalAmount)} ${order.currency ?? ""}`.trim() },
+      { label: "합계금액", value: `${fmt(order.totalAmount)} ${order.currency ?? "KRW"}`.trim() },
     ],
     tableColumns: ["품목코드", "품명", "수량", "단가", "금액", "비고"],
     terms: [
@@ -94,15 +95,62 @@ export function buildOrderPdfModel(
   };
 }
 
+const MARGIN = 50;
+const ROW_H = 16;
+const TABLE_COL_WIDTHS = [80, 160, 50, 70, 80, 60];
+
 /** 모델 → PDF 바이너리 (A4, 나눔고딕 임베드) */
 export function renderOrderPdf(model: OrderPdfModel): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ size: "A4", margin: 50 });
+    const doc = new PDFDocument({ size: "A4", margin: MARGIN });
     const chunks: Buffer[] = [];
     doc.on("data", (c: Buffer) => chunks.push(c));
     doc.on("end", () => resolve(Buffer.concat(chunks)));
     doc.on("error", reject);
     doc.font(FONT_PATH);
+    const pageBottom = () => doc.page.maxY() - 20;
+    const contentWidth = doc.page.width - MARGIN * 2;
+
+    // 열 폭을 넘는 문자는 말줄임 — lineBreak:false라 넘치면 표가 깨진다
+    const clip = (text: string, width: number) => {
+      if (doc.widthOfString(text) <= width - 4) return text;
+      let t = text;
+      while (t.length > 1 && doc.widthOfString(t + "…") > width - 4) {
+        t = t.slice(0, -1);
+      }
+      return t + "…";
+    };
+
+    const drawRow = (cells: string[]) => {
+      // 페이지 경계에서 행이 쪼개지지 않게 행 전체 공간을 먼저 확보한다
+      if (doc.y + ROW_H > pageBottom()) {
+        doc.addPage();
+        doc.y = doc.page.margins.top;
+      }
+      const y = doc.y;
+      let x = MARGIN;
+      doc.fontSize(9);
+      cells.forEach((cell, i) => {
+        doc.text(clip(cell, TABLE_COL_WIDTHS[i]), x, y, {
+          width: TABLE_COL_WIDTHS[i],
+          lineBreak: false,
+        });
+        x += TABLE_COL_WIDTHS[i];
+      });
+      doc.y = y + ROW_H; // 명시적 행 높이 — 셀 내용과 무관하게 행간 유지
+      doc.x = MARGIN;
+    };
+
+    const section = (title: string) => {
+      if (doc.y + 30 > pageBottom()) doc.addPage();
+      doc.x = MARGIN;
+      doc.fontSize(11).text(title, MARGIN, doc.y, {
+        width: contentWidth,
+        underline: true,
+      });
+      doc.x = MARGIN;
+      doc.moveDown(0.4);
+    };
 
     // 머리글
     doc.fontSize(22).text(model.title, { align: "center" });
@@ -110,43 +158,36 @@ export function renderOrderPdf(model: OrderPdfModel): Promise<Buffer> {
     doc.fontSize(10).text(`문서번호: ${model.orderNo}`, { align: "right" });
     doc.moveDown();
 
-    // 발주 정보 5개 필드 (2열 그리드)
-    doc.fontSize(11).text("■ 발주 정보", { underline: true });
-    doc.moveDown(0.4);
+    // 발주 정보 5개 필드
+    section("■ 발주 정보");
     doc.fontSize(10);
     for (const f of model.info) {
-      doc.text(`${f.label}: ${f.value}`);
+      doc.text(`${f.label}: ${f.value}`, MARGIN, doc.y, { width: contentWidth });
     }
     doc.moveDown();
 
-    // 품목표 6개 열
-    doc.fontSize(11).text("■ 품목 내역", { underline: true });
-    doc.moveDown(0.4);
-    const colWidths = [80, 160, 50, 70, 80, 60];
-    const row = (cells: string[], bold = false) => {
-      const y = doc.y;
-      let x = 50;
-      doc.fontSize(9);
-      cells.forEach((cell, i) => {
-        doc.text(cell, x, y, { width: colWidths[i], lineBreak: false });
-        x += colWidths[i];
-      });
-      void bold;
-      doc.moveDown(0.6);
-    };
-    row(model.tableColumns);
-    doc.moveTo(50, doc.y).lineTo(550, doc.y).stroke();
+    // 품목표 6개 열 — 새 페이지마다 헤더 반복
+    section("■ 품목 내역");
+    drawRow(model.tableColumns);
+    doc.moveTo(MARGIN, doc.y).lineTo(MARGIN + contentWidth, doc.y).stroke();
     for (const l of model.lines) {
-      row([l.sku, l.name, String(l.qty), fmt(l.unitCost), fmt(l.amount), ""]);
+      const yBefore = doc.y;
+      if (yBefore + ROW_H > pageBottom()) {
+        doc.addPage();
+        doc.y = doc.page.margins.top;
+        drawRow(model.tableColumns);
+        doc.moveTo(MARGIN, doc.y).lineTo(MARGIN + contentWidth, doc.y).stroke();
+      }
+      drawRow([l.sku, l.name, String(l.qty), fmt(l.unitCost), fmt(l.amount), ""]);
     }
     doc.moveDown();
 
-    // 거래조건 7개 항목
-    doc.fontSize(11).text("■ 거래 조건", { underline: true });
-    doc.moveDown(0.4);
+    // 거래조건 7개 항목 — 표 이후 x가 끝에 남으므로 좌표를 명시한다
+    section("■ 거래 조건");
     doc.fontSize(10);
     for (const t of model.terms) {
-      doc.text(`${t.label}: ${t.value}`);
+      if (doc.y + 14 > pageBottom()) doc.addPage();
+      doc.text(`${t.label}: ${t.value}`, MARGIN, doc.y, { width: contentWidth });
     }
     doc.end();
   });
@@ -202,14 +243,17 @@ export async function generateOrderPdf(
         eq(schema.orderFiles.kind, "order_pdf"),
       ),
     )
+    .orderBy(desc(schema.orderFiles.createdAt))
     .limit(1)
     .then((r) => r[0]);
-  if (order.status === "PDF_READY" && existing) {
+  // 이미 연결된 발주서는 재생성하지 않고 돌려준다(멱등)
+  if (existing) {
     return { fileId: existing.id, s3Key: existing.s3Key, fileName: existing.fileName };
   }
-  if (order.status !== "ERP_VERIFIED") {
+  if (order.status !== "ERP_VERIFIED" && order.status !== "PDF_READY") {
     throw new Error(`PDF 생성은 ERP_VERIFIED 상태에서만 가능: ${order.status}`);
   }
+  // PDF_READY+파일 없음은 생성 커밋 직전에 죽은 건 — 복구 재생성 허용
 
   if (order.failedStep === "PDF_GENERATE") {
     await recordAudit(db, {
@@ -220,58 +264,67 @@ export async function generateOrderPdf(
     });
   }
 
-  // 검증 통과한 요청 스냅샷 기준 — 없으면(레거시) 현재 DB로 재구성
-  let lines: OrderPdfModel["lines"];
-  let warehouseCode: string | null = null;
-  const snap = order.slipRequest as
-    | { lines?: { sku: string; name: string; qty: number; unitCost: number; amount: number }[]; warehouseCode?: string | null }
-    | null;
-  if (snap && Array.isArray(snap.lines)) {
-    lines = snap.lines;
-    warehouseCode = snap.warehouseCode ?? null;
-  } else {
-    const rows = await db
-      .select({
-        sku: schema.items.sku,
-        name: schema.items.name,
-        qty: schema.orderLines.finalQty,
-        unitCost: schema.orderLines.unitCost,
-        amount: schema.orderLines.lineAmount,
-      })
-      .from(schema.orderLines)
-      .innerJoin(schema.items, eq(schema.orderLines.itemId, schema.items.id))
-      .where(eq(schema.orderLines.orderId, orderId))
-      .orderBy(asc(schema.orderLines.createdAt), asc(schema.orderLines.id));
-    const [{ c }] = await db
-      .select({ c: count() })
-      .from(schema.orderLines)
-      .where(eq(schema.orderLines.orderId, orderId));
-    if (rows.length !== c) {
-      throw new Error(`품목 기준정보가 없는 라인이 있다 — joined ${rows.length}/${c}`);
-    }
-    lines = rows;
-    if (order.warehouseId) {
-      const [w] = await db
-        .select()
-        .from(schema.warehouses)
-        .where(eq(schema.warehouses.id, order.warehouseId))
-        .limit(1);
-      warehouseCode = w?.code ?? null;
-    }
-  }
-
-  const [factory] = await db
-    .select()
-    .from(schema.factories)
-    .where(eq(schema.factories.id, order.factoryId))
-    .limit(1);
-  if (!factory) throw new Error(`factory not found: ${order.factoryId}`);
-
   try {
-    const model = buildOrderPdfModel(order, factory, warehouseCode, lines);
+    // 검증 통과한 요청 스냅샷 기준 — 없으면(레거시) 현재 DB로 재구성
+    let lines: OrderPdfModel["lines"];
+    let warehouseCode: string | null = null;
+    const snap = order.slipRequest as
+      | { lines?: { sku: string; name: string; qty: number; unitCost: number; amount: number }[]; warehouseCode?: string | null; currency?: string | null; deliveryDate?: string | null; totalAmount?: number | null }
+      | null;
+    const effectiveOrder: ModelOrder = {
+      orderNo: order.orderNo,
+      orderDate: order.orderDate,
+      deliveryDate: snap?.deliveryDate ?? order.deliveryDate,
+      currency: snap?.currency ?? order.currency,
+      totalAmount: snap?.totalAmount ?? order.totalAmount,
+      slipNo: order.slipNo,
+    };
+    if (snap && Array.isArray(snap.lines)) {
+      lines = snap.lines;
+      warehouseCode = snap.warehouseCode ?? null;
+    } else {
+      const rows = await db
+        .select({
+          sku: schema.items.sku,
+          name: schema.items.name,
+          qty: schema.orderLines.finalQty,
+          unitCost: schema.orderLines.unitCost,
+          amount: schema.orderLines.lineAmount,
+        })
+        .from(schema.orderLines)
+        .innerJoin(schema.items, eq(schema.orderLines.itemId, schema.items.id))
+        .where(eq(schema.orderLines.orderId, orderId))
+        .orderBy(asc(schema.orderLines.createdAt), asc(schema.orderLines.id));
+      const [{ c }] = await db
+        .select({ c: count() })
+        .from(schema.orderLines)
+        .where(eq(schema.orderLines.orderId, orderId));
+      if (rows.length !== c) {
+        throw new Error(`품목 기준정보가 없는 라인이 있다 — joined ${rows.length}/${c}`);
+      }
+      lines = rows;
+      if (order.warehouseId) {
+        const [w] = await db
+          .select()
+          .from(schema.warehouses)
+          .where(eq(schema.warehouses.id, order.warehouseId))
+          .limit(1);
+        warehouseCode = w?.code ?? null;
+      }
+    }
+
+    const [factory] = await db
+      .select()
+      .from(schema.factories)
+      .where(eq(schema.factories.id, order.factoryId))
+      .limit(1);
+    if (!factory) throw new Error(`factory not found: ${order.factoryId}`);
+
+    const model = buildOrderPdfModel(effectiveOrder, factory, warehouseCode, lines);
     const pdf = await renderOrderPdf(model);
     const fileName = `${order.orderNo}.pdf`;
-    const s3Key = `orders/${orderId}/${fileName}`;
+    // 시도별 불변 키 — 동시 생성의 패자가 승자가 연결한 파일을 덮어쓰지 않는다
+    const s3Key = `orders/${orderId}/${randomUUID()}-${fileName}`;
     await storage.put(s3Key, pdf);
 
     const saved = await db.transaction(async (tx) => {
@@ -286,15 +339,21 @@ export async function generateOrderPdf(
         .where(
           and(
             eq(schema.purchaseOrders.id, orderId),
-            eq(schema.purchaseOrders.status, "ERP_VERIFIED"),
+            inArray(schema.purchaseOrders.status, [
+              "ERP_VERIFIED",
+              "PDF_READY",
+            ]),
           ),
         )
         .returning({ id: schema.purchaseOrders.id });
-      if (upd.length === 0) return null; // 동시 생성의 패자
+      if (upd.length === 0) return null; // 상태가 바뀐 동시 호출의 패자
+      // (order_id, kind) UNIQUE — 동시·복구 경로의 중복 행을 DB가 차단
       const [file] = await tx
         .insert(schema.orderFiles)
         .values({ orderId, kind: "order_pdf", s3Key, fileName })
+        .onConflictDoNothing()
         .returning();
+      if (!file) return null;
       await recordAudit(tx, {
         orderId,
         actorId,
@@ -313,6 +372,7 @@ export async function generateOrderPdf(
             eq(schema.orderFiles.kind, "order_pdf"),
           ),
         )
+        .orderBy(desc(schema.orderFiles.createdAt))
         .limit(1);
       if (file) return { fileId: file.id, s3Key: file.s3Key, fileName: file.fileName };
       throw new Error("PDF 생성 진입 실패 — 상태가 바뀌었다");
@@ -332,7 +392,10 @@ export async function generateOrderPdf(
           .where(
             and(
               eq(schema.purchaseOrders.id, orderId),
-              eq(schema.purchaseOrders.status, "ERP_VERIFIED"),
+              inArray(schema.purchaseOrders.status, [
+                "ERP_VERIFIED",
+                "PDF_READY",
+              ]),
             ),
           )
           .returning({ id: schema.purchaseOrders.id });
