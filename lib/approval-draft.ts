@@ -1055,6 +1055,13 @@ export async function draftApproval(
       });
       if (fin.kind === "result") return fin.result;
       if (fin.kind === "inflight") {
+        // 형제 완료를 기다리는 동안은 대기자다 — 이 호출의 claim이 세운
+        // pastChecks·소유권을 지워, waitSibling이 던지는 형제의 lastError가
+        // catch의 실패 부기를 타지 않게 한다(부기는 형제 소유자 책임).
+        // 우리 시도의 연결·리스 해제는 ③a가 이미 커밋했다
+        pastChecks = false;
+        claimAttemptId = undefined;
+        claimLeaseToken = undefined;
         waitedAttemptId = fin.attemptId;
         await waitSibling(fin.attemptId);
         continue; // 형제 완료·실패·데드라인 — 재-claim이 수렴·복구를 판정

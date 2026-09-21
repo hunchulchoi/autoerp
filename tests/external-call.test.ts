@@ -277,6 +277,21 @@ describe("runExternalCall (mock)", () => {
     expect(s.error).not.toContain("SENTINEL_SECOND");
     expect(s.error).not.toContain("first");
   });
+
+  it("따옴표 값 내부의 이스케이프 따옴표·줄바꿈 뒤 내용도 스크럽한다", async () => {
+    const { db, rows } = fakeDb();
+    const fn = vi.fn().mockRejectedValue(
+      new Error(
+        'bad {"password":"first \\"SENTINEL_ESC_INNER\\" third"} token="line1\nSENTINEL_NL"',
+      ),
+    );
+    await expect(
+      runExternalCall(db as never, meta, fn, { sleep }),
+    ).rejects.toThrow();
+    const s = rows[0].responseSummary as { error: string };
+    expect(s.error).not.toContain("SENTINEL_ESC_INNER");
+    expect(s.error).not.toContain("SENTINEL_NL");
+  });
 });
 
 describe.skipIf(!hasDb)("runExternalCall (실DB)", () => {

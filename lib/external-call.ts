@@ -121,7 +121,7 @@ const EMBEDDED_URL_RE = /https?:\/\/[^\s"'<>)\]}]+/gi;
 // 따옴표(\")가 있어도 새지 않게 한다
 const SENSITIVE_KEY_CHARS = `[A-Za-z0-9_-]*(?:${SENSITIVE_WORD})[A-Za-z0-9_-]*`;
 const SENSITIVE_QUOTED_RE = new RegExp(
-  `(${SENSITIVE_KEY_CHARS})(\\\\?["']?\\s*[=:]\\s*\\\\?)(["'])(.*?)(\\\\?\\3)`,
+  `(${SENSITIVE_KEY_CHARS})(\\\\?["']?\\s*[=:]\\s*\\\\?)(["'])((?:\\\\[\\s\\S]|[^"'])*)(\\\\?\\3)`,
   "gi",
 );
 const SENSITIVE_ASSIGN_RE = new RegExp(

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { createDb, schema } from "../db";
 import {
   buildApprovalDocument,
@@ -1374,6 +1374,91 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect((orphan?.detail as { approvalId?: string })?.approvalId).toBe(
       "AID-ORPHANED",
     );
+  });
+
+  it("③b에서 기다리던 형제가 실패하면 그 오류만 전파되고 대기자는 실패를 부기하지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const raceOpts = {
+      ...opts,
+      draftLeaseMs: 300,
+      reclaimGraceMs: 200,
+      stateTtlMs: 3_000,
+    };
+    const calls: FetchCall[] = [];
+    let seq = 0;
+    const hiworks = makeHiworks(async () => {
+      const n = ++seq;
+      if (n === 1) {
+        // 첫 호출의 응답은 인계 후에 도착한다
+        await new Promise((r) => setTimeout(r, 2500));
+        return new Response(
+          JSON.stringify({
+            approval_key: "KEY-A",
+            approval_id: "AID-LATE-A",
+            login_url: "http://mock.test/popup",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      // 인계한 호출은 명시적 실패를 남긴다
+      await new Promise((r) => setTimeout(r, 400));
+      return new Response(JSON.stringify({ error: "sibling boom" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    }, calls);
+    const first = draftApproval(
+      db,
+      storage,
+      hiworks,
+      o.id,
+      "order",
+      raceOpts,
+    );
+    // attempt1의 stateTtl이 재사용 버퍼에 들어가고 리스+유예도 지난 시점에
+    // 새 호출 — 새 attempt(2)를 만들어 실패한다
+    await new Promise((r) => setTimeout(r, 2200));
+    const second = draftApproval(
+      db,
+      storage,
+      hiworks,
+      o.id,
+      "order",
+      raceOpts,
+    ).catch((e) => e);
+    // 첫 호출은 ③b에서 더 새 시도를 기다리다 형제의 lastError를 받는다 —
+    // 대기자는 그 오류를 그대로 전파하고, 실패 부기는 형제(소유자) 몫이다
+    await expect(first).rejects.toThrow("sibling boom");
+    await second;
+    expect(calls).toHaveLength(2);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+    .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBe("APPROVAL_DRAFT"); // 소유자가 단다
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const failures = audits.filter(
+      (a) => a.action === "approval.draft_failed",
+    );
+    expect(failures).toHaveLength(1); // 대기자가 중복 부기하지 않는다
+    const [att2] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(
+        and(
+          eq(schema.approvalAttempts.orderId, o.id),
+          eq(schema.approvalAttempts.attemptNo, 2),
+        ),
+      );
+    expect(att2.lastError).toContain("sibling boom");
+    expect(
+      (failures[0].detail as { attemptId?: string })?.attemptId,
+    ).toBe(att2.id);
   });
 
   it("채택 문서가 종결 상태여도 다른 응답의 고아 감사는 남는다", async () => {
