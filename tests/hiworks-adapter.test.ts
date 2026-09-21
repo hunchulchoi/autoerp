@@ -148,6 +148,7 @@ describe("HiworksAdapter 기안 문서", () => {
   it("공백만 있는 식별자·login_url도 계약 위반으로 실패한다", async () => {
     for (const body of [
       { approval_key: "   ", approval_id: "A", login_url: "http://x" },
+      { approval_key: "K", approval_id: "  ", login_url: "http://x" },
       { approval_key: "K", approval_id: "A", login_url: "  " },
     ]) {
       const { adapter } = makeAdapter(() => jsonResponse(body));

@@ -8,7 +8,7 @@
  *   {orderId, attemptId, nonce, expiresAt} + 서버 비밀키 HMAC.
  *   검증은 verifyApprovalState — 콜백 수신 처리는 #12에서 이 값을 쓴다.
  * - 실패 시 failedStep(APPROVAL_DRAFT·SEAL_DRAFT·ADVANCE_DRAFT)을 보존하고
- *   재실행은 그 단계부터 — 시도마다 새 attemptNo·nonce를 발급한다.
+ *   재실행은 그 단계부터 — 선커밋된 시도 행을 같은 멱등키·state로 재개한다.
  * - 동시 호출은 (주문, 문서종류) advisory 잠금으로 직렬화 — 패자는 승자의
  *   기안을 그대로 돌려받아 하이웍스 문서가 이중 생성되지 않는다.
  */
@@ -246,14 +246,36 @@ type ReusableAttempt = AttemptRow & {
   stateExpiresAt: Date;
 };
 
-/** 재사용 가능한 활성 기안 — 진행 중 + 팝업 발급 + state 미만료 */
+/**
+ * 재사용 안전 마진 — 만료 직전 기안을 돌려주면 담당자가 팝업에서 상신하는
+ * 동안 state가 만료돼 콜백이 expired로 거부된다. 잔여 시간이 이 값보다
+ * 짧으면 새로 기안한다.
+ */
+const REUSE_BUFFER_MS = 5 * 60_000;
+
+/** 재사용 가능한 활성 기안 — 진행 중 + 팝업 발급 + state 만료까지 여유 있음 */
 function isReusableAttempt(a: AttemptRow | undefined): a is ReusableAttempt {
   return (
     !!a?.approvalId &&
     !!a.popupUrl &&
     (a.status === "drafted" || a.status === "in_progress") &&
     !!a.stateExpiresAt &&
-    a.stateExpiresAt > new Date()
+    a.stateExpiresAt.getTime() > Date.now() + REUSE_BUFFER_MS
+  );
+}
+
+/** 기안 호출 전 커밋됐지만 결과가 안 붙은 시도(크래시·롤백 잔여) — 같은 state로 재개 */
+function isResumableAttempt(a: AttemptRow | undefined): a is AttemptRow & {
+  stateNonce: string;
+  stateExpiresAt: Date;
+} {
+  return (
+    !!a &&
+    !a.approvalId &&
+    a.status === "drafted" &&
+    !!a.stateNonce &&
+    !!a.stateExpiresAt &&
+    a.stateExpiresAt.getTime() > Date.now() + REUSE_BUFFER_MS
   );
 }
 
@@ -295,10 +317,17 @@ export interface DraftApprovalResult {
 /**
  * 결재 문서를 기안하고 팝업 URL을 돌려준다.
  *
- * (orderId, docType) 단위 advisory 잠금으로 기안을 직렬화한다 — 동시 호출의
- * 패자는 잠금 대기 뒤 승자가 커밋한 기안을 보고 수렴해 이중 기안을 막는다.
- * 행 잠금(FOR UPDATE)을 쓰지 않는 이유: 기안 호출 기록(external_calls)이
- * 다른 커넥션에서 purchase_orders FK의 FOR KEY SHARE를 요구해 데드락된다.
+ * 2단계 구조 — ① claim 트랜잭션에서 시도 행(attemptId·nonce·expiresAt)을
+ * 먼저 커밋하고, ② finalize 트랜잭션에서 하이웍스 호출·결과 기록·상태 전이를
+ * 한다. 시도 행이 커밋으로 남으므로 하이웍스 성공 후 로컬 롤백이 일어나도
+ * 재시도가 같은 멱등키·같은 state로 재개돼 서버 중복 제거와 일치한다.
+ *
+ * (orderId, docType) 단위 advisory 잠금으로 각 단계를 직렬화한다 — 동시
+ * 호출의 패자는 잠금 대기 뒤 승자가 커밋한 기안을 보고 수렴해 이중 기안을
+ * 막는다. 행 잠금(FOR UPDATE)을 쓰지 않는 이유: 기안 호출 기록
+ * (external_calls)이 다른 커넥션에서 purchase_orders FK의 FOR KEY SHARE를
+ * 요구해 데드락된다. 64비트 해시(hashtextextended)로 무관한 주문 간
+ * 해시 충돌 대기를 줄인다.
  */
 export async function draftApproval(
   db: DbLike,
@@ -316,13 +345,12 @@ export async function draftApproval(
   if (!opts.formIds[docType]) {
     throw new Error(`form id not configured for ${docType}`);
   }
+  const lockSql = sql`select pg_advisory_xact_lock(hashtextextended(${orderId} || ':' || ${docType}, 0))`;
   let pastChecks = false;
   try {
-    return await db.transaction(async (tx) => {
-      // (주문, 문서종류) 직렬화 — 트랜잭션 종료 시 자동 해제
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtext(${orderId} || ':' || ${docType}))`,
-      );
+    // 1) claim — 시도 행을 외부 호출 전에 커밋한다 (재개 가능 단위)
+    const claim = await db.transaction(async (tx) => {
+      await tx.execute(lockSql);
       const [order] = await tx
         .select()
         .from(schema.purchaseOrders)
@@ -343,9 +371,8 @@ export async function draftApproval(
         .limit(1)
         .then((r) => r[0]);
 
-      // 진행 중이고 state가 아직 유효한 기안이 있으면 새로 만들지 않고 같은
-      // 팝업을 돌려준다. rejected/canceled/deleted 문서는 재기안 대상이고,
-      // state가 만료된 기안은 상신돼도 콜백이 expired로 거부되므로 재기안한다
+      // 진행 중이고 state가 충분히 유효한 기안이 있으면 같은 팝업을 돌려준다.
+      // rejected/canceled/deleted 문서와 만료(임박) 기안은 재기안한다
       if (isReusableAttempt(latest)) {
         // 기안이 남아 있는데 이전 실패 표시만 남은 건은 정리한다
         if (order.failedStep === def.step) {
@@ -354,13 +381,7 @@ export async function draftApproval(
             .set({ failedStep: null, lastError: null, updatedAt: new Date() })
             .where(eq(schema.purchaseOrders.id, orderId));
         }
-        return {
-          attemptId: latest.id,
-          approvalId: latest.approvalId,
-          approvalKey: latest.approvalKey ?? "",
-          popupUrl: latest.popupUrl,
-          reused: true,
-        };
+        return { kind: "reused" as const, attempt: latest };
       }
 
       if (!def.allowedFrom.includes(order.status)) {
@@ -425,48 +446,97 @@ export async function draftApproval(
         }
       }
 
-      // 시도 행을 먼저 확보 — state payload가 attemptId·nonce를 참조한다.
-      // attemptId·nonce는 멱등키에서 결정론적으로 만든다: 하이웍스 성공 후
-      // 로컬 커밋 실패로 롤백돼도 재시도가 같은 state를 만들어, 서버가
-      // 중복 제거로 돌려준 문서의 콜백 state가 이 행과 일치한다.
-      const attemptNo = (latest?.attemptNo ?? 0) + 1;
+      // 커밋됐지만 기안 결과가 안 붙은 시도(호출 중 크래시·롤백 잔여)는 같은
+      // 멱등키·같은 state로 재개한다 — 서버가 문서를 이미 만들었어도 콜백
+      // state와 이 행이 일치한다. 만료된 pending 시도는 새 attempt로 넘긴다.
+      const resumable = isResumableAttempt(latest) ? latest : undefined;
+      const attemptNo = resumable?.attemptNo ?? (latest?.attemptNo ?? 0) + 1;
       const idemKey = `approval-draft-${orderId}-${docType}-${attemptNo}`;
-      const attemptId = deterministicAttemptId(idemKey);
-      const nonce = createHmac("sha256", opts.stateSecret)
-        .update(`approval-state-nonce:${idemKey}`)
-        .digest("hex");
-      const expiresAt = new Date(Date.now() + (opts.stateTtlMs ?? 24 * 60 * 60_000));
-      const [attempt] = await tx
-        .insert(schema.approvalAttempts)
-        .values({
-          id: attemptId,
-          orderId,
-          docType,
-          attemptNo,
-          stateNonce: nonce,
-          stateExpiresAt: expiresAt,
-          status: "drafted",
-        })
-        .returning();
+      const attempt =
+        resumable ??
+        (
+          await tx
+            .insert(schema.approvalAttempts)
+            .values({
+              id: deterministicAttemptId(idemKey),
+              orderId,
+              docType,
+              attemptNo,
+              stateNonce: createHmac("sha256", opts.stateSecret)
+                .update(`approval-state-nonce:${idemKey}`)
+                .digest("hex"),
+              stateExpiresAt: new Date(
+                Date.now() + (opts.stateTtlMs ?? 24 * 60 * 60_000),
+              ),
+              status: "drafted",
+            })
+            .returning()
+        )[0];
       const state = buildApprovalState(
-        { orderId, attemptId: attempt.id, nonce, expiresAt },
+        {
+          orderId,
+          attemptId: attempt.id,
+          nonce: attempt.stateNonce!,
+          expiresAt: attempt.stateExpiresAt!,
+        },
         opts.stateSecret,
       );
+      return {
+        kind: "draft" as const,
+        attempt,
+        state,
+        idemKey,
+        doc,
+        files,
+        hadFailedStep: order.failedStep === def.step,
+      };
+    });
+    if (claim.kind === "reused") {
+      const a = claim.attempt;
+      return {
+        attemptId: a.id,
+        approvalId: a.approvalId,
+        approvalKey: a.approvalKey ?? "",
+        popupUrl: a.popupUrl,
+        reused: true,
+      };
+    }
+
+    // 2) finalize — 잠금 아래 하이웍스 호출·결과 기록·상태 전이.
+    //    claim 이후 다른 호출이 먼저 완료했을 수 있으니 다시 확인한다.
+    return await db.transaction(async (tx) => {
+      await tx.execute(lockSql);
+      const [cur] = await tx
+        .select()
+        .from(schema.approvalAttempts)
+        .where(eq(schema.approvalAttempts.id, claim.attempt.id))
+        .limit(1);
+      if (!cur) throw new Error(`attempt row gone: ${claim.attempt.id}`);
+      if (cur.approvalId && cur.popupUrl) {
+        // 잠금 대기 중 다른 호출이 같은 시도를 완료했다 — 그 결과로 수렴
+        return {
+          attemptId: cur.id,
+          approvalId: cur.approvalId,
+          approvalKey: cur.approvalKey ?? "",
+          popupUrl: cur.popupUrl,
+          reused: true,
+        };
+      }
 
       const res = await hiworks.draftDocument(
         {
           formId: opts.formIds[docType],
-          subject: doc.subject,
-          contents: doc.contents,
+          subject: claim.doc.subject,
+          contents: claim.doc.contents,
           callbackUrl: opts.callbackUrl,
-          state,
-          files: files.length ? files : undefined,
+          state: claim.state,
+          files: claim.files.length ? claim.files : undefined,
         },
         {
           operation: `approval.draft.${docType}`,
-          correlationId: `draft-${attempt.id}`,
+          correlationId: `draft-${claim.attempt.id}`,
           // 재시도 간에도 같은 키 — 서버가 중복 제거를 지원하면 재기안이 안전하다
-          idempotencyKey: idemKey,
+          idempotencyKey: claim.idemKey,
           orderId,
         },
       );
@@ -479,7 +549,7 @@ export async function draftApproval(
           popupUrl: res.popupUrl,
           updatedAt: new Date(),
         })
-        .where(eq(schema.approvalAttempts.id, attempt.id));
+        .where(eq(schema.approvalAttempts.id, claim.attempt.id));
 
       // 상태 전이 — 잠금 안에서 검사했으므로 그대로 전이
       await tx
@@ -492,7 +562,7 @@ export async function draftApproval(
         })
         .where(eq(schema.purchaseOrders.id, orderId));
 
-      if (order.failedStep === def.step) {
+      if (claim.hadFailedStep) {
         await recordAudit(tx, {
           orderId,
           actorId,
@@ -506,13 +576,13 @@ export async function draftApproval(
         action: "approval.drafted",
         detail: {
           docType,
-          attemptId: attempt.id,
-          attemptNo,
+          attemptId: claim.attempt.id,
+          attemptNo: claim.attempt.attemptNo,
           approvalId: res.approvalId,
         },
       });
       return {
-        attemptId: attempt.id,
+        attemptId: claim.attempt.id,
         approvalId: res.approvalId,
         approvalKey: res.approvalKey,
         popupUrl: res.popupUrl,
@@ -527,48 +597,71 @@ export async function draftApproval(
     // 늦은 실패 기록 — 같은 advisory 잠금 아래에서 판단·기록한다.
     // 진행 중인 다른 기안 호출이 커밋될 때까지 잠금 대기 → 그 결과(유효한
     // 활성 기안)를 본 뒤에야 실패 표시 여부를 결정해 성공 건을 덮지 않는다.
-    // 만료된 기안은 재사용 불가이므로 활성으로 보지 않는다.
-    await db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtext(${orderId} || ':' || ${docType}))`,
+    let sibling: AttemptRow | undefined;
+    try {
+      sibling = await db.transaction(async (tx) => {
+        await tx.execute(lockSql);
+        const latest = await tx
+          .select()
+          .from(schema.approvalAttempts)
+          .where(
+            and(
+              eq(schema.approvalAttempts.orderId, orderId),
+              eq(schema.approvalAttempts.docType, docType),
+            ),
+          )
+          .orderBy(desc(schema.approvalAttempts.attemptNo))
+          .limit(1)
+          .then((r) => r[0]);
+        // 진행 중이거나 이미 승인된 기안이 있으면(다른 흐름이 성공) 실패를
+        // 찍지 않고 그 기안을 호출자에게 돌려준다
+        if (
+          isReusableAttempt(latest) ||
+          (latest?.approvalId && latest.status === "approved")
+        ) {
+          return latest;
+        }
+        const marked = await tx
+          .update(schema.purchaseOrders)
+          .set({
+            failedStep: def.step,
+            lastError: message,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(schema.purchaseOrders.id, orderId),
+              // 허용 상태일 때만 실패 표시 — 이미 진행된 건을 덮지 않는다
+              inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
+            ),
+          )
+          .returning({ id: schema.purchaseOrders.id });
+        if (marked.length > 0) {
+          await recordAudit(tx, {
+            orderId,
+            actorId,
+            action: "approval.draft_failed",
+            detail: { docType, step: def.step, error: message.slice(0, 500) },
+          });
+        }
+        return undefined;
+      });
+    } catch (markErr) {
+      // 실패 기록 자체가 실패해도 원본 오류는 반드시 호출자에게 전달한다
+      console.error(
+        `approval draft failure marking failed (order=${orderId}, ${docType}):`,
+        markErr,
       );
-      const latest = await tx
-        .select()
-        .from(schema.approvalAttempts)
-        .where(
-          and(
-            eq(schema.approvalAttempts.orderId, orderId),
-            eq(schema.approvalAttempts.docType, docType),
-          ),
-        )
-        .orderBy(desc(schema.approvalAttempts.attemptNo))
-        .limit(1)
-        .then((r) => r[0]);
-      if (isReusableAttempt(latest)) return;
-      const marked = await tx
-        .update(schema.purchaseOrders)
-        .set({
-          failedStep: def.step,
-          lastError: message,
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(schema.purchaseOrders.id, orderId),
-            // 허용 상태일 때만 실패 표시 — 이미 진행된 건을 덮지 않는다
-            inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
-          ),
-        )
-        .returning({ id: schema.purchaseOrders.id });
-      if (marked.length > 0) {
-        await recordAudit(tx, {
-          orderId,
-          actorId,
-          action: "approval.draft_failed",
-          detail: { docType, step: def.step, error: message.slice(0, 500) },
-        });
-      }
-    });
+    }
+    if (sibling?.approvalId && sibling.popupUrl) {
+      return {
+        attemptId: sibling.id,
+        approvalId: sibling.approvalId,
+        approvalKey: sibling.approvalKey ?? "",
+        popupUrl: sibling.popupUrl,
+        reused: true,
+      };
+    }
     throw e;
   }
 }

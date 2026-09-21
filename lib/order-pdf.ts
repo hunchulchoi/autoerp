@@ -253,8 +253,12 @@ export interface FileStorage {
 
 export function createLocalFileStorage(rootDir: string): FileStorage {
   const root = resolve(rootDir);
-  // key가 루트 밖(.., 절대경로)으로 나가거나 루트 디렉터리 자체를 가리키면 거부
+  // key가 루트 밖(.., 절대경로)으로 나가거나 루트 디렉터리 자체를 가리키면 거부.
+  // 절대경로는 루트 안을 가리켜도 거부한다 — 키는 항상 상대경로.
+  // 주의: 루트 안에 외부를 가리키는 심볼릭 링크가 있으면 우회될 수 있다 —
+  // 로컬 데모 저장소 한정의 가드이며 운영은 S3 등 객체 저장소로 교체한다.
   const safePath = (key: string) => {
+    if (isAbsolute(key)) throw new Error(`invalid storage key: ${key}`);
     const p = resolve(root, key);
     const rel = relative(root, p);
     if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {

@@ -272,9 +272,10 @@ export const approvalAttempts = pgTable(
     approvalKey: text("approval_key"),
     /** 기안 팝업(mock login_url) — 멱등 재호출 시 같은 URL을 돌려준다 */
     popupUrl: text("popup_url"),
-    /** 콜백 state payload 난수·만료 — HMAC·만료·발주 연결 검증의 기준 */
-    stateNonce: text("state_nonce"),
-    stateExpiresAt: timestamp("state_expires_at", { withTimezone: true }),
+    /** 콜백 state payload 난수·만료 — HMAC·만료·발주 연결 검증의 기준.
+     *  시도 행은 기안 호출 전에 선커밋되므로 항상 채워진다 */
+    stateNonce: text("state_nonce").notNull(),
+    stateExpiresAt: timestamp("state_expires_at", { withTimezone: true }).notNull(),
     status: text("status", { enum: APPROVAL_ATTEMPT_STATUSES }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()

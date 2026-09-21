@@ -57,6 +57,13 @@
       "when": 1790011847079,
       "tag": "0007_approval-draft",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1790015034187,
+      "tag": "0008_approval-claim-notnull",
+      "breakpoints": true
     }
   ]
 }

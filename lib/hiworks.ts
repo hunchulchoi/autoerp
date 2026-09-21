@@ -134,7 +134,12 @@ export class HiworksAdapter {
             true,
           );
         }
-        return { approvalKey: key, approvalId: id, popupUrl: loginUrl };
+        // 앞뒤 공백·개행이 섞인 값은 정규화해 돌려준다
+        return {
+          approvalKey: key.trim(),
+          approvalId: id.trim(),
+          popupUrl: loginUrl.trim(),
+        };
       },
       {
         ...this.cfg.retry,
