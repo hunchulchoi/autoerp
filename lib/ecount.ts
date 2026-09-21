@@ -46,7 +46,7 @@ export interface EcountConfig {
   retry?: RetryOptions;
 }
 
-interface CallMeta {
+export interface CallMeta {
   operation: string;
   correlationId: string;
   idempotencyKey?: string;
