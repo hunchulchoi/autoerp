@@ -12,7 +12,9 @@ import {
   unique,
   uniqueIndex,
   primaryKey,
+  check,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import { ORDER_STATUSES, FAILED_STEPS } from "../lib/order-state";
 import { AUDIT_ACTIONS } from "../lib/audit-actions";
 
@@ -369,11 +371,12 @@ export const auditLogs = pgTable(
   "audit_logs",
   {
     id: uuid("id").primaryKey().defaultRandom(),
+    // 감사 이력 추적성 보존: 발주·사용자 삭제로 연결이 끊기지 않도록 restrict
     orderId: uuid("order_id").references(() => purchaseOrders.id, {
-      onDelete: "set null",
+      onDelete: "restrict",
     }),
     actorId: uuid("actor_id").references(() => users.id, {
-      onDelete: "set null",
+      onDelete: "restrict",
     }),
     action: text("action", { enum: AUDIT_ACTIONS }).notNull(),
     detail: jsonb("detail"),
@@ -382,8 +385,14 @@ export const auditLogs = pgTable(
       .defaultNow(),
   },
   (t) => [
-    index("audit_logs_order_idx").on(t.orderId),
-    index("audit_logs_created_idx").on(t.createdAt),
+    // 건별 타임라인 조회: WHERE order_id = ? ORDER BY created_at
+    index("audit_logs_order_created_idx").on(t.orderId, t.createdAt),
+    check(
+      "audit_logs_action_chk",
+      sql.raw(
+        `action = any(array[${AUDIT_ACTIONS.map((a) => `'${a}'`).join(",")}])`,
+      ),
+    ),
   ],
 );
 

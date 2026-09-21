@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { AUDIT_ACTIONS, recordAudit } from "@/lib/audit";
+import { describe, expect, it, vi } from "vitest";
+import { AUDIT_ACTIONS, listOrderAudit, recordAudit } from "@/lib/audit";
 import { hasDb } from "./env";
 
 describe("감사 로그 액션", () => {
@@ -19,6 +19,27 @@ describe("감사 로그 액션", () => {
     for (const a of AUDIT_ACTIONS) {
       expect(a).toMatch(/^[a-z_]+\.[a-z_]+$/);
     }
+  });
+});
+
+describe("recordAudit 단위 (mock)", () => {
+  it("insert에 orderId·action·detail을 전달한다", async () => {
+    const values = vi.fn().mockResolvedValue(undefined);
+    const db = { insert: vi.fn(() => ({ values })) };
+    await recordAudit(db as never, {
+      orderId: "o-1",
+      action: "order.judged",
+      detail: { candidates: 2 },
+    });
+    expect(db.insert).toHaveBeenCalledOnce();
+    expect(values).toHaveBeenCalledWith(
+      expect.objectContaining({
+        orderId: "o-1",
+        actorId: null,
+        action: "order.judged",
+        detail: { candidates: 2 },
+      }),
+    );
   });
 });
 
@@ -64,5 +85,108 @@ describe.skipIf(!hasDb)("recordAudit (실DB)", () => {
     expect(rows[0].action).toBe("erp.registered");
     expect(rows[1].action).toBe("order.judged");
     expect(rows[1].detail).toMatchObject({ candidates: 3 });
+  });
+
+  it("트랜잭션 롤백 시 업무 변경과 감사 로그가 함께 취소된다", async () => {
+    const { createDb, schema } = await import("@/db");
+    const { eq, and } = await import("drizzle-orm");
+    const db = createDb();
+    const [f] = await db
+      .insert(schema.factories)
+      .values({
+        code: `R${Date.now()}`,
+        name: "롤백공장",
+        contactEmail: "r@example.com",
+      })
+      .returning();
+    const [order] = await db
+      .insert(schema.purchaseOrders)
+      .values({
+        factoryId: f.id,
+        orderDate: "2026-09-21",
+        idempotencyKey: `rb-${Date.now()}`,
+      })
+      .returning();
+
+    await expect(
+      db.transaction(async (tx) => {
+        await tx
+          .update(schema.purchaseOrders)
+          .set({ status: "PENDING_CONFIRM" })
+          .where(eq(schema.purchaseOrders.id, order.id));
+        await recordAudit(tx, {
+          orderId: order.id,
+          action: "order.judged",
+          detail: { from: "tx" },
+        });
+        throw new Error("business failure");
+      }),
+    ).rejects.toThrow("business failure");
+
+    const logs = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(
+        and(
+          eq(schema.auditLogs.orderId, order.id),
+          eq(schema.auditLogs.action, "order.judged"),
+        ),
+      );
+    expect(logs).toHaveLength(0); // 로그도 롤백 — 원자성 보장
+    const [o] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, order.id));
+    expect(o.status).toBe("DRAFT"); // 상태 변경도 롤백
+  });
+
+  it("actorId와 detail 안의 원가는 조회 시 역할에 따라 마스킹된다", async () => {
+    const { createDb, schema } = await import("@/db");
+    const { eq } = await import("drizzle-orm");
+    const db = createDb();
+    const [u] = await db
+      .insert(schema.users)
+      .values({
+        email: `u${Date.now()}@example.com`,
+        name: "테스터",
+        role: "cost_admin",
+      })
+      .returning();
+    const [f] = await db
+      .insert(schema.factories)
+      .values({
+        code: `M${Date.now()}`,
+        name: "마스킹공장",
+        contactEmail: "m@example.com",
+      })
+      .returning();
+    const [order] = await db
+      .insert(schema.purchaseOrders)
+      .values({
+        factoryId: f.id,
+        orderDate: "2026-09-21",
+        idempotencyKey: `mk-${Date.now()}`,
+      })
+      .returning();
+    await recordAudit(db, {
+      orderId: order.id,
+      actorId: u.id,
+      action: "erp.registered",
+      detail: { slipNo: "S1", totalAmount: 9900 },
+    });
+
+    const forAdmin = await listOrderAudit(db, order.id, "cost_admin");
+    expect(forAdmin[0].actorId).toBe(u.id);
+    expect((forAdmin[0].detail as { totalAmount: number }).totalAmount).toBe(9900);
+
+    const forSales = await listOrderAudit(db, order.id, "sales");
+    expect((forSales[0].detail as { totalAmount: unknown }).totalAmount).toBeNull();
+    expect(forSales[0].action).toBe("erp.registered");
+
+    const { sql } = await import("drizzle-orm");
+    // CHECK 제약: enum 밖 액션은 DB가 거부
+    await expect(
+      db.execute(sql`INSERT INTO audit_logs (order_id, action) VALUES (${order.id}, 'bogus.action')`),
+    ).rejects.toThrow();
   });
 });

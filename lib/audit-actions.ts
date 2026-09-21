@@ -7,6 +7,7 @@ export const AUDIT_ACTIONS = [
   "promotion.requested", // 영업 프로모션 반영 요청
   "promotion.responded", // 발주담당 응답
   "erp.registered", // 이카운트 전표 등록
+  "erp.failed", // ERP 호출 실패 (timeout·5xx·인증)
   "erp.verified", // 재조회 필드 대조 통과
   "erp.verification_failed", // 재조회 불일치
   "pdf.generated", // 발주서 PDF 생성·보관
@@ -14,9 +15,12 @@ export const AUDIT_ACTIONS = [
   "approval.submitted", // 담당자 상신 (콜백 progress)
   "approval.completed", // 결재 승인 확정 (콜백+재조회 일치)
   "approval.rejected", // 결재 반려
+  "approval.canceled", // 결재 문서 취소 (콜백)
+  "approval.deleted", // 결재 문서 삭제 (콜백)
   "callback.received", // 결재 콜백 수신·검증 통과
   "callback.rejected", // 콜백 검증 실패(위변조·재전송·만료)
   "mail.sent", // 공장 발주 메일 발송
+  "mail.failed", // 공장 메일 발송 실패 (재시도 가능)
   "step.retried", // 실패 단계 재실행
   "pi.received", // PI 접수 (수신 주소 또는 업로드)
   "advance.scheduled", // 선금 요청일 배정 (일 4건 분산)

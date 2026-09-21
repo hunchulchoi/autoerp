@@ -15,27 +15,55 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
   cost_admin: { viewCost: true, viewQuantity: true },
 };
 
-export function canViewCost(role: UserRole): boolean {
-  return ROLE_PERMISSIONS[role].viewCost;
+/** 미등록 역할·런타임 오입력은 거부(deny by default) */
+export function canViewCost(role: UserRole | string): boolean {
+  return ROLE_PERMISSIONS[role as UserRole]?.viewCost === true;
 }
 
-/** 원가 관련 응답 필드 — 발주 라인/헤더 어디에 붙어도 동일하게 마스킹 */
+export function canViewQuantity(role: UserRole | string): boolean {
+  return ROLE_PERMISSIONS[role as UserRole]?.viewQuantity === true;
+}
+
+/** 원가 필드 — camelCase와 DB·외부 응답의 snake_case 둘 다 차단 */
 export const COST_FIELD_NAMES = [
   "unitCost",
   "lineAmount",
   "totalAmount",
   "advanceAmount",
+  "unit_cost",
+  "line_amount",
+  "total_amount",
+  "advance_amount",
 ] as const;
 
-/** 원가 열람 불가 역할에는 원가 필드를 null로 마스킹해 반환한다 */
-export function maskCostFields<T extends Record<string, unknown>>(
-  row: T,
-  role: UserRole,
-): T {
-  if (canViewCost(role)) return row;
-  const out = { ...row };
-  for (const f of COST_FIELD_NAMES) {
-    if (f in out) (out as Record<string, unknown>)[f] = null;
+export type CostFieldName = (typeof COST_FIELD_NAMES)[number];
+
+const COST_FIELD_SET = new Set<string>(COST_FIELD_NAMES);
+
+/** 비열람 역할에서 원가 필드는 null이 되므로 반환 타입에도 반영 */
+export type Masked<T> = T extends readonly (infer U)[]
+  ? Masked<U>[]
+  : T extends object
+    ? { [K in keyof T]: K extends CostFieldName ? T[K] | null : Masked<T[K]> }
+    : T;
+
+function maskDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(maskDeep);
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = COST_FIELD_SET.has(k) ? null : maskDeep(v);
+    }
+    return out;
   }
-  return out;
+  return value;
+}
+
+/**
+ * 원가 열람 불가 역할에는 원가 필드를 null로 마스킹해 반환한다.
+ * 중첩 객체·배열까지 재귀 적용하며 원본을 변경하지 않는다.
+ */
+export function maskCostFields<T>(value: T, role: UserRole | string): Masked<T> {
+  if (canViewCost(role)) return value as Masked<T>;
+  return maskDeep(value) as Masked<T>;
 }
