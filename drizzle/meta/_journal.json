@@ -71,6 +71,13 @@
       "when": 1790016828817,
       "tag": "0009_approval-lease",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1790017690427,
+      "tag": "0010_approval-lease-token",
+      "breakpoints": true
     }
   ]
 }

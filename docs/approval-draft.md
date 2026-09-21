@@ -11,7 +11,8 @@
 - `lib/approval-draft.ts` — 기안 서비스 + state payload 생성/검증 +
   문서 본문 빌더.
 - `db/schema.ts` — `approval_attempts.popup_url`(0007)·`state_nonce`/
-  `state_expires_at` NOT NULL(0008)·`lease_expires_at`(0009) 추가,
+  `state_expires_at` NOT NULL(0008)·`lease_expires_at`(0009)·
+  `lease_token`/`last_error`(0010) 추가,
   감사 액션 `approval.draft_failed`·`approval.draft_orphan` 추가.
 - `lib/order-pdf.ts` — `FileStorage`에 `get(key)` 추가(기안 첨부용 읽기).
 
@@ -60,8 +61,10 @@
 3. 리스 확인 — `approvalId` 없는 pending 시도의 `leaseExpiresAt`이 유효하면
    다른 호출이 지금 기안 HTTP를 치는 중이다. 잠금을 풀고 밖에서 그 시도의
    완료를 폴링해 그 결과로 수렴한다(완료 시 `reused: true` 반환). 형제가
-   죽어 리스가 만료되면 같은 행을 재개한다. 멱등키를 무시하는 서버에서도
-   이중 기안을 막는 장치다.
+   실패로 끝났으면(시도 행의 `lastError`) **같은 오류를 그대로 받는다** —
+   원격 문서 생성 여부가 불명한 비멱등 POST를 대기자가 자동 재전송하지
+   않는다. 형제가 죽어 리스가 만료되면 같은 행을 재개한다. 멱등키를
+   무시하는 서버에서도 이중 기안을 막는 장치다.
 4. 상태 확인 — 문서 종류별 허용 상태가 아니면 `InvalidTransitionError`:
 
    | docType  | 허용 상태                        | 성공 시 전이       | 실패 단계        |
@@ -80,31 +83,35 @@
    미만료·리스 만료 시도가 있으면(이전 호출이 claim 후 죽은 경우) 새 행을
    만들지 않고 그 행에 새 리스를 잡아 재개한다 — 멱등키도 그 `attemptNo`
    기반이라 동일하다. 새 시도는 `attemptId`(멱등키 해시 UUID)·`stateNonce`
-   (멱등키 HMAC)·`stateExpiresAt`·`leaseExpiresAt`(기본 60초,
-   `draftLeaseMs`)을 결정론적으로 만들어 커밋한다.
+   (멱등키 HMAC)·`stateExpiresAt`·`leaseExpiresAt`/`leaseToken`
+   (기본 120초, `draftLeaseMs`)을 결정론적으로 만들어 커밋한다.
+   `leaseToken`은 리스 소유자 식별자 — 리스 만료 후 다른 호출이 시도를
+   인계받으면 토큰이 바뀌므로, 늦게 끝난 이전 호출이 인계된 리스를
+   해제·덮어쓰지 못한다.
 
 **② 외부 호출(잠금 없음)** — `storage.get`으로 첨부를 읽고
+(`storageTimeoutMs`, 기본 30초 상한 — 리스 안에 무제한 대기를 두지 않는다)
 `hiworks.draftDocument`를 보낸다. 커넥션을 점유하지 않으므로 호출 기록의
 `external_calls` insert와 풀을 두고 상호 대기하지 않는다.
 
-**③ finalize 트랜잭션** — 다시 잠금을 잡고:
+**③ finalize** — 두 개의 독립 트랜잭션으로 나눈다:
 
-7. **조건부 기록 + 리스 해제** — 자기 시도 행에 `approvalId`가 아직 NULL일
-   때만 `approvalId/approvalKey/popupUrl`을 쓰고 리스를 해제한다. 이 연결
-   기록은 **어떤 경쟁 결과에서도 커밋으로 남는다** — 만들어진 원격 문서의
-   ID를 잃으면 고아를 추적할 방법이 없어지기 때문이다.
-8. 최신 시도 재검증 — 내 시도가 최신이고 내가 처음 채운 경우만 상태 전이를
-   한다:
-   - 형제가 **같은 행**을 먼저 채웠으면 전이·감사 없이 그 결과로 수렴
-     (`reused: true`). 응답의 `approvalId`가 다르면(멱등키 미지원 서버가
-     별도 문서를 만든 경우) `approval.draft_orphan` 감사를 남긴다.
-   - **더 새로운 시도**가 있으면: 완료됐으면 그 결과로 수렴, 진행 중이면
-     리스 대기로 수렴. 내 문서는 고아로 감사 기록.
-   - 내 시도가 만료·종결됐으면 연결만 보존하고 "재기안 필요" 오류.
-9. 상태 전이는 `allowedFrom` 가드(`WHERE status IN (…)`)로 한다 —
-   claim~finalize 사이에 취소·진행된 주문을 되돌리지 않는다. 전이를
-   건너뛰어도 문서 연결과 `approval.drafted` 감사(`statusSkipped` 표시)는
-   남는다.
+- **③a 연결 기록(독립 커밋)** — 자기 시도 행에 `approvalId`가 아직 NULL일
+  때만 `approvalId/approvalKey/popupUrl`을 쓰고 리스를 해제한다. 후속
+  전이·감사가 실패해 롤백돼도 이 연결은 남는다 — 만들어진 원격 문서의
+  ID를 잃으면 고아를 추적할 방법이 없어지기 때문이다.
+- **③b 수렴·전이 트랜잭션** — 다시 잠금을 잡고 최신 시도를 재검증한다:
+  - 형제가 **같은 행**을 먼저 채웠으면(③a가 0행 갱신) 전이·감사 없이 그
+    결과로 수렴(`reused: true`). 응답의 `approvalId`가 다르면(멱등키
+    미지원 서버가 별도 문서를 만든 경우) `approval.draft_orphan` 감사를
+    남긴다.
+  - **더 새로운 시도**가 있으면: 완료됐으면 그 결과로 수렴, 진행 중이면
+    리스 대기로 수렴. 내 문서는 고아로 감사 기록.
+  - 내 시도가 만료·종결됐으면 연결만 보존하고 "재기안 필요" 오류.
+  - 상태 전이는 `allowedFrom` 가드(`WHERE status IN (…)`)로 한다 —
+    claim~finalize 사이에 취소·진행된 주문을 되돌리지 않는다. 전이를
+    건너뛰어도 문서 연결과 `approval.drafted` 감사(`statusSkipped` 표시)는
+    남는다.
 
 반환: `{ attemptId, approvalId, approvalKey, popupUrl, reused }` — 호출부는
 `popupUrl`을 담당자에게 보여준다.
@@ -114,6 +121,9 @@
 - 데이터 준비(claim) 실패는 시도 행 없이 롤백. 하이웍스 호출·finalize 실패는
   선커밋된 시도 행이 `approvalId` 없이 남는다 → 주문의 `failedStep`(종류별
   *_DRAFT)·`lastError` 보존 + `approval.draft_failed` 감사 로그.
+  시도 행에도 `lastError`를 남기고 리스를 해제한다 — 기다리던 형제 호출은
+  그 오류를 그대로 받아 자동 재전송하지 않는다. 리스 해제·오류 기록은
+  `leaseToken` 일치 조건으로 제한해 인계된 리스를 건드리지 않는다.
   상태는 진입 상태 그대로.
 - 실패 표시는 **같은 advisory 잠금 아래**에서 판단·기록한다 — 진행 중인 다른
   기안 호출의 커밋을 기다린 뒤, "살아있는 기안"이 없을 때만 단다.
@@ -132,19 +142,21 @@
   본문에 실어낸다. 시도 행 선커밋으로 expiresAt까지 보존되므로 재시도
   state가 바이트 단위로 동일하다.
 - 리스가 정상 동작하는 한 같은 시도의 POST는 한 번만 나간다. 남은 고아
-  경로: 호출 프로세스가 리스 만료 전에 죽었다고 오인될 만큼 오래 걸린 경우
-  (fetchTimeout×재시도보다 긴 정체), 또는 서버가 문서를 만들고도 응답을
-  유실한 경우 — 이 때 만들어진 문서는 시도 행의 `approvalId` 또는
-  `approval.draft_orphan` 감사로 추적된다. 운영 연동 시 서버측
-  `idempotency_key` 중복 제거 지원 여부를 반드시 확인한다.
+  경로: 호출이 리스(기본 120초 — fetchTimeout×재시도+Retry-After 대기+
+  첨부 읽기를 커버)보다 오래 걸려 형제가 인계받은 경우, 또는 서버가
+  문서를 만들고도 응답을 유실한 경우 — 이 때 만들어진 문서는 시도 행의
+  `approvalId` 또는 `approval.draft_orphan` 감사로 추적된다. 운영 연동 시
+  서버측 `idempotency_key` 중복 제거 지원 여부를 반드시 확인한다.
 
 ### 동시성
 
 - advisory 잠금으로 claim·finalize를 각각 직렬화하고, `leaseExpiresAt` 리스가
   진행 중인 외부 호출 구간을 보호한다 — 패자는 재개하지 않고 완료를 폴링해
   같은 기안으로 수렴한다. 멱등키를 무시하는 서버에서도 POST는 한 번만 나간다.
+- 리스 소유권은 `leaseToken`으로 확인한다 — 리스 만료 후 인계된 시도를
+  이전 호출이 해제·오류 기록하지 못한다.
 - 리스는 finalize·실패 마킹에서 해제한다 — 호출 실패 직후 재시도가 리스
-  만료(기본 60초)를 기다리지 않는다. 호출 프로세스가 통째로 죽은 경우만
+  만료(기본 120초)를 기다리지 않는다. 호출 프로세스가 통째로 죽은 경우만
   리스 만료까지 기다렸다가 재개한다.
 - 행 잠금(FOR UPDATE)을 쓰지 않는 이유: 기안 호출 기록(`external_calls` insert)
   이 다른 커넥션에서 `purchase_orders` FK의 FOR KEY SHARE를 요구해 데드락된다.
@@ -183,8 +195,10 @@
   stateSecret: "…",                       // 서버 비밀키(.env, 커밋 금지)
   formIds: { order: "…", pi_seal: "…", advance: "…" }, // 고객 제공 양식 ID
   stateTtlMs: 24 * 60 * 60_000,           // 기본 24h
-  draftLeaseMs: 60_000                    // 진행 중 호출 리스 — 기안 HTTP
-                                        // 최대 시간(fetchTimeout×재시도)보다 길게
+  draftLeaseMs: 120_000,                  // 진행 중 호출 리스 — 기안 HTTP 최대
+                                        // 시간(fetchTimeout×재시도+Retry-After
+                                        // +첨부 읽기)보다 길게
+  storageTimeoutMs: 30_000,               // 첨부 읽기 상한
 }
 ```
 

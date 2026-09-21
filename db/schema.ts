@@ -280,6 +280,12 @@ export const approvalAttempts = pgTable(
      *  재개하지 않고 완료를 기다린다(멱등키 미지원 서버의 이중 기안 방지).
      *  호출 실패·완료 시 해제(NULL), 크래시 시 만료까지 대기 후 재개 */
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    /** 리스 소유자 토큰 — 리스 만료 후 다른 호출이 시도를 인계받으면 새 토큰을
+     *  쓴다. 늦게 실패한 이전 호출이 인계된 리스를 해제·오염시키지 않게 한다 */
+    leaseToken: text("lease_token"),
+    /** 마지막 기안 호출의 오류 — 결과 불명 실패를 대기자에게 전파해 자동
+     *  재전송을 막는다(비멱등 POST는 재시도 주체가 사람이어야 한다) */
+    lastError: text("last_error"),
     status: text("status", { enum: APPROVAL_ATTEMPT_STATUSES }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()

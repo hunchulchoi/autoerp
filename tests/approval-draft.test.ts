@@ -575,38 +575,25 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(atts).toHaveLength(1); // 새 행 없이 같은 시도를 완료했다
   });
 
-  it("내 호출이 실패해도 형제 호출이 기안을 완료했으면 그 결과로 수렴한다", async () => {
+  it("진행 중 호출이 성공하면 대기자는 그 결과로 수렴한다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
     await attachPdf(o.id);
-    let n = 0;
     const calls: FetchCall[] = [];
     const hiworks = makeHiworks(async () => {
-      n++;
-      if (n === 1) {
-        return new Response(JSON.stringify({ error: "boom" }), {
-          status: 500,
-          headers: { "content-type": "application/json" },
-        });
-      }
       await new Promise((r) => setTimeout(r, 80));
       return okHandler();
     }, calls);
-    const [r1, r2] = await Promise.allSettled([
+    const [r1, r2] = await Promise.all([
       draftApproval(db, storage, hiworks, o.id, "order", opts),
       draftApproval(db, storage, hiworks, o.id, "order", opts),
     ]);
-    // 적어도 하나는 성공 — 둘 다 성공하면 같은 문서로 수렴
-    const ok = [r1, r2].find((r) => r.status === "fulfilled");
-    expect(ok).toBeTruthy();
-    if (r1.status === "fulfilled" && r2.status === "fulfilled") {
-      expect(r1.value.approvalId).toBe(r2.value.approvalId);
-    }
+    expect(r1.approvalId).toBe(r2.approvalId);
+    expect(calls).toHaveLength(1); // 대기자는 재전송하지 않고 수렴
     const [order] = await db
       .select()
       .from(schema.purchaseOrders)
       .where(eq(schema.purchaseOrders.id, o.id));
-    // 늦은 실패가 성공 건을 덮지 않는다
     expect(order.status).toBe("APPROVAL_DRAFTED");
     expect(order.failedStep).toBeNull();
     const atts = await db
@@ -614,6 +601,215 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       .from(schema.approvalAttempts)
       .where(eq(schema.approvalAttempts.orderId, o.id));
     expect(atts).toHaveLength(1);
+  });
+
+  it("진행 중 호출이 실패하면 대기자도 같은 실패를 받는다 — 자동 재전송 없음", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(async () => {
+      await new Promise((r) => setTimeout(r, 200));
+      return new Response(JSON.stringify({ error: "boom" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    }, calls);
+    const [r1, r2] = await Promise.allSettled([
+      draftApproval(db, storage, hiworks, o.id, "order", opts),
+      draftApproval(db, storage, hiworks, o.id, "order", opts),
+    ]);
+    // 결과 불명(5xx) 실패는 대기자에게도 전파 — 비멱등 POST를 자동 재전송하지
+    // 않는다. 재시도는 새로운 명시적 호출이다
+    expect(r1.status).toBe("rejected");
+    expect(r2.status).toBe("rejected");
+    expect(calls).toHaveLength(1);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBe("APPROVAL_DRAFT");
+    const [att] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(att.lastError).toBeTruthy();
+    // 실패 표시 감사는 한 번만 — 실패 전파로 함께 들어온 대기자가 중복 기록 안 함
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(
+      audits.filter((a) => a.action === "approval.draft_failed"),
+    ).toHaveLength(1);
+    // 명시적 재시도는 같은 멱등키·같은 시도 행으로 재개된다
+    const calls2: FetchCall[] = [];
+    const okHiworks = makeHiworks(okHandler, calls2);
+    const res = await draftApproval(db, storage, okHiworks, o.id, "order", opts);
+    expect(res.attemptId).toBe(att.id);
+    expect(
+      JSON.parse(String(calls2[0].init?.body)).idempotency_key,
+    ).toBe(`approval-draft-${o.id}-order-${att.attemptNo}`);
+  });
+
+  it("첨부 읽기가 타임아웃하면 실패 단계를 기록하고 다음 호출이 재개한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const hanging = {
+      put: storage.put.bind(storage),
+      // 저장소가 응답하지 않는 상황 — 리스 안에 무제한 대기를 두지 않는다
+      get: () => new Promise<Buffer>(() => {}),
+    };
+    await expect(
+      draftApproval(db, hanging, hiworks, o.id, "order", {
+        ...opts,
+        storageTimeoutMs: 50,
+      }),
+    ).rejects.toThrow("storage.get timeout");
+    expect(calls).toHaveLength(0); // 첨부 실패 시 POST하지 않는다
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBe("APPROVAL_DRAFT");
+    const [att] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(att.lastError).toContain("storage.get timeout");
+    expect(att.leaseExpiresAt).toBeNull(); // 리스 해제 — 재개 가능
+    // 다음 명시적 호출은 같은 시도 행으로 재개
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    expect(res.attemptId).toBe(att.id);
+  });
+
+  it("리스 만료 후 형제가 인계하면 늦은 응답은 고아로 기록되고 형제 결과로 수렴한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    let n = 0;
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(async () => {
+      const seq = ++n; // 지연 전에 고정 — 늦은 응답이 증가한 n을 읽지 않게
+      if (seq === 1) {
+        // 첫 호출은 리스(200ms)보다 오래 걸린다 — 형제가 만료 후 인계한다
+        await new Promise((r) => setTimeout(r, 900));
+      }
+      return new Response(
+        JSON.stringify({
+          approval_key: "KEY-X",
+          approval_id: `AID-SEQ-${seq}`,
+          login_url: "http://mock.test/popup",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }, calls);
+    const leaseOpts = { ...opts, draftLeaseMs: 200 };
+    const [r1, r2] = await Promise.allSettled([
+      draftApproval(db, storage, hiworks, o.id, "order", leaseOpts),
+      draftApproval(db, storage, hiworks, o.id, "order", leaseOpts),
+    ]);
+    expect(r1.status).toBe("fulfilled");
+    expect(r2.status).toBe("fulfilled");
+    if (r1.status !== "fulfilled" || r2.status !== "fulfilled") return;
+    // 두 호출 모두 같은 채택 문서로 수렴 — 다른 응답은 고아로만 남는다
+    expect(r1.value.approvalId).toBe(r2.value.approvalId);
+    expect(calls).toHaveLength(2); // 리스 만료 인계 — POST는 두 번 나갔다
+    const [att] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(att.approvalId).toBe(r1.value.approvalId);
+    // 채택되지 않은 원격 문서는 고아 감사로 추적된다
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const orphan = audits.find((a) => a.action === "approval.draft_orphan");
+    expect(orphan).toBeTruthy();
+    const orphanId = (orphan?.detail as { approvalId?: string })?.approvalId;
+    expect(orphanId).toBeTruthy();
+    expect(orphanId).not.toBe(r1.value.approvalId);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("APPROVAL_DRAFTED");
+    expect(order.failedStep).toBeNull();
+  });
+
+  it("finalize 전에 주문 상태가 바뀌면 전이만 건너뛰고 문서 연결·감사는 남는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(async () => {
+      // 기안 호출 도중 다른 흐름이 주문을 취소했다고 가정 — 연결은 남고
+      // 허용 상태 밖 전이만 건너뛴다
+      await db
+        .update(schema.purchaseOrders)
+        .set({ status: "CANCELED" })
+        .where(eq(schema.purchaseOrders.id, o.id));
+      return okHandler();
+    }, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    const [att] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(att.approvalId).toBe(res.approvalId); // 원격 연결 보존
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("CANCELED"); // 되돌리지 않는다
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const drafted = audits.find((a) => a.action === "approval.drafted");
+    expect((drafted?.detail as { statusSkipped?: boolean })?.statusSkipped).toBe(
+      true,
+    );
+  });
+
+  it("상태 전이·감사 트랜잭션이 실패해도 원격 연결(③a)은 남는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const hiworks = makeHiworks(okHandler);
+    // 존재하지 않는 actor — 감사 insert의 FK 위반으로 finalize tx가 실패한다.
+    // 시도 행의 approvalId 연결은 이미 독립 커밋됐으므로 남아야 한다
+    const res = await draftApproval(
+      db,
+      storage,
+      hiworks,
+      o.id,
+      "order",
+      opts,
+      randomUUID(),
+    );
+    expect(res.approvalId).toMatch(/^AID-/);
+    const [att] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(att.approvalId).toBe(res.approvalId);
+    // 전이는 롤백됐지만 다음 호출이 재사용 경로에서 복구한다
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("PDF_READY");
+    await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    const [after] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(after.status).toBe("APPROVAL_DRAFTED");
   });
 
   it("pi_seal: PI_RECEIVED → SEAL_DRAFTED", async () => {

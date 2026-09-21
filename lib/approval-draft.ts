@@ -9,10 +9,11 @@
  *   검증은 verifyApprovalState — 콜백 수신 처리는 #12에서 이 값을 쓴다.
  * - 실패 시 failedStep(APPROVAL_DRAFT·SEAL_DRAFT·ADVANCE_DRAFT)을 보존하고
  *   재실행은 그 단계부터 — 선커밋된 시도 행을 같은 멱등키·state로 재개한다.
- * - 동시 호출은 (주문, 문서종류) advisory 잠금으로 직렬화 — 패자는 승자의
- *   기안을 그대로 돌려받아 하이웍스 문서가 이중 생성되지 않는다.
+ * - 동시 호출은 (주문, 문서종류) advisory 잠금 + 시도 행 리스로 수렴한다 —
+ *   패자는 승자의 기안을 그대로 돌려받아 하이웍스 문서가 이중 생성되지
+ *   않는다. 리스 소유권은 leaseToken으로 확인한다.
  */
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "crypto";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import type { ApprovalDocType } from "../db/schema";
@@ -353,11 +354,13 @@ export interface ApprovalDraftOptions {
   /** state 만료 시각 — 기본 24시간 */
   stateTtlMs?: number;
   /**
-   * 진행 중인 기안 호출의 리스(ms) — 기안 HTTP 최대 시간(fetchTimeout×
-   * 재시도 횟수)보다 길어야 한다. 기본 60초. 이 시간 동안 다른 호출은
-   * 같은 시도를 재개하지 않고 완료를 기다린다
+   * 진행 중인 기안 호출의 리스(ms) — 기안 최대 시간(fetchTimeout×재시도+
+   * Retry-After 대기+첨부 읽기)보다 길어야 한다. 기본 120초. 이 시간 동안
+   * 다른 호출은 같은 시도를 재개하지 않고 완료를 기다린다
    */
   draftLeaseMs?: number;
+  /** 첨부 파일 읽기 상한(ms) — 리스 안에 무제한 대기를 넣지 않는다. 기본 30초 */
+  storageTimeoutMs?: number;
 }
 
 export interface DraftApprovalResult {
@@ -413,7 +416,7 @@ export async function draftApproval(
   const minExpiry = () => Date.now() + bufferMs;
   // 진행 중 호출의 리스 — 기안 HTTP 최대 시간(fetchTimeout×재시도)보다 길게.
   // 형제가 죽었을 때만 만료까지 기다렸다가 재개한다
-  const leaseMs = opts.draftLeaseMs ?? 60_000;
+  const leaseMs = opts.draftLeaseMs ?? 120_000;
   const latestAttempt = (q: DbLike) =>
     q
       .select()
@@ -437,10 +440,23 @@ export async function draftApproval(
     popupUrl: a.popupUrl,
     reused,
   });
+  /** 외부 저장소 읽기 상한 — 리스가 커버하는 작업에 무제한 대기를 넣지 않는다 */
+  const withTimeout = <T>(p: Promise<T>, ms: number, label: string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout>;
+    return Promise.race([
+      p.finally(() => clearTimeout(timer)),
+      new Promise<never>((_, rej) => {
+        timer = setTimeout(() => rej(new Error(`${label} timeout`)), ms);
+      }),
+    ]);
+  };
+
   /**
    * 리스가 유효한 형제 호출이 끝날 때까지 폴링한다 — 완료되면 그 기안을
    * 돌려주고, 형제가 죽어 리스가 만료되면(또는 행이 교체되면) undefined로
-   * 돌아가 재-claim하게 한다.
+   * 돌아가 재-claim하게 한다. 형제 호출이 실패로 끝났으면(last_error) 같은
+   * 오류를 던진다 — 원격 문서 생성 여부가 불명한 비멱등 POST를 대기자가
+   * 자동 재전송하지 않는다.
    */
   const waitSibling = async (
     attemptId: string,
@@ -450,15 +466,23 @@ export async function draftApproval(
       await new Promise((r) => setTimeout(r, INFLIGHT_POLL_MS));
       const cur = await latestAttempt(db);
       if (!cur || cur.id !== attemptId) return undefined; // 행 교체 → 재-claim
-      if (cur.approvalId && cur.popupUrl) return cur as ReusableAttempt;
+      if (cur.approvalId && cur.popupUrl) {
+        // 만료·종결된 문서는 성공으로 돌려주지 않는다 — 재-claim이 재기안한다
+        if (isReusableAttempt(cur, minExpiry()) || isSubmittedAttempt(cur)) {
+          return cur;
+        }
+        return undefined;
+      }
+      if (cur.lastError) throw new Error(cur.lastError); // 형제 실패 전파
       if (!isInflightAttempt(cur)) return undefined; // 리스 만료·해제 → 재-claim
     }
     return undefined;
   };
 
   let pastChecks = false;
-  // catch가 내 시도와 진행 중인 형제 시도를 구별하는 데 쓴다
+  // catch가 내 시도·내 리스와 진행 중인 형제 시도를 구별하는 데 쓴다
   let claimAttemptId: string | undefined;
+  let claimLeaseToken: string | undefined;
   try {
     for (;;) {
       // ① claim — 시도 행을 외부 호출 전에 커밋한다(재개 가능 단위).
@@ -488,6 +512,19 @@ export async function draftApproval(
               .update(schema.purchaseOrders)
               .set({ failedStep: null, lastError: null, updatedAt: new Date() })
               .where(eq(schema.purchaseOrders.id, orderId));
+          }
+          // finalize 전이가 실패해 allowedFrom에 머문 건은 여기서 복구한다
+          // (이미 진행된 상태는 가드가 막는다)
+          if (def.allowedFrom.includes(order.status)) {
+            await tx
+              .update(schema.purchaseOrders)
+              .set({ status: def.target, updatedAt: new Date() })
+              .where(
+                and(
+                  eq(schema.purchaseOrders.id, orderId),
+                  inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
+                ),
+              );
           }
           return { kind: "reused" as const, attempt: latest };
         }
@@ -572,11 +609,19 @@ export async function draftApproval(
         const attemptNo = resumable?.attemptNo ?? (latest?.attemptNo ?? 0) + 1;
         const idemKey = `approval-draft-${orderId}-${docType}-${attemptNo}`;
         const leaseUntil = new Date(Date.now() + leaseMs);
+        // 리스 소유자 토큰 — 리스 만료 후 다른 호출이 이 시도를 인계받으면 토큰이
+        // 바뀐다. 늦게 실패한 이전 호출이 인계된 리스를 해제하지 못하게 한다
+        const leaseToken = randomUUID();
         const attempt = resumable
           ? (
               await tx
                 .update(schema.approvalAttempts)
-                .set({ leaseExpiresAt: leaseUntil, updatedAt: new Date() })
+                .set({
+                  leaseExpiresAt: leaseUntil,
+                  leaseToken,
+                  lastError: null,
+                  updatedAt: new Date(),
+                })
                 .where(eq(schema.approvalAttempts.id, resumable.id))
                 .returning()
             )[0]
@@ -593,6 +638,7 @@ export async function draftApproval(
                     .digest("hex"),
                   stateExpiresAt: new Date(Date.now() + ttlMs),
                   leaseExpiresAt: leaseUntil,
+                  leaseToken,
                   status: "drafted",
                 })
                 .returning()
@@ -609,6 +655,7 @@ export async function draftApproval(
         return {
           kind: "draft" as const,
           attempt,
+          leaseToken,
           state,
           idemKey,
           doc,
@@ -625,12 +672,18 @@ export async function draftApproval(
         continue; // 형제가 죽거나 행이 교체됨 — 재-claim
       }
       claimAttemptId = claim.attempt.id;
+      claimLeaseToken = claim.leaseToken;
 
       // ② 외부 호출 — 트랜잭션·잠금·DB 커넥션 없음. 호출 기록(external_calls)
       //    이 다른 커넥션을 써도 풀을 두고 상호 대기하지 않는다.
       const files: HiworksFile[] = [];
       if (claim.fileRow) {
-        const buf = await storage.get(claim.fileRow.s3Key);
+        // 리스 안에 무제한 대기를 넣지 않는다 — 읽기도 상한을 둔다
+        const buf = await withTimeout(
+          storage.get(claim.fileRow.s3Key),
+          opts.storageTimeoutMs ?? 30_000,
+          "storage.get",
+        );
         files.push({
           name: claim.fileRow.fileName,
           contentType: claim.fileRow.fileName.toLowerCase().endsWith(".pdf")
@@ -658,15 +711,12 @@ export async function draftApproval(
         },
       );
 
-      // ③ finalize — 결과 기록·상태 전이. claim~finalize 사이에 다른 호출이
-      //    같은 시도를 완료했거나 새 시도를 만들었을 수 있으니 최신 행을 다시
-      //    확인한다. 원격 결과의 연결 기록은 어떤 경우에도 커밋으로 남긴다 —
-      //    만들어진 문서의 ID를 잃으면 고아를 추적할 방법이 없어진다.
-      const fin = await db.transaction(async (tx) => {
+      // ③a 연결 기록 — 독립 커밋. 후속 전이·감사가 실패해도 만들어진 원격
+      //    문서의 ID를 잃지 않는다(고아 추적 불가 방지). 형제가 같은 행을 먼저
+      //    채웠으면 그 값을 유지한다 (같은 멱등키·state로 보냈으므로 어떤
+      //    응답이든 유효). 리스도 함께 해제한다.
+      const linked = await db.transaction(async (tx) => {
         await tx.execute(lockSql);
-        // 원격 응답을 우리 시도 행에 연결 — 형제 호출이 같은 행을 먼저 채웠으면
-        // 그 값을 유지한다 (둘 다 같은 멱등키·state로 보냈으므로 어떤 응답이든
-        // 유효). 리스도 함께 해제한다.
         const wrote = await tx
           .update(schema.approvalAttempts)
           .set({
@@ -674,6 +724,7 @@ export async function draftApproval(
             approvalKey: res.approvalKey,
             popupUrl: res.popupUrl,
             leaseExpiresAt: null,
+            leaseToken: null,
             updatedAt: new Date(),
           })
           .where(
@@ -683,6 +734,13 @@ export async function draftApproval(
             ),
           )
           .returning({ id: schema.approvalAttempts.id });
+        return wrote.length > 0;
+      });
+
+      // ③b 수렴·전이 — claim~finalize 사이에 다른 호출이 같은 시도를
+      //    완료했거나 새 시도를 만들었을 수 있으니 최신 행을 다시 확인한다.
+      const fin = await db.transaction(async (tx) => {
+        await tx.execute(lockSql);
         const orphanAudit = () =>
           recordAudit(tx as DbLike, {
             orderId,
@@ -703,11 +761,14 @@ export async function draftApproval(
         if (latest.id !== claim.attempt.id) {
           // 더 새로운 시도가 생겼다 — 우리 문서는 원격에만 남는 고아
           if (latest.approvalId !== res.approvalId) await orphanAudit();
-          if (latest.approvalId && latest.popupUrl) {
+          if (
+            isReusableAttempt(latest, minExpiry()) ||
+            isSubmittedAttempt(latest)
+          ) {
             // 형제의 최신 기안으로 수렴
             return {
               kind: "result" as const,
-              result: toResult(latest as ReusableAttempt, true),
+              result: toResult(latest, true),
             };
           }
           if (latest.status === "drafted" && !latest.approvalId) {
@@ -717,14 +778,21 @@ export async function draftApproval(
           return { kind: "stale" as const };
         }
 
-        if (!wrote.length) {
+        if (!linked) {
           // 형제 호출이 같은 행을 먼저 완료 — 상태 전이·감사는 형제 몫.
-          // 우리 응답이 다른 문서면(멱등키 미지원 서버) 고아로 기록
-          if (latest.approvalId !== res.approvalId) await orphanAudit();
-          return {
-            kind: "result" as const,
-            result: toResult(latest as ReusableAttempt, true),
-          };
+          // 우리 응답이 다른 문서면(멱등키 미지원 서버) 고아로 기록.
+          // 형제가 채운 문서가 만료·종결됐으면 성공으로 돌려주지 않는다
+          if (
+            isReusableAttempt(latest, minExpiry()) ||
+            isSubmittedAttempt(latest)
+          ) {
+            if (latest.approvalId !== res.approvalId) await orphanAudit();
+            return {
+              kind: "result" as const,
+              result: toResult(latest, true),
+            };
+          }
+          return { kind: "stale" as const };
         }
         // 우리가 완성자 — state가 만료됐거나 문서가 종결 상태로 바뀐 시도는
         // 연결만 보존하고 재기안이 필요하다고 돌려준다
@@ -817,24 +885,44 @@ export async function draftApproval(
         if (isLiveAttempt(latest)) {
           return latest;
         }
-        // 진행 중인 형제 시도(내 것이 아닌 pending+리스 유효)가 있으면
+        // 다른 호출이 소유한 진행 중 시도(리스 유효 + 다른 토큰)가 있으면
         // 실패 표시는 형제 호출의 책임이다 — 여기서 찍으면 형제 성공과
-        // 경쟁하고, 형제가 실패하면 형제의 catch가 단다
-        if (isInflightAttempt(latest) && latest.id !== claimAttemptId) {
+        // 경쟁하고, 형제가 실패하면 형제의 catch가 단다. 리스가 만료된 뒤
+        // 인계된 시도도 토큰으로 구별해 건드리지 않는다.
+        if (
+          isInflightAttempt(latest) &&
+          latest.leaseToken !== claimLeaseToken
+        ) {
           return undefined;
         }
-        // 내 시도의 리스를 해제해 즉시 재시도가 가능하게 한다
+        // 내 시도에 오류를 남기고 리스를 해제한다 — 기다리던 형제는
+        // lastError로 같은 실패를 받아 자동 재전송하지 않고, 다음 명시적
+        // 호출이 같은 멱등키로 재개한다. 토큰 조건으로 인계된 리스는 건드리지
+        // 않는다.
         if (claimAttemptId) {
           await tx
             .update(schema.approvalAttempts)
-            .set({ leaseExpiresAt: null })
+            .set({
+              leaseExpiresAt: null,
+              leaseToken: null,
+              lastError: message.slice(0, 500),
+            })
             .where(
               and(
                 eq(schema.approvalAttempts.id, claimAttemptId),
                 isNull(schema.approvalAttempts.approvalId),
+                eq(schema.approvalAttempts.leaseToken, claimLeaseToken ?? ""),
               ),
             );
         }
+        // 같은 단계로 이미 표시돼 있으면 감사는 중복하지 않는다
+        // (대기자에게 실패가 전파돼 함께 catch로 들어오는 경로)
+        const [ord] = await tx
+          .select({ failedStep: schema.purchaseOrders.failedStep })
+          .from(schema.purchaseOrders)
+          .where(eq(schema.purchaseOrders.id, orderId))
+          .limit(1);
+        const alreadyMarked = ord?.failedStep === def.step;
         const marked = await tx
           .update(schema.purchaseOrders)
           .set({
@@ -850,7 +938,7 @@ export async function draftApproval(
             ),
           )
           .returning({ id: schema.purchaseOrders.id });
-        if (marked.length > 0) {
+        if (marked.length > 0 && !alreadyMarked) {
           await recordAudit(tx, {
             orderId,
             actorId,
