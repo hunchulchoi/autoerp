@@ -13,7 +13,7 @@
  */
 import { schema, type Db } from "../db";
 import { randomUUID } from "crypto";
-import { runExternalCall } from "./external-call";
+import { runExternalCall, summarize } from "./external-call";
 import { ExternalHttpError, type RetryOptions } from "./retry";
 
 export class SessionExpiredError extends ExternalHttpError {
@@ -46,13 +46,17 @@ interface CallMeta {
   correlationId: string;
   idempotencyKey?: string;
   orderId?: string;
+  /** 성공 응답에서 slipNo 등 외부 식별자를 뽑아 external_id에 기록 */
+  extractExternalId?: (res: Record<string, unknown>) => string | null | undefined;
 }
 
 export class EcountAdapter {
   private session?: { id: string; expiresAt: number };
   private loginPromise?: Promise<string>;
+  private zoneCache?: string;
   private readonly fetchImpl: typeof fetch;
   private readonly sessionTtlMs: number;
+  private readonly baseUrl: string;
 
   constructor(
     private cfg: EcountConfig,
@@ -60,6 +64,8 @@ export class EcountAdapter {
   ) {
     this.fetchImpl = cfg.fetchImpl ?? fetch;
     this.sessionTtlMs = cfg.sessionTtlMs ?? 30 * 60_000;
+    this.baseUrl = cfg.baseUrl.replace(/\/+$/, "");
+    this.zoneCache = cfg.zone;
   }
 
   /** zone 조회 + 로그인으로 세션 확보. TTL 안에서는 캐시된 세션을 돌려준다 */
@@ -78,13 +84,14 @@ export class EcountAdapter {
   private async doLogin(): Promise<string> {
     const correlationId = `ecount-auth-${randomUUID()}`;
     const zone =
-      this.cfg.zone ??
+      this.zoneCache ??
       (await runExternalCall(
         this.db,
         { provider: "ecount", operation: "auth.zone", correlationId },
         async () => {
           const res = await this.rawFetch("/auth/zone", {
             method: "POST",
+            isAuth: true,
             body: { COM_CODE: this.cfg.companyId },
           });
           const zone = (res.Data as { ZONE?: string } | undefined)?.ZONE;
@@ -94,6 +101,7 @@ export class EcountAdapter {
         },
         this.cfg.retry,
       ));
+    this.zoneCache = zone; // 회사 zone은 불변 — 재로그인마다 재조회하지 않는다
 
     const id = await runExternalCall(
       this.db,
@@ -111,6 +119,7 @@ export class EcountAdapter {
       async () => {
         const body = await this.rawFetch("/auth/login", {
           method: "POST",
+          isAuth: true,
           body: {
             COM_CODE: this.cfg.companyId,
             USER_ID: this.cfg.userId,
@@ -157,7 +166,15 @@ export class EcountAdapter {
       // 새 세션을 늦게 도착한 만료 응답이 지우지 않게 한다
       if (this.session?.id === e.sessionId) this.session = undefined;
       await this.login();
-      return this.callOnce(method, path, meta, body);
+      try {
+        return await this.callOnce(method, path, meta, body);
+      } catch (e2) {
+        // 재시도도 만료로 실패하면 거부당한 세션을 캐시에서 지운다
+        if (e2 instanceof SessionExpiredError && this.session?.id === e2.sessionId) {
+          this.session = undefined;
+        }
+        throw e2;
+      }
     }
   }
 
@@ -178,7 +195,12 @@ export class EcountAdapter {
         correlationId: meta.correlationId,
         idempotencyKey: meta.idempotencyKey,
         orderId: meta.orderId ?? null,
-        requestSummary: { method, path },
+        requestSummary: {
+          method,
+          path,
+          body: body === undefined ? undefined : (summarize(body) as Record<string, unknown>),
+        },
+        extractExternalId: meta.extractExternalId,
       },
       () => this.rawFetch(url, { method, body, sessionId }),
       this.cfg.retry,
@@ -188,27 +210,27 @@ export class EcountAdapter {
   /** 단순 fetch + 오류 정규화 (HTTP 오류·세션 만료·Retry-After 파싱) */
   private async rawFetch(
     path: string,
-    init: { method: string; body?: unknown; sessionId?: string },
+    init: { method: string; body?: unknown; sessionId?: string; isAuth?: boolean },
   ): Promise<Record<string, unknown>> {
-    const isAuth = path.startsWith("/auth/");
-    const res = await this.fetchImpl(`${this.cfg.baseUrl}${path}`, {
+    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method: init.method,
       headers: init.body !== undefined ? { "content-type": "application/json" } : {},
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
     });
     if (res.status === 401) {
       // auth 경로의 401은 자격증명 오류 — 세션 만료와 구분해 즉시 중단
-      throw isAuth
+      throw init.isAuth
         ? new ExternalHttpError(401, undefined, `ecount auth failed: ${path}`)
         : new SessionExpiredError(undefined, init.sessionId);
     }
     if (!res.ok) {
       // 오류 메시지에 세션 등 쿼리를 넣지 않는다 — external_calls에 평문으로 남으므로
       const safePath = path.split("?")[0];
+      const detail = summarize(await res.text().catch(() => ""));
       throw new ExternalHttpError(
         res.status,
         parseRetryAfter(res.headers.get("retry-after")),
-        `ecount ${init.method} ${safePath} → ${res.status}`,
+        `ecount ${init.method} ${safePath} → ${res.status} ${detail}`,
       );
     }
     let body: Record<string, unknown>;
@@ -219,7 +241,7 @@ export class EcountAdapter {
       // JSON 파싱 실패는 timeout으로 오분류되지 않게 502로 정규화 (재시도 무의미)
       throw new ExternalHttpError(502, undefined, "invalid json response", true);
     }
-    if (!isAuth && isSessionExpiredBody(body)) {
+    if (!init.isAuth && isSessionExpiredBody(body)) {
       throw new SessionExpiredError(undefined, init.sessionId);
     }
     return body;
@@ -227,18 +249,20 @@ export class EcountAdapter {
 }
 
 function isSessionExpiredBody(body: Record<string, unknown>): boolean {
-  const err = body.error;
+  const err = body.error ?? body.Error;
   if (typeof err === "string") return /session.?expired/i.test(err);
   if (err && typeof err === "object") {
-    const code = (err as Record<string, unknown>).code;
+    const code =
+      (err as Record<string, unknown>).code ??
+      (err as Record<string, unknown>).Code;
     return typeof code === "string" && /session.?expired/i.test(code);
   }
   return false;
 }
 
 /** Retry-After: 초 단위 숫자 또는 HTTP-date */
-function parseRetryAfter(v: string | null): number | undefined {
-  if (!v) return undefined;
+export function parseRetryAfter(v: string | null): number | undefined {
+  if (!v?.trim()) return undefined;
   const secs = Number(v);
   if (Number.isFinite(secs)) return secs * 1000;
   const date = Date.parse(v);
