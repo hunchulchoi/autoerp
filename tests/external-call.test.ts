@@ -293,6 +293,41 @@ describe("runExternalCall (mock)", () => {
     expect(s.error).not.toContain("SENTINEL_NL");
     expect(s.error).not.toContain("SENTINEL_OPP");
   });
+
+  it("url·uri를 포함하는 키의 값도 Bearer·key=value 비밀을 스크럽한다", async () => {
+    const { db, rows } = fakeDb();
+    await runExternalCall(
+      db as never,
+      meta,
+      async () => ({
+        // uri를 포함하는 키 — 문자열 스크럽을 건너뛰면 값 안의 비밀이 새나간다
+        securityMessage: "Bearer SENTINEL_TOK password=SENTINEL_PW",
+        redirectUri: "https://app.test/cb?state=SENTINEL_STATE",
+      }),
+      { sleep },
+    );
+    const s = rows[0].responseSummary as Record<string, unknown>;
+    expect(String(s.securityMessage)).not.toContain("SENTINEL_TOK");
+    expect(String(s.securityMessage)).not.toContain("SENTINEL_PW");
+    expect(s.redirectUri).toBe("https://app.test/cb");
+  });
+
+  it("하이픈 키(api-key·x-api-key)도 마스킹한다", async () => {
+    const { db, rows } = fakeDb();
+    await runExternalCall(
+      db as never,
+      meta,
+      async () => ({
+        "api-key": "SENTINEL_KEY",
+        "x-api-key": "SENTINEL_XKEY",
+      }),
+      { sleep },
+    );
+    const s = rows[0].responseSummary as Record<string, unknown>;
+    expect(s["api-key"]).toBe("***");
+    expect(s["x-api-key"]).toBe("***");
+    expect(String(rows[0].responseSummary)).not.toContain("SENTINEL_KEY");
+  });
 });
 
 describe.skipIf(!hasDb)("runExternalCall (실DB)", () => {

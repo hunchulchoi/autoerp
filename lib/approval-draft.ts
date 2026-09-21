@@ -246,7 +246,40 @@ type AttemptRow = typeof schema.approvalAttempts.$inferSelect;
 interface DraftRequestSnapshot {
   subject: string;
   contents: string;
+  formId: string;
+  callbackUrl: string;
   file?: { s3Key: string; fileName: string } | null;
+}
+
+/** 저장된 스냅샷이 재개에 필요한 요청 전체를 담고 있는지 확인한다 —
+ *  형식이 다른 옛 스냅샷(필드 누락)은 재개하면 같은 멱등키에 다른 요청이
+ *  나가므로 인정하지 않는다 */
+function asRequestSnapshot(v: unknown): DraftRequestSnapshot | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const s = v as Record<string, unknown>;
+  if (
+    typeof s.subject !== "string" ||
+    typeof s.contents !== "string" ||
+    typeof s.formId !== "string" ||
+    typeof s.callbackUrl !== "string"
+  ) {
+    return undefined;
+  }
+  const f = s.file;
+  const file =
+    f && typeof f === "object"
+      ? (f as { s3Key?: unknown; fileName?: unknown })
+      : null;
+  return {
+    subject: s.subject,
+    contents: s.contents,
+    formId: s.formId,
+    callbackUrl: s.callbackUrl,
+    file:
+      file && typeof file.s3Key === "string" && typeof file.fileName === "string"
+        ? { s3Key: file.s3Key, fileName: file.fileName }
+        : null,
+  };
 }
 
 type ReusableAttempt = AttemptRow & {
@@ -720,13 +753,16 @@ export async function draftApproval(
         // 커밋됐지만 기안 결과가 안 붙은 시도(호출 중 크래시·롤백 잔여)는 같은
         // 멱등키·같은 state·같은 요청 본문으로 재개한다 — 서버가 문서를 이미
         // 만들었어도 콜백 state와 이 행이 일치한다. 만료(임박)한 pending
-        // 시도는 새 attempt로 넘긴다. 요청 스냅샷이 없는 시도(도입 전 행)도
-        // 재개하지 않는다 — 본문을 현재 데이터로 다시 만들면 같은 멱등키에
-        // 다른 본문이 나간다
-        const resumable =
-          isResumableAttempt(latest, minExpiry()) && latest.requestSnapshot
-            ? latest
-            : undefined;
+        // 시도는 새 attempt로 넘긴다. 요청 스냅샷이 없거나 형식이 다른
+        // 시도(도입 전 행·구형 스냅샷)도 재개하지 않는다 — 현재 데이터·설정을
+        // 옛 멱등키로 내면 같은 키에 다른 요청이 실린다
+        const resumableRow = isResumableAttempt(latest, minExpiry())
+          ? latest
+          : undefined;
+        const snap = resumableRow
+          ? asRequestSnapshot(resumableRow.requestSnapshot)
+          : undefined;
+        const resumable = snap ? resumableRow : undefined;
         // ㉠(실패 마커)만 커밋되고 ㉡(감사 부기)이 롤백된 잔여 시도 —
         // lastError를 지우고 재개하기 전에 유실된 실패 감사를 보충한다
         if (resumable?.lastError) {
@@ -769,14 +805,17 @@ export async function draftApproval(
         // 요청 본문·첨부 — 새 시도는 현재 데이터로 만들어 스냅샷에 보존하고,
         // 재개는 스냅샷을 그대로 쓴다(재개 사이의 데이터 수정이 같은
         // 멱등키의 본문을 바꾸지 않게). 파일 본문 읽기는 잠금 밖에서 한다
-        const snap = resumable?.requestSnapshot as
-          | DraftRequestSnapshot
-          | undefined;
         let doc: { subject: string; contents: string };
         let fileRow: { s3Key: string; fileName: string } | undefined;
+        // 양식·콜백도 요청의 일부 — 재개가 같은 멱등키에 다른 설정을 싣지
+        // 않게 스냅샷 값을 우선한다
+        let formId = opts.formIds[docType];
+        let callbackUrl = opts.callbackUrl;
         if (snap) {
           doc = { subject: snap.subject, contents: snap.contents };
           fileRow = snap.file ?? undefined;
+          formId = snap.formId;
+          callbackUrl = snap.callbackUrl;
         } else {
           const [factory] = await tx
             .select()
@@ -862,6 +901,8 @@ export async function draftApproval(
                   requestSnapshot: {
                     subject: doc.subject,
                     contents: doc.contents,
+                    formId,
+                    callbackUrl,
                     file: fileRow ?? null,
                   },
                   status: "drafted",
@@ -885,6 +926,8 @@ export async function draftApproval(
           idemKey,
           doc,
           fileRow,
+          formId,
+          callbackUrl,
           hadFailedStep: order.failedStep === def.step,
         };
       });
@@ -932,10 +975,10 @@ export async function draftApproval(
       }
       const res = await hiworks.draftDocument(
         {
-          formId: opts.formIds[docType],
+          formId: claim.formId,
           subject: claim.doc.subject,
           contents: claim.doc.contents,
-          callbackUrl: opts.callbackUrl,
+          callbackUrl: claim.callbackUrl,
           state: claim.state,
           files: files.length ? files : undefined,
         },
@@ -1162,7 +1205,12 @@ export async function draftApproval(
         await waitSibling(fin.attemptId);
         continue; // 형제 완료·실패·데드라인 — 재-claim이 수렴·복구를 판정
       }
-      // stale — 문서 연결은 커밋됐지만 이 시도로는 진행할 수 없다
+      // stale — 문서 연결은 커밋됐지만 이 시도로는 진행할 수 없다.
+      // 원격 문서가 이미 있으므로 실패 단계를 부기하지 않는다 — inflight
+      // 수렴과 같은 이유로 소유권 표시를 지우고 던진다
+      pastChecks = false;
+      claimAttemptId = undefined;
+      claimLeaseToken = undefined;
       throw new Error("기안 시도가 만료·교체됐다 — 재기안이 필요하다");
     }
   } catch (e) {
@@ -1204,6 +1252,17 @@ export async function draftApproval(
           (isInflightAttempt(latest) ||
             isRecentlyExpiredAttempt(latest, reclaimGraceMs)) &&
           latest.leaseToken !== claimLeaseToken
+        ) {
+          return undefined;
+        }
+        // 우리 시도가 더 새 시도로 교체됐거나 같은 행이 타인에게 인계됐으면
+        // 실패 표시는 최신 소유자의 책임 — 늦게 끝난 이전 호출의 오류가
+        // 인계받은 호출이 남긴 최신 결과(다른 오류 포함)를 덮지 않게 한다
+        if (
+          claimAttemptId &&
+          latest &&
+          (latest.id !== claimAttemptId ||
+            latest.leaseToken !== claimLeaseToken)
         ) {
           return undefined;
         }

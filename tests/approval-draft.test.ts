@@ -579,6 +579,8 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
         requestSnapshot: {
           subject: "발주 품의",
           contents: "snapshot-body",
+          formId: "FORM_ORDER",
+          callbackUrl: "http://app.test/api/approval/callback",
           file: {
             s3Key: `orders/${o.id}/po.pdf`,
             fileName: "po.pdf",
@@ -624,19 +626,25 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     await expect(
       draftApproval(db, storage, hiworks, o.id, "order", opts),
     ).rejects.toThrow();
-    // 재시도 사이에 발주 수량이 바뀐다 — 같은 멱등키로 다른 본문이 나가면
-    // 서버 중복 제거·③a "같은 본문" 전제가 깨진다
+    // 재시도 사이에 발주 수량과 호출 설정(양식·콜백)이 바뀐다 — 같은 멱등키로
+    // 다른 요청이 나가면 서버 중복 제거·③a "같은 본문" 전제가 깨진다
     await db
       .update(schema.orderLines)
       .set({ finalQty: 999, lineAmount: 4_995_000 })
       .where(eq(schema.orderLines.orderId, o.id));
-    await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    await draftApproval(db, storage, hiworks, o.id, "order", {
+      ...opts,
+      callbackUrl: "http://app.test/api/approval/callback-v2",
+      formIds: { ...opts.formIds, order: "FORM_ORDER_V2" },
+    });
     expect(calls).toHaveLength(2);
     const b0 = JSON.parse(String(calls[0].init?.body));
     const b1 = JSON.parse(String(calls[1].init?.body));
-    // 같은 시도의 재개 — 본문·state·멱등키·첨부가 모두 동일하다
+    // 같은 시도의 재개 — 본문·양식·콜백·state·멱등키·첨부가 모두 동일하다
     expect(b1.contents).toBe(b0.contents);
     expect(b1.subject).toBe(b0.subject);
+    expect(b1.form_id).toBe(b0.form_id);
+    expect(b1.callback_url).toBe(b0.callback_url);
     expect(b1.state).toBe(b0.state);
     expect(b1.idempotency_key).toBe(b0.idempotency_key);
     expect(b1.files).toEqual(b0.files);
@@ -645,6 +653,62 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       .from(schema.approvalAttempts)
       .where(eq(schema.approvalAttempts.orderId, o.id));
     expect(atts).toHaveLength(1); // 같은 행 재개
+  });
+
+  it("인계된 시도를 늦게 실패한 이전 소유자가 주문의 최신 오류를 덮지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    let n = 0;
+    const hiworks = makeHiworks(async () => {
+      const i = ++n;
+      if (i === 1) {
+        // 이전 소유자(A)의 호출 — 늦게 실패한다
+        await new Promise((r) => setTimeout(r, 500));
+        return new Response(JSON.stringify({ error: "err-A-late" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      // 인계한 호출(B)은 빨리 실패한다
+      return new Response(JSON.stringify({ error: "err-B" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    }, calls);
+    const leaseOpts = { ...opts, draftLeaseMs: 100, reclaimGraceMs: 50 };
+    const pending = draftApproval(
+      db,
+      storage,
+      hiworks,
+      o.id,
+      "order",
+      leaseOpts,
+    );
+    void pending.catch(() => {});
+    // 리스+유예(150ms)가 지난 뒤 들어온 새 호출이 같은 행을 인계한다
+    await new Promise((r) => setTimeout(r, 250));
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", leaseOpts),
+    ).rejects.toThrow("err-B");
+    await expect(pending).rejects.toThrow("err-A-late");
+    expect(calls).toHaveLength(2); // 인계 호출의 재전송 1회
+    const atts = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(atts).toHaveLength(1);
+    expect(atts[0].lastError).toContain("err-B");
+    // 시도 행과 주문의 실패 정보가 일치한다 — A의 늦은 실패가 B의 결과를 덮지
+    // 않는다
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBe("APPROVAL_DRAFT");
+    expect(order.lastError).toContain("err-B");
+    expect(order.lastError).not.toContain("err-A");
   });
 
   it("진행 중 호출이 성공하면 대기자는 그 결과로 수렴한다", async () => {
@@ -744,6 +808,8 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
         requestSnapshot: {
           subject: "발주 품의",
           contents: "snapshot-body",
+          formId: "FORM_ORDER",
+          callbackUrl: "http://app.test/api/approval/callback",
           file: { s3Key: `orders/${o.id}/po.pdf`, fileName: "po.pdf" },
         },
         status: "drafted",
@@ -811,6 +877,8 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
         requestSnapshot: {
           subject: "발주 품의",
           contents: "snapshot-body",
+          formId: "FORM_ORDER",
+          callbackUrl: "http://app.test/api/approval/callback",
           file: { s3Key: `orders/${o.id}/po.pdf`, fileName: "po.pdf" },
         },
         status: "drafted",
@@ -1166,6 +1234,8 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
         requestSnapshot: {
           subject: "발주 품의",
           contents: "snapshot-body",
+          formId: "FORM_ORDER",
+          callbackUrl: "http://app.test/api/approval/callback",
           file: {
             s3Key: `orders/${o.id}/po.pdf`,
             fileName: "po.pdf",
@@ -1795,6 +1865,16 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       .from(schema.approvalAttempts)
       .where(eq(schema.approvalAttempts.id, att.id));
     expect(after.approvalId).toBe("AID-ADOPTED"); // 채택 결과는 유지
+    // stale 종료는 원격 문서가 있는 상태 — HTTP가 성공·연결까지 갔으므로
+    // 실패 단계·실패 감사를 찍지 않는다
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBeNull();
+    expect(
+      audits.filter((a) => a.action === "approval.draft_failed"),
+    ).toHaveLength(0);
   });
 
   it("pi_seal·advance도 종결된 기안이 있으면 새 문서로 재기안한다", async () => {

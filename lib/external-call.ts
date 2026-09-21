@@ -105,11 +105,8 @@ function safeExtract<T>(
 }
 
 const SENSITIVE_WORD =
-  "token|secret|password|passwd|session|authorization|credential|api_?key|cert_?key|state|hmac|signature|base64|private_?key";
+  "token|secret|password|passwd|session|authorization|credential|api[_-]?key|cert[_-]?key|state|hmac|signature|base64|private[_-]?key";
 const SENSITIVE_KEY_RE = new RegExp(SENSITIVE_WORD, "i");
-// URL 형 값은 쿼리·프래그먼트를 잘라 기록한다 — 팝업/콜백 URL에 토큰이
-// 실릴 수 있어 원문을 남기지 않는다
-const URL_KEY_RE = /url|uri|link|href|redirect/i;
 const BEARER_RE = /Bearer\s+\S+/gi;
 // 평문에 섞인 URL — 쿼리·프래그먼트 제거
 const EMBEDDED_URL_RE = /https?:\/\/[^\s"'<>)\]}]+/gi;
@@ -166,9 +163,11 @@ export function summarize(out: unknown, depth = 0): unknown {
   for (const [k, v] of Object.entries(out).slice(0, MAX_KEYS)) {
     if (SENSITIVE_KEY_RE.test(k)) {
       result[k] = "***";
-    } else if (URL_KEY_RE.test(k) && typeof v === "string") {
-      result[k] = v.split(/[?#]/)[0];
     } else {
+      // URL 형 값을 포함한 모든 문자열은 공통 스크럽을 탄다 — 팝업·콜백
+      // URL의 쿼리 토큰은 EMBEDDED_URL_RE가 자르고, url|uri를 포함한
+      // 키(securityMessage 등)에 Bearer·key=value 비밀이 섞여 있어도
+      // 지워진다
       result[k] = summarize(v, depth + 1);
     }
   }
