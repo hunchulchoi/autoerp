@@ -98,7 +98,8 @@ export type FailedStep = (typeof FAILED_STEPS)[number];
 export const STEP_ALLOWED_STATUSES: Record<FailedStep, readonly OrderStatus[]> = {
   ERP_REGISTER: ["ERP_REGISTERING"],
   ERP_VERIFY: ["ERP_REGISTERING"],
-  PDF_GENERATE: ["ERP_VERIFIED"],
+  // PDF_READY 포함 — 파일 커밋 직전 크래시 건의 복구 재생성 중 실패를 기록할 수 있다
+  PDF_GENERATE: ["ERP_VERIFIED", "PDF_READY"],
   // 문서 취소·삭제 후 재기안 경로 포함
   APPROVAL_DRAFT: ["PDF_READY", "APPROVAL_DRAFTED"],
   // 상신 콜백은 기안 대기 상태에서, 승인·반려는 진행 상태에서 도착

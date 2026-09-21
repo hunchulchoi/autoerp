@@ -96,13 +96,21 @@ export function buildOrderPdfModel(
 }
 
 const MARGIN = 50;
-const ROW_H = 16;
-const TABLE_COL_WIDTHS = [80, 160, 50, 70, 80, 60];
+// 합계는 본문 폭(A4 595 - 좌우 50*2 = 495) 이하여야 한다
+const TABLE_COL_WIDTHS = [75, 160, 50, 70, 80, 60];
+const ROW_PAD = 8;
 
 /** 모델 → PDF 바이너리 (A4, 나눔고딕 임베드) */
-export function renderOrderPdf(model: OrderPdfModel): Promise<Buffer> {
+export function renderOrderPdf(
+  model: OrderPdfModel,
+  opts: { compress?: boolean } = {},
+): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ size: "A4", margin: MARGIN });
+    const doc = new PDFDocument({
+      size: "A4",
+      margin: MARGIN,
+      compress: opts.compress ?? true,
+    });
     const chunks: Buffer[] = [];
     doc.on("data", (c: Buffer) => chunks.push(c));
     doc.on("end", () => resolve(Buffer.concat(chunks)));
@@ -110,40 +118,38 @@ export function renderOrderPdf(model: OrderPdfModel): Promise<Buffer> {
     doc.font(FONT_PATH);
     const pageBottom = () => doc.page.maxY() - 20;
     const contentWidth = doc.page.width - MARGIN * 2;
-
-    // 열 폭을 넘는 문자는 말줄임 — lineBreak:false라 넘치면 표가 깨진다
-    const clip = (text: string, width: number) => {
-      if (doc.widthOfString(text) <= width - 4) return text;
-      let t = text;
-      while (t.length > 1 && doc.widthOfString(t + "…") > width - 4) {
-        t = t.slice(0, -1);
-      }
-      return t + "…";
+    const newPage = () => {
+      doc.addPage();
+      doc.y = doc.page.margins.top;
+      doc.x = MARGIN;
     };
 
+    // 행 높이 = 가장 큰 셀 높이 — 값을 자르지 않고 셀 안에서 줄바꿈한다
+    doc.fontSize(9);
+    const rowHeight = (cells: string[]) =>
+      Math.max(
+        ...cells.map(
+          (c, i) =>
+            doc.heightOfString(c || " ", { width: TABLE_COL_WIDTHS[i] }),
+        ),
+      ) + ROW_PAD;
+
     const drawRow = (cells: string[]) => {
-      // 페이지 경계에서 행이 쪼개지지 않게 행 전체 공간을 먼저 확보한다
-      if (doc.y + ROW_H > pageBottom()) {
-        doc.addPage();
-        doc.y = doc.page.margins.top;
-      }
       const y = doc.y;
       let x = MARGIN;
       doc.fontSize(9);
       cells.forEach((cell, i) => {
-        doc.text(clip(cell, TABLE_COL_WIDTHS[i]), x, y, {
-          width: TABLE_COL_WIDTHS[i],
-          lineBreak: false,
-        });
+        doc.text(cell, x, y, { width: TABLE_COL_WIDTHS[i] });
         x += TABLE_COL_WIDTHS[i];
       });
-      doc.y = y + ROW_H; // 명시적 행 높이 — 셀 내용과 무관하게 행간 유지
+      doc.y = y + rowHeight(cells); // 최대 셀 높이 기준 — 행 겹침 없음
       doc.x = MARGIN;
     };
+    const separator = () =>
+      doc.moveTo(MARGIN, doc.y).lineTo(MARGIN + contentWidth, doc.y).stroke();
 
     const section = (title: string) => {
-      if (doc.y + 30 > pageBottom()) doc.addPage();
-      doc.x = MARGIN;
+      if (doc.y + 30 > pageBottom()) newPage();
       doc.fontSize(11).text(title, MARGIN, doc.y, {
         width: contentWidth,
         underline: true,
@@ -166,19 +172,18 @@ export function renderOrderPdf(model: OrderPdfModel): Promise<Buffer> {
     }
     doc.moveDown();
 
-    // 품목표 6개 열 — 새 페이지마다 헤더 반복
+    // 품목표 6개 열 — 행 전체가 안 들어가면 새 페이지 + 헤더 반복
     section("■ 품목 내역");
     drawRow(model.tableColumns);
-    doc.moveTo(MARGIN, doc.y).lineTo(MARGIN + contentWidth, doc.y).stroke();
+    separator();
     for (const l of model.lines) {
-      const yBefore = doc.y;
-      if (yBefore + ROW_H > pageBottom()) {
-        doc.addPage();
-        doc.y = doc.page.margins.top;
+      const cells = [l.sku, l.name, String(l.qty), fmt(l.unitCost), fmt(l.amount), ""];
+      if (doc.y + rowHeight(cells) > pageBottom()) {
+        newPage();
         drawRow(model.tableColumns);
-        doc.moveTo(MARGIN, doc.y).lineTo(MARGIN + contentWidth, doc.y).stroke();
+        separator();
       }
-      drawRow([l.sku, l.name, String(l.qty), fmt(l.unitCost), fmt(l.amount), ""]);
+      drawRow(cells);
     }
     doc.moveDown();
 
@@ -186,7 +191,7 @@ export function renderOrderPdf(model: OrderPdfModel): Promise<Buffer> {
     section("■ 거래 조건");
     doc.fontSize(10);
     for (const t of model.terms) {
-      if (doc.y + 14 > pageBottom()) doc.addPage();
+      if (doc.y + 14 > pageBottom()) newPage();
       doc.text(`${t.label}: ${t.value}`, MARGIN, doc.y, { width: contentWidth });
     }
     doc.end();
@@ -246,12 +251,31 @@ export async function generateOrderPdf(
     .orderBy(desc(schema.orderFiles.createdAt))
     .limit(1)
     .then((r) => r[0]);
-  // 이미 연결된 발주서는 재생성하지 않고 돌려준다(멱등)
+  // 이미 연결된 발주서는 재생성하지 않고 돌려준다(멱등).
+  // ERP_VERIFIED+파일 조합이면 다음 단계로 진행할 수 있게 상태를 복구한다.
   if (existing) {
+    if (order.status === "ERP_VERIFIED") {
+      await db
+        .update(schema.purchaseOrders)
+        .set({
+          status: "PDF_READY",
+          failedStep: null,
+          lastError: null,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(schema.purchaseOrders.id, orderId),
+            eq(schema.purchaseOrders.status, "ERP_VERIFIED"),
+          ),
+        );
+    }
     return { fileId: existing.id, s3Key: existing.s3Key, fileName: existing.fileName };
   }
   if (order.status !== "ERP_VERIFIED" && order.status !== "PDF_READY") {
-    throw new Error(`PDF 생성은 ERP_VERIFIED 상태에서만 가능: ${order.status}`);
+    throw new Error(
+      `PDF 생성은 ERP_VERIFIED(또는 파일 없는 PDF_READY 복구) 상태에서만 가능: ${order.status}`,
+    );
   }
   // PDF_READY+파일 없음은 생성 커밋 직전에 죽은 건 — 복구 재생성 허용
 
@@ -279,7 +303,7 @@ export async function generateOrderPdf(
       totalAmount: snap?.totalAmount ?? order.totalAmount,
       slipNo: order.slipNo,
     };
-    if (snap && Array.isArray(snap.lines)) {
+    if (snap && Array.isArray(snap.lines) && snap.lines.length > 0) {
       lines = snap.lines;
       warehouseCode = snap.warehouseCode ?? null;
     } else {
@@ -382,6 +406,18 @@ export async function generateOrderPdf(
     const message = e instanceof Error ? e.message : String(e);
     try {
       await db.transaction(async (tx) => {
+        // 파일이 이미 연결된 건(동시 승자가 커밋 완료)에는 실패를 기록하지 않는다
+        const linked = await tx
+          .select({ id: schema.orderFiles.id })
+          .from(schema.orderFiles)
+          .where(
+            and(
+              eq(schema.orderFiles.orderId, orderId),
+              eq(schema.orderFiles.kind, "order_pdf"),
+            ),
+          )
+          .limit(1);
+        if (linked.length > 0) return;
         const marked = await tx
           .update(schema.purchaseOrders)
           .set({
