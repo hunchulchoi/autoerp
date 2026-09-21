@@ -8,10 +8,12 @@
 `judge(input)` — 순수 함수:
 
 - `balance = availableQty + openOrderQty − monthlyAvgSales × coefficient`
-- `balance < 0` → `isTarget = true`
-- `baseQty` = `max(minOrderQty, ceil(부족분 / orderUnit) × orderUnit)` — 발주량은 최소발주수량 기준, 부족분이 크면 발주단위로 올림.
+- `balance < 0` → `isTarget = true` (float 잔차로 극소 음수가 나는 오판정 방지를 위해 `EPS = 1e-9` 비교)
+- `baseQty = minOrderQty` — 공고 문언대로 **발주량은 최소발주수량 기준**. 부족분이 MOQ보다 커도 시스템이 임의로 보충하지 않는다(기존 엑셀 수식 이관 원칙 — 공고에 없는 자동 보충 규칙을 만들지 않음). 부족 규모는 `balance`가 그대로 보존되므로 담당자가 가산분으로 추가 입력한다.
 - `finalQty = baseQty + adjustmentQty`, `lineAmount = finalQty × unitCost`
-- 비대상이면 수량·금액 0. `balance`는 판정 근거로 `order_lines`에 그대로 보존한다(availableQty·openOrderQty·monthlyAvgSales·coefficient 컬럼).
+- 비대상이면 수량·금액 0 — 단, 양수 가산분이 입력되면 수동 추가 발주(프로모션 등)로 `finalQty = adjustmentQty`.
+- `errors` — `judge`도 검증 오류를 반환한다(`orderUnit`/`minOrderQty` 비정수·0 이하, 가산분 위반). `errors`가 있으면 `finalQty`/`lineAmount`는 0 — 호출부는 저장을 거부한다.
+- `balance` 등 판정 근거는 `order_lines`(availableQty·openOrderQty·monthlyAvgSales·coefficient·baseQty·adjustmentQty·finalQty)에 그대로 보존한다.
 
 ## 가산분
 
@@ -23,18 +25,22 @@
 
 ## 기발주량
 
-`getOpenOrderQty(db, itemId)` — `OPEN_ORDER_STATUSES`(확인~PI 대기, 즉 입고 완료 전) 상태 발주의 `order_lines.finalQty` 합계.
-- `PI_RECEIVED` 이후는 입고 완료로 간주해 제외. `APPROVAL_REJECTED`도 전표는 이미 존재하므로 입고 전까지 기발주에 포함(실제 입고 여부는 별도 보정 — 반품/협의 이슈 #15에서 정교화).
+`getOpenOrderQty(db, itemId)` — `OPEN_ORDER_STATUSES` 상태 발주의 `order_lines.finalQty` 합계(DB `sum()` 집계).
+
+- 포함: `CONFIRMED` 이후 종결 전 전 구간 — `PI_RECEIVED`는 PI 접수일 뿐 입고 완료가 아니며, `APPROVAL_REJECTED`·`SEAL_*`/`ADVANCE_*` 반려도 재기안 가능 상태다. 빼면 재판정이 같은 물량을 중복 발주한다.
+- 제외: `DRAFT`·`PENDING_CONFIRM`(아직 ERP 전표 없음), `CLOSED`·`CANCELED`(종결). 실제 입고 보정은 반품/협의 이슈 #15에서 정교화.
 
 ## 프로모션 협의
 
 공고의 "공장과 이메일로 협의" 중 프로모션 수량 반영을 시스템 내 협의로 대체:
 
 - `requestPromotion(db, {orderId?, orderLineId?, itemId, requestedBy, qty, message})` — qty 양의 정수 검증, `requested` 상태로 저장. `orderId`를 직접 보관해 라인 재생성·삭제 후에도 발주 건 추적 가능.
-- `respondPromotion(db, id, {respondedBy, accept, note})` — `requested` 상태에서만 `accepted`/`rejected`로 전이. 이미 응답한 건 재응답 불가.
+- `respondPromotion(db, id, {respondedBy, accept, note})` — `status = 'requested'` 조건을 UPDATE에 포함한 원자 전이라 동시 응답이 덮어쓰지 못한다. 이미 응답된 건은 `already …` 오류로 거부. 요청자 본인 응답(셀프 승인)도 거부.
+- 두 함수 모두 감사 로그(`promotion.requested`/`promotion.responded`)를 기록 — `orderId`가 있으면 건별 로그, 없으면 orphan 로그.
 
 ## 설계 결정
 
 - 판정·가산분 검증은 순수 함수 — 엑셀 판정식과의 100% 일치 검증(수용 기준)을 단위 테스트로 재현하기 쉽게 DB와 분리.
 - 역산 월평균은 이슈 #5의 `deriveSales`/`monthlyAvg`, 가용재고는 이슈 #4의 `getAvailableStock`을 그대로 사용한다.
 - 프로모션 수락분을 가산분에 반영하는 것은 호출부(UI) 책임 — 수락 qty를 그대로 adjustment로 넣는 것이 아니라 담당자가 최종 확인 후 입력.
+- 발주서 생성·`order_lines` 저장은 발주 생성 이슈에서 구현 — 본 이슈는 판정 근거 컬럼 구조와 판정 로직까지 (실DB 테스트로 `order_lines` 적재·집계 검증).

@@ -1,222 +1,333 @@
-import { describe, expect, it } from "vitest";
+import { randomUUID } from "crypto";
+import { eq } from "drizzle-orm";
+import { afterAll, describe, expect, it } from "vitest";
+import { createDb, schema } from "../db";
 import {
   applyAdjustment,
+  getOpenOrderQty,
   judge,
   OPEN_ORDER_STATUSES,
-} from "@/lib/order-judgment";
+  requestPromotion,
+  respondPromotion,
+} from "../lib/order-judgment";
 import { hasDb } from "./env";
 
-const base = {
-  availableQty: 0,
-  openOrderQty: 0,
-  monthlyAvgSales: 100,
-  coefficient: 1,
-  minOrderQty: 100,
-  orderUnit: 50,
-  unitCost: 1000,
-};
+describe("judge (공고 판정식: 가용 + 기발주 − 월평균 × 가산지수 < 0)", () => {
+  const base = {
+    monthlyAvgSales: 100,
+    coefficient: 1.2,
+    minOrderQty: 100,
+    orderUnit: 50,
+    unitCost: 1000,
+  };
 
-describe("발주 판정식 (judge)", () => {
-  it("가용+기발주-월평균x가산지수 < 0 이면 발주 대상이다", () => {
-    const r = judge({ ...base, availableQty: 50 }); // 50 - 100 = -50
-    expect(r.balance).toBe(-50);
+  it("balance가 음수면 발주 대상", () => {
+    const r = judge({ ...base, availableQty: 50, openOrderQty: 10 });
+    // 60 - 120 = -60
     expect(r.isTarget).toBe(true);
-    // 부족 50이지만 발주량은 최소발주수량 기준 → 100
+    expect(r.balance).toBe(-60);
+    expect(r.errors).toEqual([]);
+  });
+
+  it("balance가 0 이상이면 비대상", () => {
+    const r = judge({ ...base, availableQty: 100, openOrderQty: 20 });
+    expect(r.balance).toBe(0);
+    expect(r.isTarget).toBe(false);
+    expect(r.finalQty).toBe(0);
+    expect(r.errors).toEqual([]);
+  });
+
+  it("기발주량이 부족분을 메우면 비대상", () => {
+    const r = judge({ ...base, availableQty: 50, openOrderQty: 70 });
+    expect(r.balance).toBe(0);
+    expect(r.isTarget).toBe(false);
+  });
+
+  it("기준 발주량은 최소발주수량 기준 (부족분 크기와 무관하게 임의 보충하지 않음)", () => {
+    // 부족 260이어도 baseQty는 MOQ — 추가 물량은 가산분 채널로 입력
+    const r = judge({ ...base, availableQty: -140, openOrderQty: 0 });
+    expect(r.balance).toBe(-260);
     expect(r.baseQty).toBe(100);
     expect(r.finalQty).toBe(100);
   });
 
-  it("balance가 0 이상이면 대상이 아니다", () => {
-    expect(judge({ ...base, availableQty: 100 }).isTarget).toBe(false); // 0
-    expect(judge({ ...base, availableQty: 200 }).isTarget).toBe(false);
-    expect(judge({ ...base, availableQty: 200 }).baseQty).toBe(0);
+  it("라인 금액 = 최종 수량 × 단가", () => {
+    const r = judge({ ...base, availableQty: 0, openOrderQty: 0 });
+    expect(r.lineAmount).toBe(100 * 1000);
   });
 
-  it("기발주량이 부족분을 상쇄한다", () => {
-    const r = judge({ ...base, availableQty: 0, openOrderQty: 150 });
-    expect(r.balance).toBe(50);
+  it("float 잔차로 극소 음수 balance가 나와도 오판정하지 않는다", () => {
+    // 0.3×3 = 0.8999999999999999 → available 0.9 - 기대 0.9 = 극소 음수
+    const r = judge({
+      ...base,
+      monthlyAvgSales: 0.3,
+      coefficient: 3,
+      availableQty: 0.9,
+      openOrderQty: 0,
+    });
     expect(r.isTarget).toBe(false);
   });
 
-  it("가산지수가 판정에 반영된다", () => {
-    // 가산지수 1.5 → 필요 150, 가용 100 → -50 대상
-    const r = judge({ ...base, availableQty: 100, coefficient: 1.5 });
-    expect(r.isTarget).toBe(true);
-    // 가산지수 1 → balance 0 → 비대상
-    expect(judge({ ...base, availableQty: 100, coefficient: 1 }).isTarget).toBe(
-      false,
-    );
-  });
-
-  it("부족분이 MOQ보다 크면 발주단위로 올림한다", () => {
-    // 부족 260 → 발주단위 50 올림 = 300
-    const r = judge({ ...base, availableQty: 0, monthlyAvgSales: 260 });
-    expect(r.baseQty).toBe(300);
-    // 부족 230 → 올림 250
-    expect(
-      judge({ ...base, availableQty: 0, monthlyAvgSales: 230 }).baseQty,
-    ).toBe(250);
-  });
-
-  it("라인 금액은 최종 수량 x 원가다", () => {
-    const r = judge({ ...base, monthlyAvgSales: 260 });
-    expect(r.lineAmount).toBe(300 * 1000);
-  });
-
-  it("비대상이면 수량·금액 0이다", () => {
-    const r = judge({ ...base, availableQty: 999 });
-    expect(r.finalQty).toBe(0);
-    expect(r.lineAmount).toBe(0);
-  });
-});
-
-describe("가산분 (applyAdjustment)", () => {
-  const rule = { minOrderQty: 100, orderUnit: 50 };
-
-  it("기준 수량을 덮어쓰지 않고 별도 가산한다", () => {
-    const r = applyAdjustment(300, 50, rule);
-    expect(r.finalQty).toBe(350);
+  it("가산분이 유효하면 errors 없이 합산되고 baseQty는 보존", () => {
+    const r = judge({ ...base, availableQty: 0, openOrderQty: 0, adjustmentQty: 100 });
+    expect(r.baseQty).toBe(100);
+    expect(r.finalQty).toBe(200);
     expect(r.errors).toEqual([]);
   });
 
-  it("가산 후에도 최소발주수량·발주단위 검증을 유지한다", () => {
-    expect(applyAdjustment(300, 20, rule).errors).toHaveLength(1); // 320 % 50
-    expect(applyAdjustment(100, -60, rule).errors.length).toBeGreaterThan(0); // 40 < MOQ
-    expect(applyAdjustment(300, -50, rule).errors).toEqual([]); // 250 ok
+  it("judge 경로에서도 가산분 위반이 errors로 반환된다 (유실 금지)", () => {
+    const r = judge({ ...base, availableQty: 0, openOrderQty: 0, adjustmentQty: 20 });
+    // base 100 + 20 = 120, orderUnit 50 배수 아님
+    expect(r.errors.length).toBeGreaterThan(0);
+    expect(r.finalQty).toBe(0);
   });
 
-  it("가산분은 정수여야 한다", () => {
-    expect(applyAdjustment(100, 1.5, rule).errors.length).toBeGreaterThan(0);
+  it("가산분이 MOQ를 깎아내리는 음수면 errors", () => {
+    const r = judge({ ...base, availableQty: 0, openOrderQty: 0, adjustmentQty: -60 });
+    expect(r.errors.some((e) => e.includes("minOrderQty"))).toBe(true);
   });
 
-  it("가산분 0이면 기준 수량 그대로다", () => {
-    expect(applyAdjustment(200, 0, rule).finalQty).toBe(200);
+  it("소수 가산분 거부", () => {
+    const r = judge({ ...base, availableQty: 0, openOrderQty: 0, adjustmentQty: 1.5 });
+    expect(r.errors.length).toBeGreaterThan(0);
+    expect(r.finalQty).toBe(0);
+  });
+
+  it("비대상 품목에 양수 가산분 입력 시 수동 추가 발주가 가능하다", () => {
+    const r = judge({ ...base, availableQty: 200, openOrderQty: 0, adjustmentQty: 100 });
+    expect(r.isTarget).toBe(false);
+    expect(r.baseQty).toBe(0);
+    expect(r.finalQty).toBe(100);
+    expect(r.errors).toEqual([]);
+  });
+
+  it("비대상 품목의 가산분도 MOQ·발주단위 검증을 받는다", () => {
+    const r = judge({ ...base, availableQty: 200, openOrderQty: 0, adjustmentQty: 60 });
+    // 60 < MOQ 100
+    expect(r.errors.some((e) => e.includes("minOrderQty"))).toBe(true);
+  });
+
+  it("orderUnit이 0 이하이면 검증 오류", () => {
+    const r = judge({ ...base, orderUnit: 0, availableQty: 0, openOrderQty: 0 });
+    expect(r.errors.some((e) => e.includes("orderUnit"))).toBe(true);
+  });
+
+  it("minOrderQty가 0 이하이면 검증 오류", () => {
+    const r = judge({ ...base, minOrderQty: 0, availableQty: 0, openOrderQty: 0 });
+    expect(r.errors.some((e) => e.includes("minOrderQty"))).toBe(true);
   });
 });
 
-describe("기발주량 상태 집합", () => {
-  it("입고 완료 전 상태만 기발주로 본다", () => {
-    // 미입고 구간
+describe("applyAdjustment (가산분 — 기준 수량 별도 보관)", () => {
+  const rule = { minOrderQty: 100, orderUnit: 50 };
+
+  it("유효한 가산분은 합산", () => {
+    const r = applyAdjustment(100, 50, rule);
+    expect(r.finalQty).toBe(150);
+    expect(r.errors).toEqual([]);
+  });
+
+  it("감산으로 MOQ 미만이 되면 오류", () => {
+    const r = applyAdjustment(100, -50, rule);
+    expect(r.errors.some((e) => e.includes("minOrderQty"))).toBe(true);
+  });
+
+  it("발주단위 배수가 아니면 오류", () => {
+    const r = applyAdjustment(100, 30, rule);
+    expect(r.errors.some((e) => e.includes("orderUnit"))).toBe(true);
+  });
+
+  it("비정수 가산분 거부", () => {
+    const r = applyAdjustment(100, 1.5, rule);
+    expect(r.errors.some((e) => e.includes("integer"))).toBe(true);
+  });
+});
+
+describe("OPEN_ORDER_STATUSES (기발주 상태)", () => {
+  it("ERP 검증 이후부터 종결 전까지는 기발주 (PI 접수·반려 포함)", () => {
     for (const s of [
-      "CONFIRMED",
-      "ERP_REGISTERING",
-      "ERP_VERIFIED",
-      "PDF_READY",
-      "APPROVAL_DRAFTED",
-      "APPROVAL_IN_PROGRESS",
-      "MAIL_PENDING",
-      "MAIL_SENT",
-    ]) {
-      expect(OPEN_ORDER_STATUSES.has(s as never)).toBe(true);
+      "CONFIRMED", "ERP_VERIFIED", "APPROVAL_REJECTED", "MAIL_SENT",
+      "PI_RECEIVED", "SEAL_IN_PROGRESS", "ADVANCE_IN_PROGRESS",
+      "ADVANCE_REJECTED",
+    ] as const) {
+      expect(OPEN_ORDER_STATUSES.has(s), s).toBe(true);
     }
-    // 입고 완료·종결 — 기발주 아님
+  });
+
+  it("미확정·종결 상태는 기발주가 아님", () => {
     for (const s of [
-      "DRAFT",
-      "PENDING_CONFIRM",
-      "PI_RECEIVED",
-      "CLOSED",
-      "CANCELED",
-    ]) {
-      expect(OPEN_ORDER_STATUSES.has(s as never)).toBe(false);
+      "DRAFT", "PENDING_CONFIRM", "CLOSED", "CANCELED",
+    ] as const) {
+      expect(OPEN_ORDER_STATUSES.has(s), s).toBe(false);
     }
   });
 });
 
-describe.skipIf(!hasDb)("프로모션 협의 (실DB)", () => {
-  it("협의 요청 → 수락/반려 응답이 기록되고 orderId 추적이 유지된다", async () => {
-    const { requestPromotion, respondPromotion } = await import(
-      "@/lib/order-judgment"
-    );
-    const { createDb, schema } = await import("@/db");
-    const { eq } = await import("drizzle-orm");
-    const db = createDb();
-    const tag = `p${Date.now()}`;
+describe.skipIf(!hasDb)("프로모션 협의·기발주량 (실DB)", () => {
+  const db = hasDb ? createDb() : (null as unknown as ReturnType<typeof createDb>);
+  const ids: { factory?: string; item?: string; user?: string; user2?: string } = {};
+  const orderIds: string[] = [];
+  const promoIds: string[] = [];
 
-    const [fac] = await db
+  async function seed() {
+    const [f] = await db
       .insert(schema.factories)
-      .values({ code: `F${tag}`.slice(0, 20), name: "공장", contactEmail: "f@e.co" })
+      .values({
+        code: `FP${Date.now() % 100000}`,
+        name: "프로모션공장",
+        contactEmail: "promo@factory.test",
+      })
       .returning();
-    const [item] = await db
+    ids.factory = f.id;
+    const [i] = await db
       .insert(schema.items)
       .values({
-        sku: `SKU-${tag}`,
-        name: "품목",
-        factoryId: fac.id,
+        sku: `PR-${Date.now()}`,
+        name: "프로모션품목",
+        factoryId: f.id,
         minOrderQty: 10,
         orderUnit: 10,
+        unitCost: 1000,
       })
       .returning();
-    const [reqUser] = await db
-      .insert(schema.users)
-      .values({
-        email: `req-${tag}@demo.local`,
-        name: "영업",
-        role: "sales",
-      })
-      .returning();
-    const [resUser] = await db
-      .insert(schema.users)
-      .values({
-        email: `res-${tag}@demo.local`,
-        name: "발주담당",
-        role: "order_manager",
-      })
-      .returning();
-    const [order] = await db
+    ids.item = i.id;
+    for (const key of ["user", "user2"] as const) {
+      const [u] = await db
+        .insert(schema.users)
+        .values({
+          email: `${key}${Date.now() % 100000}@test.local`,
+          name: key,
+          role: "order_manager",
+        })
+        .returning();
+      ids[key] = u.id;
+    }
+  }
+
+  async function makeOrder(status: (typeof schema.purchaseOrders.$inferInsert)["status"]) {
+    const [o] = await db
       .insert(schema.purchaseOrders)
       .values({
-        factoryId: fac.id,
-        orderDate: "2026-09-21",
-        idempotencyKey: `idem-${tag}`,
+        orderNo: `PO-${randomUUID().slice(0, 8)}`,
+        factoryId: ids.factory!,
+        orderDate: "2026-02-20",
+        idempotencyKey: randomUUID(),
+        status,
       })
       .returning();
+    orderIds.push(o.id);
+    return o;
+  }
 
-    const ids: string[] = [];
-    try {
-      const p = await requestPromotion(db, {
-        orderId: order.id,
-        itemId: item.id,
-        requestedBy: reqUser.id,
-        qty: 200,
-        message: "프로모션 예정",
-      });
-      ids.push(p.id);
-      expect(p.status).toBe("requested");
-
-      const done = await respondPromotion(db, p.id, {
-        respondedBy: resUser.id,
-        accept: true,
-        note: "반영",
-      });
-      expect(done.status).toBe("accepted");
-
-      // 수락된 건은 다시 응답할 수 없다
-      await expect(
-        respondPromotion(db, p.id, { respondedBy: resUser.id, accept: false }),
-      ).rejects.toThrow();
-
-      // 라인이 삭제돼도 orderId 추적은 유지된다
-      const [row] = await db
-        .select()
-        .from(schema.promotionRequests)
-        .where(eq(schema.promotionRequests.id, p.id));
-      expect(row.orderId).toBe(order.id);
-      expect(row.qty).toBe(200);
-    } finally {
-      const { inArray } = await import("drizzle-orm");
-      if (ids.length) {
-        await db
-          .delete(schema.promotionRequests)
-          .where(inArray(schema.promotionRequests.id, ids));
-      }
-      await db
-        .delete(schema.purchaseOrders)
-        .where(eq(schema.purchaseOrders.id, order.id));
-      await db
-        .delete(schema.users)
-        .where(inArray(schema.users.id, [reqUser.id, resUser.id]));
-      await db.delete(schema.items).where(eq(schema.items.id, item.id));
-      await db.delete(schema.factories).where(eq(schema.factories.id, fac.id));
+  afterAll(async () => {
+    for (const id of promoIds) {
+      await db.delete(schema.promotionRequests).where(eq(schema.promotionRequests.id, id));
     }
+    for (const id of orderIds) {
+      await db.delete(schema.orderLines).where(eq(schema.orderLines.orderId, id));
+      await db.delete(schema.auditLogs).where(eq(schema.auditLogs.orderId, id));
+      await db.delete(schema.purchaseOrders).where(eq(schema.purchaseOrders.id, id));
+    }
+    for (const k of ["user", "user2"] as const) {
+      if (ids[k]) {
+        await db.delete(schema.auditLogs).where(eq(schema.auditLogs.actorId, ids[k]!));
+      }
+    }
+    if (ids.item) await db.delete(schema.items).where(eq(schema.items.id, ids.item));
+    for (const k of ["user", "user2"] as const) {
+      if (ids[k]) await db.delete(schema.users).where(eq(schema.users.id, ids[k]));
+    }
+    if (ids.factory) await db.delete(schema.factories).where(eq(schema.factories.id, ids.factory));
+  });
+
+  it("기발주량 = 미입고 상태 발주의 finalQty 합계 (PI_RECEIVED 포함)", async () => {
+    await seed();
+    const open = await makeOrder("PI_RECEIVED");
+    const closed = await makeOrder("CLOSED");
+    for (const [order, qty] of [[open, 300], [closed, 500]] as const) {
+      await db.insert(schema.orderLines).values({
+        orderId: order.id,
+        itemId: ids.item!,
+        availableQty: 0,
+        openOrderQty: 0,
+        monthlyAvgSales: 0,
+        coefficient: 1,
+        baseQty: qty,
+        adjustmentQty: 0,
+        finalQty: qty,
+        unitCost: 1000,
+        lineAmount: qty * 1000,
+      });
+    }
+    expect(await getOpenOrderQty(db, ids.item!)).toBe(300);
+  });
+
+  it("요청 → 다른 담당자 수락", async () => {
+    const o = await makeOrder("CONFIRMED");
+    const req = await requestPromotion(db, {
+      orderId: o.id,
+      itemId: ids.item!,
+      requestedBy: ids.user!,
+      qty: 50,
+      message: "3월 프로모션 예정",
+    });
+    promoIds.push(req.id);
+    expect(req.status).toBe("requested");
+    const res = await respondPromotion(db, req.id, {
+      respondedBy: ids.user2!,
+      accept: true,
+    });
+    expect(res.status).toBe("accepted");
+    expect(res.respondedBy).toBe(ids.user2);
+  });
+
+  it("반려도 정상 기록된다", async () => {
+    const req = await requestPromotion(db, {
+      itemId: ids.item!,
+      requestedBy: ids.user!,
+      qty: 20,
+    });
+    promoIds.push(req.id);
+    const res = await respondPromotion(db, req.id, {
+      respondedBy: ids.user2!,
+      accept: false,
+      note: "물량 부족",
+    });
+    expect(res.status).toBe("rejected");
+    expect(res.responseNote).toBe("물량 부족");
+  });
+
+  it("이미 응답된 건에 재응답하면 거부된다 (조건부 UPDATE)", async () => {
+    const req = await requestPromotion(db, {
+      itemId: ids.item!,
+      requestedBy: ids.user!,
+      qty: 10,
+    });
+    promoIds.push(req.id);
+    await respondPromotion(db, req.id, { respondedBy: ids.user2!, accept: true });
+    await expect(
+      respondPromotion(db, req.id, { respondedBy: ids.user2!, accept: false }),
+    ).rejects.toThrow("already");
+  });
+
+  it("요청자 본인은 응답할 수 없다", async () => {
+    const req = await requestPromotion(db, {
+      itemId: ids.item!,
+      requestedBy: ids.user!,
+      qty: 10,
+    });
+    promoIds.push(req.id);
+    await expect(
+      respondPromotion(db, req.id, { respondedBy: ids.user!, accept: true }),
+    ).rejects.toThrow("own");
+  });
+
+  it("요청 수량이 양의 정수가 아니면 거부", async () => {
+    await expect(
+      requestPromotion(db, { itemId: ids.item!, requestedBy: ids.user!, qty: 0 }),
+    ).rejects.toThrow("positive integer");
+    await expect(
+      requestPromotion(db, { itemId: ids.item!, requestedBy: ids.user!, qty: 1.5 }),
+    ).rejects.toThrow("positive integer");
   });
 });
