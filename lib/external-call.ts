@@ -114,11 +114,18 @@ const BEARER_RE = /Bearer\s+\S+/gi;
 // 평문에 섞인 URL — 쿼리·프래그먼트 제거
 const EMBEDDED_URL_RE = /https?:\/\/[^\s"'<>)\]}]+/gi;
 // 평문에 섞인 민감 key=value·key: value — 에러 메시지·문자열화된 JSON 안의
-// state·hmac·base64·토큰 값을 지운다. 키 앞 경계는 밑줄도 허용한다
-// (access_token 같은 합성 키), 값은 구분자까지 통째로 치환해 base64
-// 패딩(=)이나 이스케이프 따옴표(\")가 있어도 새지 않게 한다
+// state·hmac·base64·토큰 값을 지운다. 키는 민감 단어를 포함하는 식별자
+// 전체(access_token·accessToken·refreshToken 같은 합성·카멜 키도 커버).
+// 따옴표로 감싼 값은 공백을 포함해 닫는 따옴표까지, 따옴표 없는 값은
+// 구분자까지 통째로 치환해 base64 패딩(=)·공백 포함 비밀·이스케이프
+// 따옴표(\")가 있어도 새지 않게 한다
+const SENSITIVE_KEY_CHARS = `[A-Za-z0-9_-]*(?:${SENSITIVE_WORD})[A-Za-z0-9_-]*`;
+const SENSITIVE_QUOTED_RE = new RegExp(
+  `(${SENSITIVE_KEY_CHARS})(\\\\?["']?\\s*[=:]\\s*\\\\?)(["'])(.*?)(\\\\?\\3)`,
+  "gi",
+);
 const SENSITIVE_ASSIGN_RE = new RegExp(
-  `((?<![a-zA-Z0-9])(?:${SENSITIVE_WORD})\\b\\\\?["']?\\s*[=:]\\s*\\\\?["']?)[^\\s;,)\\]}'"\\\\]*`,
+  `(${SENSITIVE_KEY_CHARS})(\\\\?["']?\\s*[=:]\\s*\\\\?["']?)[^\\s;,)\\]}'"\\\\]*`,
   "gi",
 );
 const MAX_STRING = 500;
@@ -137,7 +144,9 @@ export function summarize(out: unknown, depth = 0): unknown {
     let masked = out
       .replace(BEARER_RE, "Bearer ***")
       .replace(EMBEDDED_URL_RE, (u) => u.split(/[?#]/)[0]);
-    masked = masked.replace(SENSITIVE_ASSIGN_RE, "$1***");
+    masked = masked
+      .replace(SENSITIVE_QUOTED_RE, "$1$2$3***$5")
+      .replace(SENSITIVE_ASSIGN_RE, "$1$2***");
     return masked.length > MAX_STRING
       ? `${masked.slice(0, MAX_STRING)}…`
       : masked;

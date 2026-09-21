@@ -624,13 +624,14 @@ export async function draftApproval(
         // 이 호출이 기다리던 시도가 결과를 못 남겼다 — 형제의 실패가
         // 확정됐으면(lastError) 그 오류를, 연결도 오류도 없거나(형제가
         // 죽었거나 사후 부기가 유예를 넘김) 시도 행 자체가 더 새 attempt로
-        // 교체됐으면 "결과 불명" 오류를 던진다. 대기자는 어떤 경우에도
-        // 비멱등 POST를 자동 재전송하지 않는다 — 재개는 아무것도 기다리지
-        // 않은 새 호출(명시적 재시도)만 한다. 기다린 시도에 approvalId가
-        // 붙어 있으면 결과는 확정된 것이므로 여기서 막지 않는다(위의
-        // 재사용 경로가 처리하거나, 종결 문서면 정상 재기안으로 진행).
-        // 이 던지기는 실패 마킹(pastChecks) 이전이다 — 형제의 catch가
-        // 이미 표시했거나 표시할 내용을 대기자가 덮지 않는다
+        // 교체됐으면 "결과 불명" 오류를 던진다. 기다린 시도에 approvalId가
+        // 붙어 있어도 여기까지 왔다는 것은 위의 재사용 경로가 건을 돌려주지
+        // 않았다는 뜻 — 문서가 이미 종결(또는 만료 임박)됐으므로 대기자는
+        // 새 문서를 만들지 않는다. 대기자는 어떤 경우에도 비멱등 POST를
+        // 자동 재전송하지 않는다 — 재기안은 아무것도 기다리지 않은 새
+        // 호출(명시적 재시도)만 한다. 이 던지기는 실패 마킹(pastChecks)
+        // 이전이다 — 형제의 catch가 이미 표시했거나 표시할 내용을 대기자가
+        // 덮지 않는다
         if (waitedAttemptId) {
           const waited =
             latest && latest.id === waitedAttemptId ? latest : undefined;
@@ -641,6 +642,9 @@ export async function draftApproval(
                 "기다리던 기안 호출이 결과를 남기지 않은 채 끝났다(결과 불명) — 명시적 재시도로 재개할 것",
             );
           }
+          throw new Error(
+            `기다리던 기안 문서(${waited.approvalId})를 재사용할 수 없다(종결 또는 만료) — 명시적 재시도로 재기안할 것`,
+          );
         }
         pastChecks = true;
 
@@ -814,12 +818,21 @@ export async function draftApproval(
       if (claim.fileRow) {
         // 리스 안에 무제한 대기를 넣지 않는다 — 읽기도 상한을 두고,
         // 타임아웃 시 읽기 자체를 abort해 저장소 자원을 놓는다
+        // (정상 완료 후에는 abort하지 않는다 — 완료된 읽기에 대한 취소
+        // 신호를 SDK가 불필요한 오류로 처리할 수 있다)
         const readCtl = new AbortController();
+        let readDone = false;
         const buf = await withTimeout(
-          storage.get(claim.fileRow.s3Key, { signal: readCtl.signal }),
+          storage
+            .get(claim.fileRow.s3Key, { signal: readCtl.signal })
+            .finally(() => {
+              readDone = true;
+            }),
           opts.storageTimeoutMs ?? 30_000,
           "storage.get",
-        ).finally(() => readCtl.abort());
+        ).finally(() => {
+          if (!readDone) readCtl.abort();
+        });
         files.push({
           name: claim.fileRow.fileName,
           contentType: claim.fileRow.fileName.toLowerCase().endsWith(".pdf")
@@ -964,11 +977,17 @@ export async function draftApproval(
           }
           return { kind: "stale" as const };
         }
-        // 우리가 완성자 — state가 만료됐거나 문서가 종결 상태로 바뀐 시도는
-        // 연결만 보존하고 재기안이 필요하다고 돌려준다
+        // 우리가 완성자 — 종결됐거나 drafted인 채 state가 만료된 시도만
+        // 연결을 보존하고 재기안 필요로 돌려준다. 응답~finalize 사이에 콜백이
+        // 먼저 와 상신·승인된 문서는 state 만료와 무관하게 정상 완료로
+        // 처리한다(결재선이 이미 도는 문서를 stale로 던지면 실패 부기가
+        // 성공 건을 덮는다)
         if (
-          (latest.status !== "drafted" && latest.status !== "in_progress") ||
-          latest.stateExpiresAt.getTime() <= Date.now()
+          (latest.status !== "drafted" &&
+            latest.status !== "in_progress" &&
+            latest.status !== "approved") ||
+          (latest.status === "drafted" &&
+            latest.stateExpiresAt.getTime() <= Date.now())
         ) {
           return { kind: "stale" as const };
         }

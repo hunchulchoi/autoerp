@@ -261,6 +261,22 @@ describe("runExternalCall (mock)", () => {
     expect(s.error).not.toContain("SENTINEL_ESC");
     expect(s.error).toContain("base64=***");
   });
+
+  it("카멜케이스 키(accessToken)·공백 포함 값도 스크럽한다", async () => {
+    const { db, rows } = fakeDb();
+    const fn = vi.fn().mockRejectedValue(
+      new Error(
+        'hiworks → 400 {"message":"{\\"accessToken\\":\\"SENTINEL_CAMEL\\"}"} {"password":"first SENTINEL_SECOND"}',
+      ),
+    );
+    await expect(
+      runExternalCall(db as never, meta, fn, { sleep }),
+    ).rejects.toThrow();
+    const s = rows[0].responseSummary as { error: string };
+    expect(s.error).not.toContain("SENTINEL_CAMEL");
+    expect(s.error).not.toContain("SENTINEL_SECOND");
+    expect(s.error).not.toContain("first");
+  });
 });
 
 describe.skipIf(!hasDb)("runExternalCall (실DB)", () => {

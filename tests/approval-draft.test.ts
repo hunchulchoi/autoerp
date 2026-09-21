@@ -833,6 +833,66 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(order.failedStep).toBeNull();
   });
 
+  it("기다리던 문서가 연결 후 종결되면 대기자는 재기안하지 않고 끝난다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // 형제가 HTTP를 치는 중인 시도 — 대기자는 이 행의 완료를 기다린다
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: new Date(Date.now() + 10_000),
+        leaseToken: "sibling-token",
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const pending = draftApproval(db, storage, hiworks, o.id, "order", opts);
+    // 형제가 완료해 연결을 커밋(③a)한다 — 대기자의 다음 폴링이 이를 본다
+    await new Promise((r) => setTimeout(r, 250));
+    await db
+      .update(schema.approvalAttempts)
+      .set({
+        approvalId: "AID-ADOPTED",
+        approvalKey: "AK-ADOPTED",
+        popupUrl: "https://hiworks.test/popup/AK-ADOPTED",
+        leaseExpiresAt: null,
+        leaseToken: null,
+      })
+      .where(eq(schema.approvalAttempts.id, att.id));
+    // 대기자의 재-claim이 advisory 잠금을 기다리는 동안 문서가 종결된다 —
+    // 첫 폴링(~400ms) 직후 재-claim이 오므로 그 전에 잠금을 선점한다
+    const lock = postgres(process.env.DATABASE_URL!, { max: 1 });
+    await lock`select pg_advisory_lock(hashtextextended(${o.id} || ':order', 0))`;
+    await new Promise((r) => setTimeout(r, 550)); // 대기자 claim이 잠금 대기에 진입
+    await db
+      .update(schema.approvalAttempts)
+      .set({ status: "canceled" })
+      .where(eq(schema.approvalAttempts.id, att.id));
+    await new Promise((r) => setTimeout(r, 100));
+    await lock`select pg_advisory_unlock(hashtextextended(${o.id} || ':order', 0))`;
+    await lock.end();
+    // 종결 문서를 대기자가 자동 재기안하지 않는다 — 재기안은 명시적 재시도만
+    await expect(pending).rejects.toThrow("종결");
+    expect(calls).toHaveLength(0);
+    const atts = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(atts).toHaveLength(1); // 새 attempt를 만들지 않는다
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBeNull();
+  });
+
   it("대기 중 주문이 허용 상태를 벗어나면 전이 오류만 나고 실패 단계를 찍지 않는다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
@@ -1071,6 +1131,36 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect((drafted?.detail as { statusSkipped?: boolean })?.statusSkipped).toBe(
       true,
     );
+  });
+
+  it("응답~finalize 사이에 콜백이 먼저 상신 처리하면 그대로 성공으로 돌려준다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    // 하이웍스 응답 직전에 콜백이 먼저 도착해 문서가 상신 상태가 된 것을
+    // 재현한다 — finalize가 시도 행의 in_progress를 보게 된다
+    const hiworks = makeHiworks(async () => {
+      const [att] = await db
+        .select({ id: schema.approvalAttempts.id })
+        .from(schema.approvalAttempts)
+        .where(eq(schema.approvalAttempts.orderId, o.id))
+        .limit(1);
+      await db
+        .update(schema.approvalAttempts)
+        .set({ status: "in_progress" })
+        .where(eq(schema.approvalAttempts.id, att.id));
+      return okHandler();
+    }, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    expect(res.approvalId).toBeTruthy();
+    expect(calls).toHaveLength(1);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("APPROVAL_DRAFTED");
+    expect(order.failedStep).toBeNull();
   });
 
   it("③b 실패로 살아있는 기안에 수렴해 성공을 돌려줄 때 잔존 failedStep을 지운다", async () => {
