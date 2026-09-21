@@ -111,6 +111,42 @@ describe("compareSlipDto (순수 — 요청/저장 DTO 필드 대조)", () => {
     expect(res.mismatches.some((m) => m.includes("amount"))).toBe(true);
   });
 
+  it("저장 라인의 품명이 빠져도(field-drop) 누락으로 보고한다", () => {
+    const dto = makeDto();
+    const stored = structuredClone(dto);
+    delete (stored.lines[0] as Record<string, unknown>).name;
+    const res = compareSlipDto(dto, stored);
+    expect(res.ok).toBe(false);
+    expect(res.missingFields.some((f) => f.includes("name"))).toBe(true);
+  });
+
+  it("저장 라인의 개별 필드(qty)가 빠져도 누락으로 보고한다", () => {
+    const dto = makeDto();
+    const stored = structuredClone(dto);
+    delete (stored.lines[0] as Record<string, unknown>).qty;
+    const res = compareSlipDto(dto, stored);
+    expect(res.ok).toBe(false);
+    expect(res.missingFields.some((f) => f.includes("qty"))).toBe(true);
+  });
+
+  it("같은 sku의 중복 라인이 저장돼 있으면 불일치를 보고한다", () => {
+    const dto = makeDto();
+    const stored = structuredClone(dto);
+    // ERP가 A1 라인을 중복 저장 — Map 덮어쓰기로 은닉되면 안 된다
+    stored.lines.push({ ...stored.lines[0], qty: 1 });
+    const res = compareSlipDto(dto, stored);
+    expect(res.ok).toBe(false);
+    expect(res.mismatches.some((m) => m.includes("A1"))).toBe(true);
+  });
+
+  it("저장 라인 수가 요청과 다르면 불일치를 보고한다", () => {
+    const dto = makeDto();
+    const stored = structuredClone(dto);
+    stored.lines.pop();
+    const res = compareSlipDto(dto, stored);
+    expect(res.ok).toBe(false);
+  });
+
   it("숫자가 문자열로 저장돼 있어도 값이 같으면 통과한다", () => {
     const dto = makeDto();
     const stored = structuredClone(dto) as unknown as Record<string, unknown>;
@@ -118,6 +154,38 @@ describe("compareSlipDto (순수 — 요청/저장 DTO 필드 대조)", () => {
     (stored.lines as { qty: unknown }[])[0].qty = "10";
     const res = compareSlipDto(dto, stored);
     expect(res.ok).toBe(true);
+  });
+
+  it("null·빈 문자열이 숫자 0과 같은 값으로 오판정되지 않는다", () => {
+    const dto = makeDto();
+    dto.lines[0].qty = 0;
+    for (const storedQty of [null, "", false]) {
+      const stored = structuredClone(dto) as unknown as Record<string, unknown>;
+      (stored.lines as { qty: unknown }[])[0].qty = storedQty;
+      const res = compareSlipDto(dto, stored);
+      expect(res.ok).toBe(false);
+      expect(res.mismatches.some((m) => m.includes("qty"))).toBe(true);
+    }
+  });
+
+  it("요청이 null인 필드는 저장도 null/부재일 때만 통과한다", () => {
+    const dto = makeDto();
+    dto.deliveryDate = null;
+    dto.warehouseCode = null;
+    const okStored = structuredClone(dto) as Record<string, unknown>;
+    delete okStored.warehouseCode;
+    expect(compareSlipDto(dto, okStored).ok).toBe(true);
+    const badStored = structuredClone(dto) as Record<string, unknown>;
+    badStored.warehouseCode = "W9"; // 요청은 없는데 저장됐다
+    expect(compareSlipDto(dto, badStored).ok).toBe(false);
+  });
+
+  it("저장 라인에 null·원시값이 섞여 있어도 크래시 없이 불일치를 보고한다", () => {
+    const dto = makeDto();
+    const stored = structuredClone(dto) as Record<string, unknown>;
+    stored.lines = [null, "x", ...stored.lines as unknown[]];
+    const res = compareSlipDto(dto, stored);
+    expect(res.ok).toBe(false);
   });
 
   it("저장 DTO에 요청에 없는 라인이 있으면 불일치를 보고한다", () => {
@@ -209,9 +277,12 @@ describe.skipIf(!hasDb)("order-verify (실DB)", () => {
     return o;
   }
 
-  /** ERP에 "저장된" 전표 — 요청 DTO와 동일한 필드라고 가정 */
+  /** ERP에 "저장된" 전표 — 건의 slipRequest 스냅샷을 그대로 돌려준다 */
   async function storedDtoFor(orderId: string, slipNo: string) {
     const o = await getOrder(orderId);
+    const req = o.slipRequest as Record<string, unknown> | null;
+    if (req) return { ...req, slipNo };
+    // slipRequest가 없는 레거시 건은 현재 DB로 재구성(호환 경로)
     const lines = await db
       .select({
         sku: schema.items.sku,
@@ -385,5 +456,127 @@ describe.skipIf(!hasDb)("order-verify (실DB)", () => {
     const ok = res.filter((r) => r.status === "fulfilled");
     expect(ok.length).toBeGreaterThanOrEqual(1);
     void calls;
+  });
+
+  it("등록 시 저장한 요청 스냅샷 기준으로 대조한다 — 기준정보 변경에 흔들리지 않는다", async () => {
+    // registerSlip이 저장한 slipRequest를 그대로 ERP 저장값으로 사용
+    const { registerSlip } = await import("../lib/order-register");
+    const postCalls: { body: unknown }[] = [];
+    const postAdapter = {
+      post: async (_p: string, body: unknown) => {
+        postCalls.push({ body });
+        return { Data: { SLIP_NO: "SLIP-SNAP" } };
+      },
+    } as unknown as EcountAdapter;
+    const o = await makeOrder("CONFIRMED", {
+      orderNo: "PO-VF-20260220-07",
+      currency: "KRW",
+      totalAmount: 50_000,
+    });
+    await makeLine(o.id, 10);
+    await registerSlip(postAdapter, db, o.id);
+    const sentDto = postCalls[0].body as Record<string, unknown>;
+    // POST 이후 품목 기준정보가 바뀌었다 — 재조회 대조는 원본 요청 기준이어야 한다
+    await db
+      .update(schema.items)
+      .set({ name: "변경된품목명" })
+      .where(eq(schema.items.id, ids.item!));
+    const { adapter } = stubAdapter(async () => ({
+      Data: { ...sentDto, slipNo: "SLIP-SNAP" },
+    }));
+    const res = await verifySlip(adapter, db, o.id);
+    expect(res.verified).toBe(true);
+    expect((await getOrder(o.id)).status).toBe("ERP_VERIFIED");
+    await db
+      .update(schema.items)
+      .set({ name: "검증테스트품목" })
+      .where(eq(schema.items.id, ids.item!));
+  });
+
+  it("조회 실패 후 재실행 성공 — failedStep·lastError가 해제된다", async () => {
+    const o = await makeOrder("ERP_REGISTERING", {
+      orderNo: "PO-VF-20260220-08",
+      slipNo: "SLIP-V8",
+      currency: "KRW",
+      totalAmount: 50_000,
+      failedStep: "ERP_VERIFY",
+      lastError: "이전 조회 오류",
+    });
+    await makeLine(o.id, 10);
+    const stored = await storedDtoFor(o.id, "SLIP-V8");
+    const { adapter } = stubAdapter(async () => ({ Data: stored }));
+    const res = await verifySlip(adapter, db, o.id);
+    expect(res.verified).toBe(true);
+    const after = await getOrder(o.id);
+    expect(after.status).toBe("ERP_VERIFIED");
+    expect(after.failedStep).toBeNull();
+    expect(after.lastError).toBeNull();
+    // ERP_VERIFY 재실행도 step.retried로 감사된다
+    const logs = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(logs.some((l) => l.action === "step.retried")).toBe(true);
+  });
+
+  it("조회 성공 후 불일치가 확정되면 이전 호출 실패 정보를 지운다", async () => {
+    const o = await makeOrder("ERP_REGISTERING", {
+      orderNo: "PO-VF-20260220-09",
+      slipNo: "SLIP-V9",
+      currency: "KRW",
+      totalAmount: 50_000,
+      failedStep: "ERP_VERIFY",
+      lastError: "이전 조회 오류",
+    });
+    await makeLine(o.id, 10);
+    const stored = await storedDtoFor(o.id, "SLIP-V9");
+    delete (stored as Record<string, unknown>).currency;
+    const { adapter } = stubAdapter(async () => ({ Data: stored }));
+    const res = await verifySlip(adapter, db, o.id);
+    expect(res.verified).toBe(false);
+    // 결과에 원본 요청이 포함돼 화면에 표시할 수 있다
+    expect(res.request).toBeDefined();
+    const after = await getOrder(o.id);
+    expect(after.status).toBe("ERP_VERIFICATION_FAILED");
+    // 조회 자체는 성공했으므로 이전 호출 오류는 남기지 않는다
+    expect(after.failedStep).toBeNull();
+    expect(after.lastError).toBeNull();
+  });
+
+  it("재조회 응답에 Data가 없으면 검증 실패가 아니라 재시도 가능한 호출 실패다", async () => {
+    const o = await makeOrder("ERP_REGISTERING", {
+      orderNo: "PO-VF-20260220-10",
+      slipNo: "SLIP-V10",
+    });
+    await makeLine(o.id);
+    for (const res of [{}, { Data: null }, { Data: [1, 2] }]) {
+      const { adapter } = stubAdapter(async () => res);
+      await expect(verifySlip(adapter, db, o.id)).rejects.toThrow();
+      const after = await getOrder(o.id);
+      // 검증 불일치로 고착되지 않고 ERP_VERIFY 재시도 가능 상태 유지
+      expect(after.status).toBe("ERP_REGISTERING");
+      expect(after.failedStep).toBe("ERP_VERIFY");
+    }
+  });
+
+  it("ERP_VERIFICATION_FAILED에서 동시 재검증은 둘 다 결과로 수렴한다", async () => {
+    const o = await makeOrder("ERP_VERIFICATION_FAILED", {
+      orderNo: "PO-VF-20260220-11",
+      slipNo: "SLIP-V11",
+      currency: "KRW",
+      totalAmount: 50_000,
+    });
+    await makeLine(o.id, 10);
+    const stored = await storedDtoFor(o.id, "SLIP-V11");
+    const { adapter } = stubAdapter(async () => ({ Data: stored }));
+    const res = await Promise.allSettled([
+      verifySlip(adapter, db, o.id),
+      verifySlip(adapter, db, o.id),
+    ]);
+    // 패자도 예외가 아니라 저장된 결론으로 수렴한다
+    for (const r of res) {
+      expect(r.status).toBe("fulfilled");
+    }
+    expect((await getOrder(o.id)).status).toBe("ERP_VERIFIED");
   });
 });

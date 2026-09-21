@@ -255,12 +255,18 @@ export async function registerSlip(
     });
   }
 
-  const dto = await loadSlipDto(db, order);
+  let dto = await loadSlipDto(db, order);
 
   if (order.status === "CONFIRMED") {
     const entered = await db
       .update(schema.purchaseOrders)
-      .set({ status: "ERP_REGISTERING", updatedAt: new Date() })
+      .set({
+        status: "ERP_REGISTERING",
+        // 등록 요청 원본을 스냅샷으로 보존 — 재조회 대조(이슈 #9)의 기준.
+        // POST 이후 기준정보가 바뀌어도 보낸 값 그대로와 대조해야 한다
+        slipRequest: dto,
+        updatedAt: new Date(),
+      })
       .where(
         and(
           eq(schema.purchaseOrders.id, orderId),
@@ -278,6 +284,20 @@ export async function registerSlip(
       if (cur?.slipNo) return { slipNo: cur.slipNo };
       throw new Error(`전표 등록 진입 실패 — 상태가 바뀌었거나 전표가 이미 존재`);
     }
+  } else if (order.slipRequest) {
+    // 재시도는 최초 요청 원본 스냅샷으로 재전송 — 기준정보가 바뀌어도 동일 요청
+    dto = order.slipRequest as typeof dto;
+  } else {
+    // 스냅샷이 없는 레거시·직접 상태 변경 건은 현재 DTO를 원본으로 채운다
+    await db
+      .update(schema.purchaseOrders)
+      .set({ slipRequest: dto })
+      .where(
+        and(
+          eq(schema.purchaseOrders.id, orderId),
+          isNull(schema.purchaseOrders.slipRequest),
+        ),
+      );
   }
 
   try {

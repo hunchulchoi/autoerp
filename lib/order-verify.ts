@@ -2,7 +2,8 @@
  * 이카운트 전표 재조회 필드 대조 (공고: 등록 응답만 믿지 않고 GET으로 재조회).
  *
  * - POST 성공 뒤 반드시 GET /purchase-orders/{slipNo}로 실제 저장 필드를 읽어
- *   요청 DTO와 필드 대응표로 비교한다 (field-drop 시나리오 검출).
+ *   **등록 시점에 보낸 요청 스냅샷(slip_request)** 과 필드 대응표로 비교한다.
+ *   현재 기준정보를 다시 읽으면 POST 이후 마스터 변경이 오판정을 만든다.
  * - 차이가 있으면 ERP_VERIFICATION_FAILED로 멈추고 전표번호·누락 필드·
  *   원본 요청을 감사 로그에 남긴다 — 전표 수정·삭제 API는 없으므로 수습 대기.
  * - 조회 호출 자체가 실패하면 failedStep=ERP_VERIFY를 보존하고 그 단계부터 재실행.
@@ -12,8 +13,7 @@ import { and, eq, isNotNull } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import { recordAudit } from "./audit";
 import type { EcountAdapter } from "./ecount";
-import { loadSlipDto } from "./order-register";
-import { assertFailedStep } from "./order-state";
+import { loadSlipDto, registerSlip } from "./order-register";
 
 type DbLike = Pick<Db, "select" | "update" | "insert" | "transaction">;
 type SlipDto = Awaited<ReturnType<typeof loadSlipDto>>;
@@ -39,16 +39,32 @@ const SLIP_FIELDS = [
 
 /** 숫자 필드는 ERP가 문자열로 저장할 수 있어 값으로 비교한다 */
 const NUMERIC_FIELDS = new Set(["totalAmount", "qty", "unitCost", "amount"]);
+const NUMERIC_RE = /^-?\d+(\.\d+)?$/;
+
+function toNumber(v: unknown): number | null {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  // null·""·boolean의 암묵 변환(Number(null)===0 등)은 허용하지 않는다
+  if (typeof v === "string" && NUMERIC_RE.test(v.trim())) return Number(v);
+  return null;
+}
 
 function sameValue(field: string, a: unknown, b: unknown): boolean {
-  if (NUMERIC_FIELDS.has(field)) return Number(a) === Number(b);
-  return a === b;
+  if (!NUMERIC_FIELDS.has(field)) return a === b;
+  const na = toNumber(a);
+  const nb = toNumber(b);
+  if (na === null || nb === null) return a === b; // 둘 다 비숫자면 원값 비교
+  return na === nb;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 /**
  * 요청 DTO와 저장 DTO를 필드 대응표로 비교한다.
  * 저장 DTO에만 있는 최상위 필드(slipNo 등)는 무시하고,
- * 라인은 sku 기준으로 1:1 대조한다.
+ * 라인은 sku 기준으로 1:1 대조한다. 잘못된 응답 구조는 던지지 않고
+ * 불일치로 보고해 호출부가 검증 실패로 정리할 수 있게 한다.
  */
 export function compareSlipDto(
   request: SlipDto,
@@ -71,17 +87,27 @@ export function compareSlipDto(
   if (!Array.isArray(storedLines)) {
     missingFields.push("lines");
   } else {
-    const bySku = new Map(
-      storedLines.map((l) => [(l as { sku?: string }).sku, l] as const),
-    );
+    const validLines = storedLines.filter(isRecord);
+    if (validLines.length !== storedLines.length) {
+      mismatches.push("저장 전표 라인에 객체가 아닌 항목이 있다");
+    }
+    // 같은 sku 중복 저장은 Map 덮어쓰기로 은닉되므로 먼저 걸러낸다
+    const bySku = new Map<string, Record<string, unknown>[]>();
+    for (const l of validLines) {
+      const sku = typeof l.sku === "string" ? l.sku : String(l.sku);
+      bySku.set(sku, [...(bySku.get(sku) ?? []), l]);
+    }
     for (const line of request.lines) {
-      const sl = bySku.get(line.sku) as Record<string, unknown> | undefined;
-      if (!sl) {
+      const group = bySku.get(line.sku);
+      if (!group) {
         missingFields.push(`lines[${line.sku}]`);
         continue;
       }
-      bySku.delete(line.sku);
-      for (const f of ["qty", "unitCost", "amount"] as const) {
+      if (group.length > 1) {
+        mismatches.push(`lines[${line.sku}]: 같은 sku 라인이 ${group.length}건 저장됨`);
+      }
+      const sl = group.at(-1)!;
+      for (const f of ["qty", "unitCost", "amount", "name"] as const) {
         if (!(f in sl)) missingFields.push(`lines[${line.sku}].${f}`);
         else if (!sameValue(f, line[f], sl[f])) {
           mismatches.push(
@@ -89,12 +115,17 @@ export function compareSlipDto(
           );
         }
       }
-      if ("name" in sl && sl.name !== line.name) {
-        mismatches.push(`lines[${line.sku}].name: 요청=${line.name} 저장=${sl.name}`);
-      }
     }
-    for (const [sku] of bySku) {
-      mismatches.push(`저장 전표에 요청에 없는 라인: ${sku}`);
+    const extra = validLines.filter(
+      (l) => !request.lines.some((r) => r.sku === l.sku),
+    );
+    for (const l of extra) {
+      mismatches.push(`저장 전표에 요청에 없는 라인: ${String(l.sku)}`);
+    }
+    if (validLines.length !== request.lines.length && extra.length === 0) {
+      mismatches.push(
+        `라인 수 불일치: 요청=${request.lines.length} 저장=${validLines.length}`,
+      );
     }
   }
 
@@ -106,13 +137,33 @@ export interface VerifySlipResult {
   slipNo: string;
   missingFields?: string[];
   mismatches?: string[];
+  /** 불일치 시 화면 표시용 원본 요청 스냅샷 */
+  request?: unknown;
+}
+
+async function readOrder(db: DbLike, orderId: string) {
+  const [o] = await db
+    .select()
+    .from(schema.purchaseOrders)
+    .where(eq(schema.purchaseOrders.id, orderId))
+    .limit(1);
+  return o;
+}
+
+function converge(cur: { status: string; slipNo: string | null }, slipNo: string) {
+  // 동시 요청이 먼저 결과를 기록했다 — 저장된 결론으로 수렴
+  return {
+    verified: cur?.status === "ERP_VERIFIED",
+    slipNo: cur?.slipNo ?? slipNo,
+  };
 }
 
 /**
- * 등록된 전표를 GET으로 재조회해 요청 DTO와 대조한다.
+ * 등록된 전표를 GET으로 재조회해 요청 스냅샷과 대조한다.
  * - ERP_REGISTERING(+slipNo)에서 호출. ERP_VERIFICATION_FAILED 건은
  *   ERP_REGISTERING으로 되돌린 뒤 재검증한다 (step.retried 감사).
  * - 일치 → ERP_VERIFIED, 불일치 → ERP_VERIFICATION_FAILED.
+ *   비교 결과가 확정되면 이전 호출 실패 정보(failedStep·lastError)는 지운다.
  * - 조회 호출 실패 → failedStep=ERP_VERIFY 보존, 상태 유지.
  */
 export async function verifySlip(
@@ -121,11 +172,7 @@ export async function verifySlip(
   orderId: string,
   actorId?: string,
 ): Promise<VerifySlipResult> {
-  const [order] = await db
-    .select()
-    .from(schema.purchaseOrders)
-    .where(eq(schema.purchaseOrders.id, orderId))
-    .limit(1);
+  const order = await readOrder(db, orderId);
   if (!order) throw new Error(`order not found: ${orderId}`);
   if (order.status === "ERP_VERIFIED") {
     return { verified: true, slipNo: order.slipNo! };
@@ -133,39 +180,63 @@ export async function verifySlip(
   if (!order.slipNo) {
     throw new Error(`재조회할 전표번호(slipNo)가 없다 — 먼저 전표 등록`);
   }
-  if (order.status !== "ERP_REGISTERING" && order.status !== "ERP_VERIFICATION_FAILED") {
-    throw new Error(`전표 재조회는 ERP_REGISTERING 상태에서만 가능: ${order.status}`);
+  if (
+    order.status !== "ERP_REGISTERING" &&
+    order.status !== "ERP_VERIFICATION_FAILED"
+  ) {
+    throw new Error(
+      `전표 재조회는 ERP_REGISTERING·ERP_VERIFICATION_FAILED에서만 가능: ${order.status}`,
+    );
   }
-
-  // 재검증 진입: ERP_VERIFICATION_FAILED → ERP_REGISTERING (조건부)
-  if (order.status === "ERP_VERIFICATION_FAILED") {
-    const entered = await db
-      .update(schema.purchaseOrders)
-      .set({ status: "ERP_REGISTERING", updatedAt: new Date() })
-      .where(
-        and(
-          eq(schema.purchaseOrders.id, orderId),
-          eq(schema.purchaseOrders.status, "ERP_VERIFICATION_FAILED"),
-        ),
-      )
-      .returning({ id: schema.purchaseOrders.id });
-    if (entered.length === 0) {
-      const [cur] = await db
-        .select({ status: schema.purchaseOrders.status })
-        .from(schema.purchaseOrders)
-        .where(eq(schema.purchaseOrders.id, orderId));
-      throw new Error(`재검증 진입 실패 — 상태가 바뀌었다: ${cur?.status}`);
-    }
-    await recordAudit(db, {
-      orderId,
-      actorId,
-      action: "step.retried",
-      detail: { step: "ERP_VERIFY" },
-    });
-  }
-
-  const dto = await loadSlipDto(db, order);
   const slipNo = order.slipNo;
+
+  // 재실행 진입 — ERP_VERIFICATION_FAILED 건은 ERP_REGISTERING으로 되돌리고,
+  // 이전 실패 단계가 있으면 step.retried로 감사한다 (전이+감사는 한 트랜잭션).
+  const needsReentry = order.status === "ERP_VERIFICATION_FAILED";
+  const isRetry = needsReentry || order.failedStep === "ERP_VERIFY";
+  if (needsReentry || isRetry) {
+    let raced = false;
+    await db.transaction(async (tx) => {
+      if (needsReentry) {
+        const entered = await tx
+          .update(schema.purchaseOrders)
+          .set({ status: "ERP_REGISTERING", updatedAt: new Date() })
+          .where(
+            and(
+              eq(schema.purchaseOrders.id, orderId),
+              eq(schema.purchaseOrders.status, "ERP_VERIFICATION_FAILED"),
+            ),
+          )
+          .returning({ id: schema.purchaseOrders.id });
+        if (entered.length === 0) {
+          raced = true; // 동시 재검증의 패자 — 아무것도 쓰지 않고 커밋
+          return;
+        }
+      }
+      await recordAudit(tx, {
+        orderId,
+        actorId,
+        action: "step.retried",
+        detail: { step: "ERP_VERIFY" },
+      });
+    });
+    if (raced) {
+      const cur = await readOrder(db, orderId);
+      if (
+        cur?.status === "ERP_VERIFIED" ||
+        cur?.status === "ERP_VERIFICATION_FAILED"
+      ) {
+        return converge(cur, slipNo); // 이미 난 결론으로 수렴
+      }
+      if (cur?.status !== "ERP_REGISTERING") {
+        throw new Error(`재검증 진입 실패 — 상태가 바뀌었다: ${cur?.status}`);
+      }
+      // 다른 요청이 진행 중 — GET은 멱등이므로 이 요청도 검증을 이어간다
+    }
+  }
+
+  // 대조 기준은 등록 시점 요청 스냅샷. 없으면(레거시) 현재 DB로 재구성
+  const dto = (order.slipRequest ?? (await loadSlipDto(db, order))) as SlipDto;
 
   let stored: Record<string, unknown>;
   try {
@@ -175,17 +246,15 @@ export async function verifySlip(
       orderId,
       extractExternalId: () => slipNo,
     });
-    const data = res.Data;
-    if (data != null && typeof data !== "object") {
-      throw new Error(`재조회 응답이 객체가 아니다: ${typeof data}`);
+    if (!isRecord(res.Data)) {
+      // Data 부재·비객체는 저장 필드가 아니라 조회 계약 위반 — 재시도 가능한 실패
+      throw new Error(`재조회 응답이 저장 전표 객체가 아니다`);
     }
-    // Data 자체가 없으면 저장 필드 전부 누락으로 대조한다
-    stored = (data ?? {}) as Record<string, unknown>;
+    stored = res.Data;
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     try {
       await db.transaction(async (tx) => {
-        assertFailedStep("ERP_VERIFY", "ERP_REGISTERING");
         const marked = await tx
           .update(schema.purchaseOrders)
           .set({
@@ -233,7 +302,9 @@ export async function verifySlip(
       .update(schema.purchaseOrders)
       .set({
         status: target,
-        ...(verdict.ok ? { failedStep: null, lastError: null } : {}),
+        // 조회에 성공해 결론이 났으므로 이전 호출 실패 정보는 지운다
+        failedStep: null,
+        lastError: null,
         updatedAt: new Date(),
       })
       .where(
@@ -250,14 +321,12 @@ export async function verifySlip(
   });
 
   if (!updated) {
-    // 동시 요청이 먼저 결과를 기록했다 — 저장된 상태로 수렴
-    const [cur] = await db
-      .select()
-      .from(schema.purchaseOrders)
-      .where(eq(schema.purchaseOrders.id, orderId));
+    const cur = await readOrder(db, orderId);
     return {
-      verified: cur?.status === "ERP_VERIFIED",
-      slipNo: cur?.slipNo ?? slipNo,
+      ...converge(cur!, slipNo),
+      missingFields: verdict.missingFields,
+      mismatches: verdict.mismatches,
+      request: dto,
     };
   }
   return {
@@ -265,5 +334,18 @@ export async function verifySlip(
     slipNo,
     missingFields: verdict.missingFields,
     mismatches: verdict.mismatches,
+    request: verdict.ok ? undefined : dto,
   };
+}
+
+/** 공고 플로우: POST 등록 뒤 반드시 GET 재조회로 이어진다 */
+export async function registerAndVerifySlip(
+  adapter: Pick<EcountAdapter, "post" | "get">,
+  db: DbLike,
+  orderId: string,
+  actorId?: string,
+): Promise<VerifySlipResult> {
+  const { slipNo } = await registerSlip(adapter, db, orderId, actorId);
+  void slipNo;
+  return verifySlip(adapter, db, orderId, actorId);
 }

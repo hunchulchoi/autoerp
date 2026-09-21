@@ -157,6 +157,8 @@ export const purchaseOrders = pgTable(
     confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
     /** 이카운트 전표번호 — 등록 성공 후 재조회 대조의 기준 */
     slipNo: text("slip_no"),
+    /** 등록 시점에 보낸 전표 요청 DTO 스냅샷 — 재조회 대조는 이 원본 기준 */
+    slipRequest: jsonb("slip_request"),
     idempotencyKey: text("idempotency_key").notNull().unique(),
     /** 발주서 양식 필드: 입고 창고·납기 요청일·통화·총액 (인쇄 양식 확정 전 가정) */
     warehouseId: uuid("warehouse_id").references(() => warehouses.id),
