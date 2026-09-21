@@ -101,7 +101,7 @@ function safeExtract<T>(
 }
 
 const SENSITIVE_KEY_RE =
-  /token|secret|password|passwd|session|authorization|credential|api_?key/i;
+  /token|secret|password|passwd|session|authorization|credential|api_?key|cert_?key/i;
 const MAX_STRING = 500;
 const MAX_DEPTH = 3;
 const MAX_KEYS = 20;

@@ -165,6 +165,9 @@ export class EcountAdapter {
       // 이 호출이 쓴 세션이 아직 캐시와 같을 때만 폐기 — 동시 요청이 막 갱신한
       // 새 세션을 늦게 도착한 만료 응답이 지우지 않게 한다
       if (this.session?.id === e.sessionId) this.session = undefined;
+      // 멱등키 없는 POST는 자동 재시도하지 않는다 — 서버가 처리 후 401을
+      // 반환했을 가능성이 있어 재전송 시 전표 이중 등록 위험
+      if (method === "POST" && !meta.idempotencyKey) throw e;
       await this.login();
       try {
         return await this.callOnce(method, path, meta, body);
@@ -226,11 +229,23 @@ export class EcountAdapter {
     if (!res.ok) {
       // 오류 메시지에 세션 등 쿼리를 넣지 않는다 — external_calls에 평문으로 남으므로
       const safePath = path.split("?")[0];
-      const detail = summarize(await res.text().catch(() => ""));
+      const text = await res.text().catch(() => "");
+      // JSON 오류 본문은 객체로 summarize해 민감 키(SESSION_ID 등)를 마스킹한다
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = undefined;
+      }
+      // 401 외 오류 응답에도 본문으로 세션 만료를 알리는 경우가 있다
+      if (!init.isAuth && isSessionExpiredBody(parsed)) {
+        throw new SessionExpiredError(undefined, init.sessionId);
+      }
+      const detail = summarize(parsed ?? text);
       throw new ExternalHttpError(
         res.status,
         parseRetryAfter(res.headers.get("retry-after")),
-        `ecount ${init.method} ${safePath} → ${res.status} ${detail}`,
+        `ecount ${init.method} ${safePath} → ${res.status} ${JSON.stringify(detail)}`,
       );
     }
     let body: Record<string, unknown>;
@@ -248,8 +263,10 @@ export class EcountAdapter {
   }
 }
 
-function isSessionExpiredBody(body: Record<string, unknown>): boolean {
-  const err = body.error ?? body.Error;
+function isSessionExpiredBody(body: unknown): boolean {
+  if (typeof body !== "object" || body === null) return false;
+  const rec = body as Record<string, unknown>;
+  const err = rec.error ?? rec.Error;
   if (typeof err === "string") return /session.?expired/i.test(err);
   if (err && typeof err === "object") {
     const code =
@@ -264,7 +281,7 @@ function isSessionExpiredBody(body: Record<string, unknown>): boolean {
 export function parseRetryAfter(v: string | null): number | undefined {
   if (!v?.trim()) return undefined;
   const secs = Number(v);
-  if (Number.isFinite(secs)) return secs * 1000;
+  if (Number.isFinite(secs)) return secs < 0 ? undefined : secs * 1000;
   const date = Date.parse(v);
   if (!Number.isNaN(date)) return Math.max(0, date - Date.now());
   return undefined;

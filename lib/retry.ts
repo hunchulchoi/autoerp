@@ -121,6 +121,14 @@ export async function withRetry<T>(
       if (attempt >= maxAttempts || !isRetryable(e)) throw e;
       const retryAfterMs =
         e instanceof ExternalHttpError ? e.retryAfterMs : undefined;
+      // 서버 지시 대기가 상한을 넘으면 재시도하지 않는다 — 일찍 재시도해
+      // 다시 429를 받고 시도 횟수만 소진하는 것을 방지
+      if (
+        retryAfterMs !== undefined &&
+        Number.isFinite(retryAfterMs) &&
+        retryAfterMs > maxRetryAfterMs
+      )
+        throw e;
       let delay = backoffDelay(
         attempt,
         baseDelayMs,
