@@ -78,6 +78,19 @@ describe("buildSlipDto (순수 — 전표 요청 DTO)", () => {
     expect(() => buildSlipDto(order, factory, [])).toThrow(/라인/);
   });
 
+  it(`라인이 정확히 ${MAX_SLIP_LINES}건이면 통과 (경계값)`, () => {
+    const many = Array.from({ length: MAX_SLIP_LINES }, (_, i) => ({
+      sku: `S${i}`,
+      name: `품목${i}`,
+      finalQty: 1,
+      unitCost: 1,
+      lineAmount: 1,
+    }));
+    expect(buildSlipDto(order, factory, many).lines).toHaveLength(
+      MAX_SLIP_LINES,
+    );
+  });
+
   it(`라인이 ${MAX_SLIP_LINES}건을 넘으면 거부`, () => {
     const many = Array.from({ length: MAX_SLIP_LINES + 1 }, (_, i) => ({
       sku: `S${i}`,
@@ -98,7 +111,12 @@ describe("buildSlipDto (순수 — 전표 요청 DTO)", () => {
 
 describe.skipIf(!hasDb)("order-register (실DB)", () => {
   const db = createDb();
-  const ids: { factory?: string; user?: string; item?: string } = {};
+  const ids: {
+    factory?: string;
+    user?: string;
+    item?: string;
+    warehouse?: string;
+  } = {};
   const orderIds: string[] = [];
 
   beforeAll(async () => {
@@ -128,6 +146,11 @@ describe.skipIf(!hasDb)("order-register (실DB)", () => {
       })
       .returning();
     ids.item = i.id;
+    const [w] = await db
+      .insert(schema.warehouses)
+      .values({ code: "RW1", name: "등록창고" })
+      .returning();
+    ids.warehouse = w.id;
   });
 
   async function makeOrder(
@@ -186,6 +209,8 @@ describe.skipIf(!hasDb)("order-register (실DB)", () => {
       await db.delete(schema.purchaseOrders).where(eq(schema.purchaseOrders.id, id));
     }
     if (ids.item) await db.delete(schema.items).where(eq(schema.items.id, ids.item));
+    if (ids.warehouse)
+      await db.delete(schema.warehouses).where(eq(schema.warehouses.id, ids.warehouse));
     if (ids.user) await db.delete(schema.users).where(eq(schema.users.id, ids.user));
     if (ids.factory)
       await db.delete(schema.factories).where(eq(schema.factories.id, ids.factory));
@@ -194,6 +219,7 @@ describe.skipIf(!hasDb)("order-register (실DB)", () => {
   describe("confirmOrder", () => {
     it("PENDING_CONFIRM → CONFIRMED + 발주번호 원자 채번 + 감사 로그", async () => {
       const o = await makeOrder("PENDING_CONFIRM");
+      await makeLine(o.id);
       const res = await confirmOrder(db, o.id, ids.user!);
       expect(res.orderNo).toMatch(/^PO-RG-20260220-\d{2,}$/);
       const after = await getOrder(o.id);
@@ -211,6 +237,8 @@ describe.skipIf(!hasDb)("order-register (실DB)", () => {
     it("같은 공장·날짜 연속 확인은 순번이 증가한다", async () => {
       const a = await makeOrder("PENDING_CONFIRM");
       const b = await makeOrder("PENDING_CONFIRM");
+      await makeLine(a.id);
+      await makeLine(b.id);
       const ra = await confirmOrder(db, a.id, ids.user!);
       const rb = await confirmOrder(db, b.id, ids.user!);
       expect(ra.orderNo).not.toBe(rb.orderNo);
@@ -221,12 +249,20 @@ describe.skipIf(!hasDb)("order-register (실DB)", () => {
 
     it("확인 안 된(DRAFT) 건은 확인할 수 없다", async () => {
       const o = await makeOrder("DRAFT");
+      await makeLine(o.id);
       await expect(confirmOrder(db, o.id, ids.user!)).rejects.toThrow();
       expect((await getOrder(o.id)).orderNo).toBeNull();
     });
 
+    it("라인이 없는 건은 확인할 수 없다 — 전표 한도 고착 방지", async () => {
+      const o = await makeOrder("PENDING_CONFIRM");
+      await expect(confirmOrder(db, o.id, ids.user!)).rejects.toThrow(/라인/);
+      expect((await getOrder(o.id)).status).toBe("PENDING_CONFIRM");
+    });
+
     it("동시 확인 요청은 하나만 성공한다", async () => {
       const o = await makeOrder("PENDING_CONFIRM");
+      await makeLine(o.id);
       const res = await Promise.allSettled([
         confirmOrder(db, o.id, ids.user!),
         confirmOrder(db, o.id, ids.user!),
@@ -239,6 +275,20 @@ describe.skipIf(!hasDb)("order-register (실DB)", () => {
         .from(schema.purchaseOrders)
         .where(eq(schema.purchaseOrders.id, o.id));
       expect(orders).toHaveLength(1);
+    });
+
+    it("같은 공장·날짜의 서로 다른 건 동시 확인도 번호가 중복되지 않는다", async () => {
+      const orders = await Promise.all([
+        makeOrder("PENDING_CONFIRM"),
+        makeOrder("PENDING_CONFIRM"),
+        makeOrder("PENDING_CONFIRM"),
+      ]);
+      for (const o of orders) await makeLine(o.id);
+      const res = await Promise.all(
+        orders.map((o) => confirmOrder(db, o.id, ids.user!)),
+      );
+      const nos = res.map((r) => r.orderNo);
+      expect(new Set(nos).size).toBe(3);
     });
   });
 
@@ -320,26 +370,111 @@ describe.skipIf(!hasDb)("order-register (실DB)", () => {
         orderNo: "PO-RG-20260220-97",
       });
       await makeLine(o.id);
-      let fail = true;
-      const { adapter, calls } = stubAdapter(async () => {
-        if (fail) {
-          fail = false;
-          throw new Error("timeout");
+      // mock ERP: 멱등키별로 전표를 저장 — 첫 호출은 전표 생성 후 응답만 유실
+      const slips = new Map<string, string>();
+      let created = 0;
+      let first = true;
+      const { adapter, calls } = stubAdapter(async (c) => {
+        const key = c.meta.idempotencyKey!;
+        if (slips.has(key)) return { Data: { SLIP_NO: slips.get(key)! } };
+        const slipNo = `SLIP-${++created}`;
+        slips.set(key, slipNo);
+        if (first) {
+          first = false;
+          throw new Error("timeout"); // 전표는 만들어졌지만 응답이 유실된 시나리오
         }
-        // mock ERP: 같은 idempotencyKey 재요청은 기존 slipNo 반환
-        return { Data: { SLIP_NO: "SLIP-DUP-SAFE" } };
+        return { Data: { SLIP_NO: slipNo } };
       });
       await expect(registerSlip(adapter, db, o.id)).rejects.toThrow();
       const res = await registerSlip(adapter, db, o.id);
-      expect(res.slipNo).toBe("SLIP-DUP-SAFE");
+      expect(res.slipNo).toBe("SLIP-1");
+      expect(created).toBe(1); // 전표는 하나만 생성됐다
       // 두 호출 모두 같은 멱등키
       expect(calls.map((c) => c.meta.idempotencyKey)).toEqual([
         o.idempotencyKey,
         o.idempotencyKey,
       ]);
       const after = await getOrder(o.id);
-      expect(after.slipNo).toBe("SLIP-DUP-SAFE");
+      expect(after.slipNo).toBe("SLIP-1");
       expect(after.failedStep).toBeNull();
+    });
+
+    it("크래시로 failedStep 없이 ERP_REGISTERING에 멈춘 건도 재실행된다", async () => {
+      const o = await makeOrder("ERP_REGISTERING", {
+        orderNo: "PO-RG-20260220-96",
+        // slipNo=null, failedStep=null — 등록 호출 도중 프로세스 종료 시나리오
+      });
+      await makeLine(o.id);
+      const { adapter } = okAdapter("SLIP-RECOVER");
+      const res = await registerSlip(adapter, db, o.id);
+      expect(res.slipNo).toBe("SLIP-RECOVER");
+      expect((await getOrder(o.id)).slipNo).toBe("SLIP-RECOVER");
+      // 재실행 진입은 step.retried로 감사된다
+      const logs = await db
+        .select()
+        .from(schema.auditLogs)
+        .where(eq(schema.auditLogs.orderId, o.id));
+      expect(logs.some((l) => l.action === "step.retried")).toBe(true);
+    });
+
+    it("등록 응답에 SLIP_NO가 없으면 실패로 기록하고 failedStep을 보존한다", async () => {
+      const o = await makeOrder("CONFIRMED", { orderNo: "PO-RG-20260220-94" });
+      await makeLine(o.id);
+      const { adapter } = stubAdapter(async () => ({ Data: {} }));
+      await expect(registerSlip(adapter, db, o.id)).rejects.toThrow(/slipNo/);
+      const after = await getOrder(o.id);
+      expect(after.status).toBe("ERP_REGISTERING");
+      expect(after.failedStep).toBe("ERP_REGISTER");
+    });
+
+    it("DRAFT·CANCELED 등 잘못된 상태는 등록할 수 없다", async () => {
+      for (const status of ["DRAFT", "CANCELED", "ERP_VERIFIED"] as const) {
+        const o = await makeOrder(status);
+        await makeLine(o.id);
+        const { adapter, calls } = okAdapter();
+        await expect(registerSlip(adapter, db, o.id)).rejects.toThrow();
+        expect(calls).toHaveLength(0);
+      }
+    });
+
+    it("입고 창고가 지정된 건은 warehouseCode가 DTO에 들어간다", async () => {
+      const o = await makeOrder("CONFIRMED", {
+        orderNo: "PO-RG-20260220-93",
+        warehouseId: ids.warehouse,
+      });
+      await makeLine(o.id);
+      const { adapter, calls } = okAdapter();
+      await registerSlip(adapter, db, o.id);
+      expect(
+        (calls[0].body as { warehouseCode: string }).warehouseCode,
+      ).toBe("RW1");
+    });
+
+    it("동시 재시도에서 늦게 도착한 실패가 성공 결과를 덮지 않는다", async () => {
+      const o = await makeOrder("ERP_REGISTERING", {
+        orderNo: "PO-RG-20260220-95",
+        failedStep: "ERP_REGISTER",
+      });
+      await makeLine(o.id);
+      let first = true;
+      const { adapter } = stubAdapter(async () => {
+        if (first) {
+          first = false;
+          return { Data: { SLIP_NO: "SLIP-WIN" } }; // 먼저 성공
+        }
+        await new Promise((r) => setTimeout(r, 50));
+        throw new Error("late timeout"); // 늦게 실패
+      });
+      const [a, b] = await Promise.allSettled([
+        registerSlip(adapter, db, o.id),
+        registerSlip(adapter, db, o.id),
+      ]);
+      const after = await getOrder(o.id);
+      expect(after.slipNo).toBe("SLIP-WIN");
+      // 늦은 실패가 failedStep을 다시 쓰지 않는다
+      expect(after.failedStep).toBeNull();
+      void a;
+      void b;
     });
   });
 });
