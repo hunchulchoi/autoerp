@@ -28,8 +28,9 @@
     5xx·타임아웃·네트워크 오류는 서버가 문서를 만들었을 수 있어 자동 재전송
     하지 않는다(이중 기안 방지). 실패는 `failedStep`으로 돌려보내고,
     담당자 재실행이 새 attempt를 만든다. `RetryOptions.onlyRetryIf`로 구현.
-- 개별 HTTP 호출은 `fetchTimeoutMs`(기본 15초)로 제한 — 기안이 DB
-  트랜잭션·advisory 잠금 안에서 호출되므로 무한 대기는 풀을 묶는다.
+- 개별 HTTP 호출은 `fetchTimeoutMs`(기본 15초)로 제한 — 기안 호출은 DB
+  트랜잭션·잠금 밖에서 일어나지만 느린 하이웍스 응답이 작업을 무한 점유하지
+  않도록 상한을 둔다.
 - `getDocument(approvalId, meta)` → `GET /approval/documents/{id}`
   — 콜백 값과 재조회 결과를 대조하는 #12에서 사용.
 - 인증: `Authorization: Bearer`. 401/403은 `auth_error`로 분류되고 재시도·자동
@@ -39,17 +40,21 @@
 
 ## 기안 서비스 `draftApproval(db, storage, hiworks, orderId, docType, opts, actorId?)`
 
-흐름은 **claim → finalize 2단계**로 나뉜다(각각 트랜잭션 + advisory 잠금).
+흐름은 **claim → 외부 호출 → finalize 3단계**로 나뉜다. 외부 호출은 DB
+트랜잭션·advisory 잠금 밖에서 한다 — 잠금 안에서 HTTP를 기다리면 호출 기록
+(`external_calls` insert)이 같은 풀의 다른 커넥션을 필요로 해 풀 고갈 데드락이
+생긴다.
 
-**① claim 트랜잭션** — 시도 행을 외부 호출 전에 커밋한다:
+**① claim 트랜잭션** — 시도 행을 외부 호출 전에 커밋한다(재개 가능 단위):
 
 1. `pg_advisory_xact_lock(hashtextextended(orderId:docType, 0))` — 동시 기안
    직렬화. 64비트 해시로 무관한 주문 간 충돌 대기를 줄인다.
 2. 최신 시도 행 조회 — `approvalId`·`popupUrl`이 있고 상태가
-   `drafted`/`in_progress`이며 `stateExpiresAt`까지 여유(5분 버퍼)가 있으면
-   기존 기안을 멱등 반환(`reused: true`). 잔존 `failedStep`은 이때 정리한다.
-   반려·취소·삭제된 문서와 **만료(임박) 기안**은 재기안한다(만료 state로
-   상신되면 콜백이 `expired`로 거부된다).
+   `drafted`/`in_progress`이며 `stateExpiresAt`까지 여유(5분 버퍼, TTL 절반
+   상한)이 있으면 기존 기안을 멱등 반환(`reused: true`). 이미 `approved`인
+   기안도 새 문서를 만들지 않고 그대로 반환한다. 잔존 `failedStep`은 이때
+   정리한다. 반려·취소·삭제된 문서와 **만료(임박) 기안**은 재기안한다(만료
+   state로 상신되면 콜백이 `expired`로 거부된다).
 3. 상태 확인 — 문서 종류별 허용 상태가 아니면 `InvalidTransitionError`:
 
    | docType  | 허용 상태                        | 성공 시 전이       | 실패 단계        |
@@ -58,20 +63,31 @@
    | pi_seal  | PI_RECEIVED, SEAL_DRAFTED        | SEAL_DRAFTED       | SEAL_DRAFT       |
    | advance  | ADVANCE_SCHEDULED, ADVANCE_DRAFTED | ADVANCE_DRAFTED    | ADVANCE_DRAFT    |
 
-4. 본문·첨부 준비 — `order`는 `order_files`의 `order_pdf`가 필수(없으면 실패로
-   기록). `pi_seal`은 `pi` 파일이 있으면 첨부. `advance`는 첨부 없음.
+4. 본문 준비 — 공장·라인을 읽어 문서 본문을 만든다. `order`는 `order_files`의
+   `order_pdf`가 필수(없으면 실패로 기록). `pi_seal`은 `pi` 파일이 있으면
+   첨부 대상으로 잡고, `advance`는 첨부 없음. 파일 **읽기는 하지 않는다**
+   (트랜잭션 안에서 I/O를 하지 않는다).
 5. 시도 행 확보 → **커밋**. 커밋됐지만 기안 결과(`approvalId`)가 없는
    미만료 시도가 있으면(이전 호출이 claim 후 죽은 경우) 새 행을 만들지 않고
    그 행을 재개한다 — 멱등키도 그 `attemptNo` 기반이라 동일하다.
    새 시도는 `attemptId`(멱등키 해시 UUID)·`stateNonce`(멱등키 HMAC)·
    `stateExpiresAt`을 결정론적으로 만들어 커밋한다.
 
-**② finalize 트랜잭션** — 다시 잠금을 잡고:
+**② 외부 호출(잠금 없음)** — `storage.get`으로 첨부를 읽고
+`hiworks.draftDocument`를 보낸다. 커넥션을 점유하지 않으므로 호출 기록의
+`external_calls` insert와 풀을 두고 상호 대기하지 않는다. 하이웍스가
+`idempotency_key`를 중복 제거하면 동시에 나간 두 요청도 같은 문서로 수렴한다.
 
-6. 시도 행 재조회 — 잠금 대기 중 다른 호출이 같은 시도를 완료했으면
-   (`approvalId` 채워짐) 그 결과로 수렴한다.
-7. `hiworks.draftDocument` 호출 → 성공 시 `approvalId/approvalKey/popupUrl`
-   기록 + 주문 상태 전이 + `approval.drafted` 감사 로그.
+**③ finalize 트랜잭션** — 다시 잠금을 잡고:
+
+6. **조건부 기록** — 자기 시도 행에 `approvalId`가 아직 NULL일 때만
+   `approvalId/approvalKey/popupUrl`을 쓴다. 이미 채워져 있으면(다른 호출이
+   같은 시도를 먼저 완료) 덮어쓰지 않는다.
+7. 최신 시도 재검증 — 내 시도가 최신으로 살아있으면 주문 상태를
+   `allowedFrom` 가드(`WHERE status IN (…)`)로 전이하고 `approval.drafted`
+   감사 로그를 쓴다. 다른 호출이 더 새로운 시도로 완료했거나 내 시도가
+   만료·대체됐으면 내 응답은 버리고 최신 행의 결과로 수렴한다(고아 원격
+   문서가 남을 수 있음 — 멱등키 중복 제거가 방지 수단).
 
 반환: `{ attemptId, approvalId, approvalKey, popupUrl, reused }` — 호출부는
 `popupUrl`을 담당자에게 보여준다.
@@ -83,14 +99,18 @@
   *_DRAFT)·`lastError` 보존 + `approval.draft_failed` 감사 로그.
   상태는 진입 상태 그대로.
 - 실패 표시는 **같은 advisory 잠금 아래**에서 판단·기록한다 — 진행 중인 다른
-  기안 호출의 커밋을 기다린 뒤, 유효한 활성 기안(재사용 판정과 동일 조건)이나
-  이미 승인된 기안이 없을 때만 단다. 활성 기안을 발견하면 실패를 기록하지
-  않고 그 기안 결과를 호출자에게 반환한다(내 요청이 실패해도 형제 요청이
-  완료한 건). 마킹 자체가 실패해도 원본 오류는 반드시 호출자에게 전달한다.
+  기안 호출의 커밋을 기다린 뒤, "살아있는 기안"이 없을 때만 단다.
+  살아있음 판정(`isLiveAttempt`): `approvalId`·`popupUrl`이 있고
+  `approved`/`in_progress`이면(state 만료 무관 — 이미 상신·완료된 문서)
+  또는 `drafted`이고 state 만료 전이면 살아있다. 만료된 drafted 기안은
+  억제하지 않는다(그 콜백은 어차피 거부된다). 활성 기안을 발견하면 실패를
+  기록하지 않고 그 기안 결과를 호출자에게 반환한다(내 요청이 실패해도
+  형제 요청이 완료한 건). 마킹 자체가 실패해도 원본 오류는 반드시
+  호출자에게 전달한다.
 - 재실행은 선커밋된 시도 행을 **같은 멱등키·같은 state(nonce·만료 포함)로
   재개**한다 — 하이웍스가 `idempotency_key`로 중복 제거해 기존 문서를
-  돌려줘도 그 문서의 콜백 state가 이 행과 일치한다. 만료된 pending 시도만
-  새 attemptNo로 넘긴다(그 시점엔 원격 문서가 있어도 state가 만료 상태).
+  돌려줘도 그 문서의 콜백 state가 이 행과 일치한다. 만료·만료 임박(버퍼
+  이내)한 pending 시도만 새 attemptNo로 넘긴다.
 - 멱등키는 결정론적(`approval-draft-{orderId}-{docType}-{attemptNo}`)으로
   본문에 실어낸다. 시도 행 선커밋으로 expiresAt까지 보존되므로 재시도
   state가 바이트 단위로 동일하다.
@@ -100,13 +120,16 @@
 
 ### 동시성
 
-- advisory 잠금으로 claim·finalize를 각각 직렬화 — 패자는 승자의 커밋을 보고
-  같은 기안을 `reused`로 반환. 하이웍스 문서는 하나만 생성된다.
+- advisory 잠금으로 claim·finalize를 각각 직렬화. 두 호출이 동시에 같은
+  pending 시도를 재개하면 같은 멱등키로 POST가 두 번 나갈 수 있다 —
+  하이웍스가 `idempotency_key`를 중복 제거하면 같은 문서로 수렴하고,
+  finalize의 조건부 기록(`approvalId IS NULL`일 때만 씀)으로 먼저 쓴 쪽의
+  값을 유지해 결과 행 하나로 수렴한다.
 - 행 잠금(FOR UPDATE)을 쓰지 않는 이유: 기안 호출 기록(`external_calls` insert)
   이 다른 커넥션에서 `purchase_orders` FK의 FOR KEY SHARE를 요구해 데드락된다.
-- finalize의 advisory 잠금은 HTTP 호출 동안 유지된다 — 데모 규모에서는 이중
-  기안 방지가 우선이며 `fetchTimeoutMs`가 대기 상한을 둔다. 운영 규모에서
-  잠금 대기가 문제가 되면 `lock_timeout` 설정을 검토한다.
+- HTTP 호출 동안에는 잠금도 DB 커넥션도 잡지 않는다 — 잠금 안에서 HTTP를
+  기다리면 호출 기록이 필요한 두 번째 커넥션과 풀 고갈 데드락이 생긴다
+  (실제로 재현됨).
 
 ## state payload (콜백 위변조 방지)
 

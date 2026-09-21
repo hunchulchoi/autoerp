@@ -466,6 +466,35 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(audits.map((a) => a.action)).toContain("approval.draft_failed");
   });
 
+  it("승인 완료(approved)된 기안은 새 문서를 만들지 않고 기존 건을 돌려준다", async () => {
+    const o = await makeOrder("APPROVAL_DRAFTED");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "order",
+      attemptNo: 1,
+      approvalId: "AID-approved",
+      approvalKey: "K-approved",
+      popupUrl: "http://mock.test/approved",
+      status: "approved",
+      stateNonce: "n",
+      stateExpiresAt: new Date(Date.now() + 60_000),
+    });
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    expect(res.reused).toBe(true);
+    expect(res.approvalId).toBe("AID-approved");
+    expect(res.popupUrl).toBe("http://mock.test/approved");
+    expect(calls).toHaveLength(0);
+    const atts = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(atts).toHaveLength(1);
+  });
+
   it("빈/공백 stateSecret은 기안을 거부한다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
@@ -678,7 +707,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(audits.map((a) => a.action)).toContain("step.retried");
   });
 
-  it("동시 기안 호출은 하나의 문서만 만들고 둘 다 같은 결과를 받는다", async () => {
+  it("동시 기안 호출은 같은 시도 행으로 수렴하고 둘 다 같은 결과를 받는다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
     await attachPdf(o.id);
@@ -691,8 +720,17 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       draftApproval(db, storage, hiworks, o.id, "order", opts),
       draftApproval(db, storage, hiworks, o.id, "order", opts),
     ]);
+    // 두 호출 모두 최종 기안 행의 같은 결과를 받는다
+    expect(a.attemptId).toBe(b.attemptId);
     expect(a.approvalId).toBe(b.approvalId);
-    expect(calls).toHaveLength(1);
+    expect(a.popupUrl).toBe(b.popupUrl);
+    // 외부 호출은 잠금 밖이라 동시 재개 시 POST가 두 번 나갈 수 있다 —
+    // 같은 멱등키로 보내고 결과는 하나의 시도 행으로 수렴한다
+    expect(calls.length).toBeGreaterThanOrEqual(1);
+    const keys = calls.map(
+      (c) => JSON.parse(String(c.init?.body)).idempotency_key,
+    );
+    expect(new Set(keys).size).toBe(1);
     const atts = await db
       .select()
       .from(schema.approvalAttempts)
