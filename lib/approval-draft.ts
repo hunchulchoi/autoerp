@@ -534,14 +534,10 @@ export async function draftApproval(
 
         const latest = await latestAttempt(tx as DbLike);
 
-        // 진행 중이고 state가 충분히 유효한 기안이 있으면 같은 팝업을 돌려준다.
-        // 이미 상신(in_progress)·승인(approved)된 기안은 state 만료와 무관하게
-        // 새 문서를 만들지 않는다. rejected/canceled/deleted 문서와
-        // 만료(임박)한 drafted 기안만 재기안한다
-        if (
-          isReusableAttempt(latest, minExpiry()) ||
-          isSubmittedAttempt(latest)
-        ) {
+        // 재사용 가능한 시도의 결과 반환 — 잔존 실패 표시 정리·finalize 전이
+        // 복구·누락 감사 보충까지 여기서 한다(완료자의 ③b와 잠금 아래에서
+        // 직렬화되므로 감사가 중복되지 않는다)
+        const finishReused = async (att: ReusableAttempt) => {
           // 기안이 남아 있는데 이전 실패 표시만 남은 건은 정리한다
           if (order.failedStep === def.step) {
             await tx
@@ -577,7 +573,7 @@ export async function draftApproval(
           const logged = draftedLogs.some(
             (a) =>
               (a.detail as { attemptId?: string } | null)?.attemptId ===
-              latest.id,
+              att.id,
           );
           if (!logged) {
             await recordAudit(tx as DbLike, {
@@ -586,15 +582,26 @@ export async function draftApproval(
               action: "approval.drafted",
               detail: {
                 docType,
-                attemptId: latest.id,
-                attemptNo: latest.attemptNo,
-                approvalId: latest.approvalId,
+                attemptId: att.id,
+                attemptNo: att.attemptNo,
+                approvalId: att.approvalId,
                 recovered: true,
                 statusSkipped: moved.length === 0 || undefined,
               },
             });
           }
-          return { kind: "reused" as const, attempt: latest };
+          return { kind: "reused" as const, attempt: att };
+        };
+
+        // 진행 중이고 state가 충분히 유효한 기안이 있으면 같은 팝업을 돌려준다.
+        // 이미 상신(in_progress)·승인(approved)된 기안은 state 만료와 무관하게
+        // 새 문서를 만들지 않는다. rejected/canceled/deleted 문서와
+        // 만료(임박)한 drafted 기안만 재기안한다
+        if (
+          isReusableAttempt(latest, minExpiry()) ||
+          isSubmittedAttempt(latest)
+        ) {
+          return finishReused(latest);
         }
 
         if (!def.allowedFrom.includes(order.status)) {
@@ -613,6 +620,30 @@ export async function draftApproval(
           isInflightAttempt(latest) ||
           isRecentlyExpiredAttempt(latest, reclaimGraceMs)
         ) {
+          // 기다리던 시도가 진행 중인 새 attempt로 교체됐다 — 새 시도를
+          // 이어서 기다리기 전에 옛 행의 확정 결과를 먼저 확인한다. 옛 행은
+          // 지워지지 않으므로 id로 조회한다 — 확인 없이 넘기면 옛 행의
+          // lastError가 새 시도의 "결과 불명"으로 덮인다
+          if (waitedAttemptId && latest.id !== waitedAttemptId) {
+            const prev = await tx
+              .select()
+              .from(schema.approvalAttempts)
+              .where(eq(schema.approvalAttempts.id, waitedAttemptId))
+              .limit(1)
+              .then((r) => r[0]);
+            if (
+              isReusableAttempt(prev, minExpiry()) ||
+              isSubmittedAttempt(prev)
+            ) {
+              return finishReused(prev);
+            }
+            if (prev?.approvalId != null) {
+              throw new Error(
+                `기안 문서(${prev.approvalId})를 재사용할 수 없다(종결 또는 만료) — 명시적 재시도로 재기안할 것`,
+              );
+            }
+            if (prev?.lastError) throw new Error(prev.lastError);
+          }
           return { kind: "inflight" as const, attemptId: latest.id };
         }
 
@@ -882,12 +913,19 @@ export async function draftApproval(
         await tx.execute(lockSql);
         // 원격 연결은 먼저 도착한 호출이 쓴다 — 패자도 자기 문서의 ID를 남겨
         // 고아 추적이 가능하게 한다(③b에서 고아 감사).
+        // 토큰으로 쓰기를 막지 않는다 — 같은 행을 재개한 형제의 요청은 같은
+        // state·멱등키·본문이므로 이전 소유자의 늦은 응답도 이 attempt의
+        // 유효한 결과다. 여기서 막으면 형제가 실패한 뒤 도착한 유일한 원격
+        // 문서까지 고아가 돼 재POST를 강제한다. 대신 연결에 성공하면 이전
+        // 실패 마커(lastError)는 지운다 — 문서가 있으면 그 시도는 실패가
+        // 아니다
         const wrote = await tx
           .update(schema.approvalAttempts)
           .set({
             approvalId: res.approvalId,
             approvalKey: res.approvalKey,
             popupUrl: res.popupUrl,
+            lastError: null,
             updatedAt: new Date(),
           })
           .where(

@@ -707,6 +707,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       "order",
       graceOpts,
     );
+    void pending.catch(() => {}); // 핸들러 부착 전 거부가 unhandled로 잡히지 않게
     // 대기자가 "리스 만료·오류 없음"을 본 뒤 재-claim하기 직전에 형제의 실패가
     // 커밋되는 창을 재현한다 — advisory 잠금을 선점해 대기자의 claim을 붙잡고,
     // 그 사이에 lastError를 쓴다
@@ -809,6 +810,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       ...opts,
       reclaimGraceMs: 100,
     });
+    void pending.catch(() => {});
     // 대기 중에 다른 호출이 만료된 시도를 넘겨 더 새 attempt를 만들고
     // 그것마저 결과 없이 멈춘 상태(리스 만료)를 재현한다
     await new Promise((r) => setTimeout(r, 750));
@@ -857,6 +859,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       ...opts,
       reclaimGraceMs: 100,
     });
+    void pending.catch(() => {});
     // 대기 중에 소유자의 실패 마커가 붙고 다른 호출이 더 새 attempt로
     // 교체한다 — 최신 행만 보면 옛 행의 실패를 놓친다
     await new Promise((r) => setTimeout(r, 750));
@@ -875,6 +878,56 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       status: "drafted",
     });
     // 대기자는 기다린 행의 확정 실패를 그대로 받는다 — 결과 불명이 아니다
+    await expect(pending).rejects.toThrow("old sibling failure");
+    expect(calls).toHaveLength(0);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBeNull();
+  });
+
+  it("교체한 새 시도가 진행 중이어도 기다린 옛 행의 lastError를 먼저 전파한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const [att1] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: new Date(Date.now() + 600),
+        leaseToken: "sibling-token",
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const pending = draftApproval(db, storage, hiworks, o.id, "order", {
+      ...opts,
+      reclaimGraceMs: 100,
+    });
+    void pending.catch(() => {});
+    // 소유자가 실패 마커를 남기고, 다른 호출이 리스 유효한 새 attempt로
+    // 교체한다 — inflight 반환이 옛 행 확인보다 먼저면 실패가 덮인다
+    await new Promise((r) => setTimeout(r, 750));
+    await db
+      .update(schema.approvalAttempts)
+      .set({ lastError: "old sibling failure", leaseToken: null })
+      .where(eq(schema.approvalAttempts.id, att1.id));
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "order",
+      attemptNo: 2,
+      stateNonce: "seed-nonce-2",
+      stateExpiresAt: new Date(Date.now() + 3_600_000),
+      leaseExpiresAt: new Date(Date.now() + 30_000), // 진행 중인 새 호출
+      leaseToken: "live-token",
+      status: "drafted",
+    });
     await expect(pending).rejects.toThrow("old sibling failure");
     expect(calls).toHaveLength(0);
     const [order] = await db
@@ -905,6 +958,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     const calls: FetchCall[] = [];
     const hiworks = makeHiworks(okHandler, calls);
     const pending = draftApproval(db, storage, hiworks, o.id, "order", opts);
+    void pending.catch(() => {});
     // 형제가 완료해 연결을 커밋(③a)한다 — 대기자의 다음 폴링이 이를 본다
     await new Promise((r) => setTimeout(r, 250));
     await db
@@ -968,6 +1022,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       ...opts,
       reclaimGraceMs: 100,
     });
+    void pending.catch(() => {});
     // 대기 중에 주문이 취소됐다 — 재-claim이 InvalidTransition으로 끝난다
     await new Promise((r) => setTimeout(r, 150));
     await db
@@ -1141,6 +1196,63 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     const orphanId = (orphan?.detail as { approvalId?: string })?.approvalId;
     expect(orphanId).toBeTruthy();
     expect(orphanId).not.toBe(r1.value.approvalId);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("APPROVAL_DRAFTED");
+    expect(order.failedStep).toBeNull();
+  });
+
+  it("같은 행을 인계한 호출의 HTTP 도중 이전 소유자의 늦은 응답이 도착하면 그 문서를 채택한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    let n = 0;
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(async () => {
+      const seq = ++n;
+      // 첫 호출은 리스+유예가 지나 인계된 뒤에야 응답하고, 인계 호출은 그보다
+      // 더 늦게 응답한다 — 이전 소유자의 ③a가 새 소유자의 HTTP 도중에 돈다
+      await new Promise((r) => setTimeout(r, 800));
+      return new Response(
+        JSON.stringify({
+          approval_key: "KEY-X",
+          approval_id: seq === 1 ? "AID-STALE" : "AID-TAKEOVER",
+          login_url: "http://mock.test/popup",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }, calls);
+    const leaseOpts = { ...opts, draftLeaseMs: 200, reclaimGraceMs: 50 };
+    const slow = draftApproval(db, storage, hiworks, o.id, "order", leaseOpts);
+    // 리스+유예가 확실히 지난 뒤 시작해야 인계(재개) 경로를 탄다 — 경계에서
+    // 시작하면 대기자로 빠진다
+    await new Promise((r) => setTimeout(r, 600));
+    const take = draftApproval(db, storage, hiworks, o.id, "order", leaseOpts);
+    const [r1, r2] = await Promise.allSettled([slow, take]);
+    expect(r1.status).toBe("fulfilled");
+    expect(r2.status).toBe("fulfilled");
+    if (r1.status !== "fulfilled" || r2.status !== "fulfilled") return;
+    // 같은 행 재개는 같은 state·멱등키의 요청 — 먼저 도착한 응답의 문서를
+    // 채택하고, 인계 호출은 그 결과로 수렴한다(늦은 응답도 행을 덮지 않고
+    // 자기 문서만 고아로 남긴다)
+    expect(r1.value.approvalId).toBe("AID-STALE");
+    expect(r2.value.approvalId).toBe("AID-STALE");
+    expect(calls).toHaveLength(2);
+    const atts = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(atts).toHaveLength(1); // 같은 행 재개 — 새 attempt 없음
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const orphan = audits.find((a) => a.action === "approval.draft_orphan");
+    expect((orphan?.detail as { approvalId?: string })?.approvalId).toBe(
+      "AID-TAKEOVER",
+    );
     const [order] = await db
       .select()
       .from(schema.purchaseOrders)
@@ -1398,6 +1510,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       "order",
       raceOpts,
     );
+    void first.catch(() => {});
     // attempt1의 stateTtl(3s)이 재사용 버퍼(1.5s)에 들어가고 리스+유예도
     // 지난 시점에 새 호출 — 같은 행 재개가 아니라 새 attempt를 만든다
     await new Promise((r) => setTimeout(r, 2200));
@@ -1468,6 +1581,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       "order",
       raceOpts,
     );
+    void first.catch(() => {});
     // attempt1의 stateTtl이 재사용 버퍼에 들어가고 리스+유예도 지난 시점에
     // 새 호출 — 새 attempt(2)를 만들어 실패한다
     await new Promise((r) => setTimeout(r, 2200));
@@ -1530,6 +1644,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       );
     }, calls);
     const pending = draftApproval(db, storage, hiworks, o.id, "order", opts);
+    void pending.catch(() => {});
     // claim 커밋을 폴링으로 기다린다 — 응답 도착(600ms) 전에 시도 행이 필요
     let att: typeof schema.approvalAttempts.$inferSelect | undefined;
     for (let i = 0; i < 8 && !att; i++) {
