@@ -14,6 +14,7 @@ export const AUDIT_ACTIONS = [
   "pdf.failed", // 발주서 PDF 생성 실패 (재시도 가능)
   "approval.drafted", // 기안 생성 (품의/날인/선금)
   "approval.draft_failed", // 기안 생성 실패 (재시도 가능)
+  "approval.draft_orphan", // 동시 기안의 패자 응답 — 원격에만 남은 문서
   "approval.submitted", // 담당자 상신 (콜백 progress)
   "approval.completed", // 결재 승인 확정 (콜백+재조회 일치)
   "approval.rejected", // 결재 반려

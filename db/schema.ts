@@ -276,6 +276,10 @@ export const approvalAttempts = pgTable(
      *  시도 행은 기안 호출 전에 선커밋되므로 항상 채워진다 */
     stateNonce: text("state_nonce").notNull(),
     stateExpiresAt: timestamp("state_expires_at", { withTimezone: true }).notNull(),
+    /** 진행 중인 기안 호출의 리스 — 이 시각 전까지 다른 호출은 같은 시도를
+     *  재개하지 않고 완료를 기다린다(멱등키 미지원 서버의 이중 기안 방지).
+     *  호출 실패·완료 시 해제(NULL), 크래시 시 만료까지 대기 후 재개 */
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
     status: text("status", { enum: APPROVAL_ATTEMPT_STATUSES }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()

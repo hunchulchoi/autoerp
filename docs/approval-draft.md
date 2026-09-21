@@ -10,8 +10,9 @@
   API를 같은 인터페이스로 호출.
 - `lib/approval-draft.ts` — 기안 서비스 + state payload 생성/검증 +
   문서 본문 빌더.
-- `db/schema.ts` — `approval_attempts.popup_url` 컬럼 추가(마이그레이션 0007),
-  감사 액션 `approval.draft_failed` 추가.
+- `db/schema.ts` — `approval_attempts.popup_url`(0007)·`state_nonce`/
+  `state_expires_at` NOT NULL(0008)·`lease_expires_at`(0009) 추가,
+  감사 액션 `approval.draft_failed`·`approval.draft_orphan` 추가.
 - `lib/order-pdf.ts` — `FileStorage`에 `get(key)` 추가(기안 첨부용 읽기).
 
 ## 하이웍스 어댑터
@@ -49,13 +50,19 @@
 
 1. `pg_advisory_xact_lock(hashtextextended(orderId:docType, 0))` — 동시 기안
    직렬화. 64비트 해시로 무관한 주문 간 충돌 대기를 줄인다.
-2. 최신 시도 행 조회 — `approvalId`·`popupUrl`이 있고 상태가
-   `drafted`/`in_progress`이며 `stateExpiresAt`까지 여유(5분 버퍼, TTL 절반
-   상한)이 있으면 기존 기안을 멱등 반환(`reused: true`). 이미 `approved`인
-   기안도 새 문서를 만들지 않고 그대로 반환한다. 잔존 `failedStep`은 이때
-   정리한다. 반려·취소·삭제된 문서와 **만료(임박) 기안**은 재기안한다(만료
-   state로 상신되면 콜백이 `expired`로 거부된다).
-3. 상태 확인 — 문서 종류별 허용 상태가 아니면 `InvalidTransitionError`:
+2. 최신 시도 행 조회 — `approvalId`·`popupUrl`이 있고 상태가 `drafted`이며
+   `stateExpiresAt`까지 여유(5분 버퍼, TTL 절반 상한)가 있으면 기존 기안을
+   멱등 반환(`reused: true`). `in_progress`·`approved` 기안은 **state 만료와
+   무관하게** 새 문서를 만들지 않고 그대로 반환한다(이미 결재선이 도는
+   문서를 재기안하면 중복 결재다). 잔존 `failedStep`은 이때 정리한다.
+   반려·취소·삭제된 문서와 **만료(임박) 기안**은 재기안한다(만료 state로
+   상신되면 콜백이 `expired`로 거부된다).
+3. 리스 확인 — `approvalId` 없는 pending 시도의 `leaseExpiresAt`이 유효하면
+   다른 호출이 지금 기안 HTTP를 치는 중이다. 잠금을 풀고 밖에서 그 시도의
+   완료를 폴링해 그 결과로 수렴한다(완료 시 `reused: true` 반환). 형제가
+   죽어 리스가 만료되면 같은 행을 재개한다. 멱등키를 무시하는 서버에서도
+   이중 기안을 막는 장치다.
+4. 상태 확인 — 문서 종류별 허용 상태가 아니면 `InvalidTransitionError`:
 
    | docType  | 허용 상태                        | 성공 시 전이       | 실패 단계        |
    |----------|----------------------------------|--------------------|------------------|
@@ -63,31 +70,41 @@
    | pi_seal  | PI_RECEIVED, SEAL_DRAFTED        | SEAL_DRAFTED       | SEAL_DRAFT       |
    | advance  | ADVANCE_SCHEDULED, ADVANCE_DRAFTED | ADVANCE_DRAFTED    | ADVANCE_DRAFT    |
 
-4. 본문 준비 — 공장·라인을 읽어 문서 본문을 만든다. `order`는 `order_files`의
+5. 본문 준비 — 공장·라인을 읽어 문서 본문을 만든다. `order`는 `order_files`의
    `order_pdf`가 필수(없으면 실패로 기록). `pi_seal`은 `pi` 파일이 있으면
-   첨부 대상으로 잡고, `advance`는 첨부 없음. 파일 **읽기는 하지 않는다**
-   (트랜잭션 안에서 I/O를 하지 않는다).
-5. 시도 행 확보 → **커밋**. 커밋됐지만 기안 결과(`approvalId`)가 없는
-   미만료 시도가 있으면(이전 호출이 claim 후 죽은 경우) 새 행을 만들지 않고
-   그 행을 재개한다 — 멱등키도 그 `attemptNo` 기반이라 동일하다.
-   새 시도는 `attemptId`(멱등키 해시 UUID)·`stateNonce`(멱등키 HMAC)·
-   `stateExpiresAt`을 결정론적으로 만들어 커밋한다.
+   첨부 대상으로 잡고, `advance`는 첨부 없음. `advance`는 `advanceAmount`·
+   `advanceRequestDate`가 없으면 본문이 빈 문서가 되므로 기안을 거부하고
+   실패 단계를 남긴다. 파일 **읽기는 하지 않는다**(트랜잭션 안에서 I/O를
+   하지 않는다).
+6. 시도 행 확보 → **커밋**. 커밋됐지만 기안 결과(`approvalId`)가 없는
+   미만료·리스 만료 시도가 있으면(이전 호출이 claim 후 죽은 경우) 새 행을
+   만들지 않고 그 행에 새 리스를 잡아 재개한다 — 멱등키도 그 `attemptNo`
+   기반이라 동일하다. 새 시도는 `attemptId`(멱등키 해시 UUID)·`stateNonce`
+   (멱등키 HMAC)·`stateExpiresAt`·`leaseExpiresAt`(기본 60초,
+   `draftLeaseMs`)을 결정론적으로 만들어 커밋한다.
 
 **② 외부 호출(잠금 없음)** — `storage.get`으로 첨부를 읽고
 `hiworks.draftDocument`를 보낸다. 커넥션을 점유하지 않으므로 호출 기록의
-`external_calls` insert와 풀을 두고 상호 대기하지 않는다. 하이웍스가
-`idempotency_key`를 중복 제거하면 동시에 나간 두 요청도 같은 문서로 수렴한다.
+`external_calls` insert와 풀을 두고 상호 대기하지 않는다.
 
 **③ finalize 트랜잭션** — 다시 잠금을 잡고:
 
-6. **조건부 기록** — 자기 시도 행에 `approvalId`가 아직 NULL일 때만
-   `approvalId/approvalKey/popupUrl`을 쓴다. 이미 채워져 있으면(다른 호출이
-   같은 시도를 먼저 완료) 덮어쓰지 않는다.
-7. 최신 시도 재검증 — 내 시도가 최신으로 살아있으면 주문 상태를
-   `allowedFrom` 가드(`WHERE status IN (…)`)로 전이하고 `approval.drafted`
-   감사 로그를 쓴다. 다른 호출이 더 새로운 시도로 완료했거나 내 시도가
-   만료·대체됐으면 내 응답은 버리고 최신 행의 결과로 수렴한다(고아 원격
-   문서가 남을 수 있음 — 멱등키 중복 제거가 방지 수단).
+7. **조건부 기록 + 리스 해제** — 자기 시도 행에 `approvalId`가 아직 NULL일
+   때만 `approvalId/approvalKey/popupUrl`을 쓰고 리스를 해제한다. 이 연결
+   기록은 **어떤 경쟁 결과에서도 커밋으로 남는다** — 만들어진 원격 문서의
+   ID를 잃으면 고아를 추적할 방법이 없어지기 때문이다.
+8. 최신 시도 재검증 — 내 시도가 최신이고 내가 처음 채운 경우만 상태 전이를
+   한다:
+   - 형제가 **같은 행**을 먼저 채웠으면 전이·감사 없이 그 결과로 수렴
+     (`reused: true`). 응답의 `approvalId`가 다르면(멱등키 미지원 서버가
+     별도 문서를 만든 경우) `approval.draft_orphan` 감사를 남긴다.
+   - **더 새로운 시도**가 있으면: 완료됐으면 그 결과로 수렴, 진행 중이면
+     리스 대기로 수렴. 내 문서는 고아로 감사 기록.
+   - 내 시도가 만료·종결됐으면 연결만 보존하고 "재기안 필요" 오류.
+9. 상태 전이는 `allowedFrom` 가드(`WHERE status IN (…)`)로 한다 —
+   claim~finalize 사이에 취소·진행된 주문을 되돌리지 않는다. 전이를
+   건너뛰어도 문서 연결과 `approval.drafted` 감사(`statusSkipped` 표시)는
+   남는다.
 
 반환: `{ attemptId, approvalId, approvalKey, popupUrl, reused }` — 호출부는
 `popupUrl`을 담당자에게 보여준다.
@@ -114,17 +131,21 @@
 - 멱등키는 결정론적(`approval-draft-{orderId}-{docType}-{attemptNo}`)으로
   본문에 실어낸다. 시도 행 선커밋으로 expiresAt까지 보존되므로 재시도
   state가 바이트 단위로 동일하다.
-- 주의: 하이웍스가 멱등키를 무시하고 새 문서를 만들면 고아 문서가 남을 수
-  있다 — Mock은 중복 제거를 지원하지 않는다. 운영 연동 시 서버측 중복
-  제거를 반드시 확인한다.
+- 리스가 정상 동작하는 한 같은 시도의 POST는 한 번만 나간다. 남은 고아
+  경로: 호출 프로세스가 리스 만료 전에 죽었다고 오인될 만큼 오래 걸린 경우
+  (fetchTimeout×재시도보다 긴 정체), 또는 서버가 문서를 만들고도 응답을
+  유실한 경우 — 이 때 만들어진 문서는 시도 행의 `approvalId` 또는
+  `approval.draft_orphan` 감사로 추적된다. 운영 연동 시 서버측
+  `idempotency_key` 중복 제거 지원 여부를 반드시 확인한다.
 
 ### 동시성
 
-- advisory 잠금으로 claim·finalize를 각각 직렬화. 두 호출이 동시에 같은
-  pending 시도를 재개하면 같은 멱등키로 POST가 두 번 나갈 수 있다 —
-  하이웍스가 `idempotency_key`를 중복 제거하면 같은 문서로 수렴하고,
-  finalize의 조건부 기록(`approvalId IS NULL`일 때만 씀)으로 먼저 쓴 쪽의
-  값을 유지해 결과 행 하나로 수렴한다.
+- advisory 잠금으로 claim·finalize를 각각 직렬화하고, `leaseExpiresAt` 리스가
+  진행 중인 외부 호출 구간을 보호한다 — 패자는 재개하지 않고 완료를 폴링해
+  같은 기안으로 수렴한다. 멱등키를 무시하는 서버에서도 POST는 한 번만 나간다.
+- 리스는 finalize·실패 마킹에서 해제한다 — 호출 실패 직후 재시도가 리스
+  만료(기본 60초)를 기다리지 않는다. 호출 프로세스가 통째로 죽은 경우만
+  리스 만료까지 기다렸다가 재개한다.
 - 행 잠금(FOR UPDATE)을 쓰지 않는 이유: 기안 호출 기록(`external_calls` insert)
   이 다른 커넥션에서 `purchase_orders` FK의 FOR KEY SHARE를 요구해 데드락된다.
 - HTTP 호출 동안에는 잠금도 DB 커넥션도 잡지 않는다 — 잠금 안에서 HTTP를
@@ -161,14 +182,19 @@
   callbackUrl: "…/api/approval/callback", // Mock이 전이 콜백을 보낼 주소
   stateSecret: "…",                       // 서버 비밀키(.env, 커밋 금지)
   formIds: { order: "…", pi_seal: "…", advance: "…" }, // 고객 제공 양식 ID
-  stateTtlMs: 24 * 60 * 60_000            // 기본 24h
+  stateTtlMs: 24 * 60 * 60_000,           // 기본 24h
+  draftLeaseMs: 60_000                    // 진행 중 호출 리스 — 기안 HTTP
+                                        // 최대 시간(fetchTimeout×재시도)보다 길게
 }
 ```
 
 ## 감사 로그
 
-- `approval.drafted` — docType·attemptId·attemptNo·approvalId.
+- `approval.drafted` — docType·attemptId·attemptNo·approvalId
+  (+`statusSkipped`: 주문이 허용 상태를 이미 벗어나 전이를 건너뛴 경우).
 - `approval.draft_failed` — docType·step·error(500자 절단).
+- `approval.draft_orphan` — 동시 기안 경쟁의 패자 응답. 로컬 결과로 채택되지
+  못하고 하이웍스에만 남은 문서의 approvalId를 기록한다(운영 취소 대상).
 - `step.retried` — 같은 실패 단계 재실행.
 
 ## 남은 것 (후속 이슈)

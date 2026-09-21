@@ -24,8 +24,8 @@ export interface HiworksConfig {
   /** 외부 호출 재시도 정책 (기본 withRetry 기본값) */
   retry?: RetryOptions;
   /**
-   * 개별 HTTP 호출 타임아웃 — 기안은 DB 트랜잭션·잠금 안에서 호출되므로
-   * 무한 대기하면 커넥션 풀을 묶는다. 기본 15초.
+   * 개별 HTTP 호출 타임아웃 — 느린 하이웍스 응답이 작업을 무한 점유하지
+   * 않게 상한을 둔다(기안 리스의 상한이기도 하다). 기본 15초.
    */
   fetchTimeoutMs?: number;
 }

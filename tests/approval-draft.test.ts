@@ -466,6 +466,35 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(audits.map((a) => a.action)).toContain("approval.draft_failed");
   });
 
+  it("이미 상신(in_progress)된 기안은 state가 만료돼도 새 문서를 만들지 않는다", async () => {
+    const o = await makeOrder("APPROVAL_IN_PROGRESS");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "order",
+      attemptNo: 1,
+      approvalId: "AID-prog",
+      approvalKey: "K-prog",
+      popupUrl: "http://mock.test/prog",
+      status: "in_progress",
+      stateNonce: "n",
+      // state는 이미 만료됐지만 결재선이 도는 문서는 그대로 유효하다
+      stateExpiresAt: new Date(Date.now() - 1000),
+    });
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    expect(res.reused).toBe(true);
+    expect(res.approvalId).toBe("AID-prog");
+    expect(calls).toHaveLength(0);
+    const atts = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(atts).toHaveLength(1);
+  });
+
   it("승인 완료(approved)된 기안은 새 문서를 만들지 않고 기존 건을 돌려준다", async () => {
     const o = await makeOrder("APPROVAL_DRAFTED");
     await makeLine(o.id);
@@ -603,6 +632,44 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(order.status).toBe("SEAL_DRAFTED");
   });
 
+  it("pi_seal: PI 파일이 있으면 첨부해 보낸다", async () => {
+    const o = await makeOrder("PI_RECEIVED");
+    await makeLine(o.id);
+    const piKey = `orders/${o.id}/pi-1.pdf`;
+    await storage.put(piKey, Buffer.from("%PDF-pi"));
+    await db.insert(schema.orderFiles).values({
+      orderId: o.id,
+      kind: "pi",
+      fileName: "pi-scan.pdf",
+      s3Key: piKey,
+    });
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    await draftApproval(db, storage, hiworks, o.id, "pi_seal", opts);
+    const body = JSON.parse(String(calls[0].init?.body));
+    expect(body.files).toHaveLength(1);
+    expect(body.files[0].name).toBe("pi-scan.pdf");
+    expect(Buffer.from(body.files[0].base64, "base64").toString()).toBe(
+      "%PDF-pi",
+    );
+  });
+
+  it("advance: 선금 요청액·요청일이 없으면 기안하지 않고 실패 단계를 기록한다", async () => {
+    const o = await makeOrder("ADVANCE_SCHEDULED");
+    await makeLine(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "advance", opts),
+    ).rejects.toThrow(/선금/);
+    expect(calls).toHaveLength(0);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.failedStep).toBe("ADVANCE_DRAFT");
+  });
+
   it("advance: ADVANCE_SCHEDULED → ADVANCE_DRAFTED", async () => {
     const o = await makeOrder("ADVANCE_SCHEDULED", {
       advanceAmount: 15_000,
@@ -724,18 +791,24 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(a.attemptId).toBe(b.attemptId);
     expect(a.approvalId).toBe(b.approvalId);
     expect(a.popupUrl).toBe(b.popupUrl);
-    // 외부 호출은 잠금 밖이라 동시 재개 시 POST가 두 번 나갈 수 있다 —
-    // 같은 멱등키로 보내고 결과는 하나의 시도 행으로 수렴한다
-    expect(calls.length).toBeGreaterThanOrEqual(1);
-    const keys = calls.map(
-      (c) => JSON.parse(String(c.init?.body)).idempotency_key,
-    );
-    expect(new Set(keys).size).toBe(1);
+    // 리스가 진행 중인 호출을 보호한다 — 패자는 재개하지 않고 완료를 기다려
+    // 멱등키 미지원 서버에서도 POST가 한 번만 나간다
+    expect(calls).toHaveLength(1);
+    // 승자는 reused:false, 패자는 true — 정확히 한 번만 새로 기안된다
+    expect([a.reused, b.reused].sort()).toEqual([false, true]);
     const atts = await db
       .select()
       .from(schema.approvalAttempts)
       .where(eq(schema.approvalAttempts.orderId, o.id));
     expect(atts).toHaveLength(1);
+    // approval.drafted 감사 로그도 한 번만 — 패자의 중복 기록이 없다
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(
+      audits.filter((x) => x.action === "approval.drafted"),
+    ).toHaveLength(1);
   });
 
   it("external_calls에 provider=hiworks로 기록되고 state는 남지 않는다", async () => {
