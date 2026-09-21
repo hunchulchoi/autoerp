@@ -303,6 +303,9 @@ describe("runExternalCall (mock)", () => {
         // uri를 포함하는 키 — 문자열 스크럽을 건너뛰면 값 안의 비밀이 새나간다
         securityMessage: "Bearer SENTINEL_TOK password=SENTINEL_PW",
         redirectUri: "https://app.test/cb?state=SENTINEL_STATE",
+        // 상대·프로토콜 상대 URL도 쿼리·프래그먼트를 남기지 않는다
+        popupUrl: "/approval/popup?code=SENTINEL_CODE#SENTINEL_FRAG",
+        loginUrl: "//cdn.test/x?token=SENTINEL_T2",
       }),
       { sleep },
     );
@@ -310,6 +313,8 @@ describe("runExternalCall (mock)", () => {
     expect(String(s.securityMessage)).not.toContain("SENTINEL_TOK");
     expect(String(s.securityMessage)).not.toContain("SENTINEL_PW");
     expect(s.redirectUri).toBe("https://app.test/cb");
+    expect(s.popupUrl).toBe("/approval/popup");
+    expect(s.loginUrl).toBe("//cdn.test/x");
   });
 
   it("하이픈 키(api-key·x-api-key)도 마스킹한다", async () => {

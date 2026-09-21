@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { createDb, schema } from "../db";
 import {
   buildApprovalDocument,
@@ -307,17 +307,26 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
   }
 
   afterAll(async () => {
-    for (const id of orderIds) {
+    if (orderIds.length) {
+      // 테이블당 한 번의 DELETE로 정리 — 순차 반복은 훅 타임아웃을 넘긴다
       await db
         .delete(schema.approvalAttempts)
-        .where(eq(schema.approvalAttempts.orderId, id));
-      await db.delete(schema.orderLines).where(eq(schema.orderLines.orderId, id));
-      await db.delete(schema.orderFiles).where(eq(schema.orderFiles.orderId, id));
-      await db.delete(schema.auditLogs).where(eq(schema.auditLogs.orderId, id));
+        .where(inArray(schema.approvalAttempts.orderId, orderIds));
+      await db
+        .delete(schema.orderLines)
+        .where(inArray(schema.orderLines.orderId, orderIds));
+      await db
+        .delete(schema.orderFiles)
+        .where(inArray(schema.orderFiles.orderId, orderIds));
+      await db
+        .delete(schema.auditLogs)
+        .where(inArray(schema.auditLogs.orderId, orderIds));
       await db
         .delete(schema.externalCalls)
-        .where(eq(schema.externalCalls.orderId, id));
-      await db.delete(schema.purchaseOrders).where(eq(schema.purchaseOrders.id, id));
+        .where(inArray(schema.externalCalls.orderId, orderIds));
+      await db
+        .delete(schema.purchaseOrders)
+        .where(inArray(schema.purchaseOrders.id, orderIds));
     }
     if (ids.item) await db.delete(schema.items).where(eq(schema.items.id, ids.item));
     if (ids.user) await db.delete(schema.users).where(eq(schema.users.id, ids.user));
@@ -711,6 +720,76 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(order.lastError).not.toContain("err-A");
   });
 
+  it("인계된 시도에 대한 이전 소유자의 늦은 실패는 감사도 남기지 않아 최신 실패의 복구를 막지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    let n = 0;
+    const hiworks = makeHiworks(async () => {
+      const i = ++n;
+      if (i === 1) {
+        await new Promise((r) => setTimeout(r, 500));
+        return new Response(JSON.stringify({ error: "err-A-late" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (i === 2) {
+        return new Response(JSON.stringify({ error: "err-B" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return okHandler();
+    }, calls);
+    const leaseOpts = { ...opts, draftLeaseMs: 100, reclaimGraceMs: 50 };
+    const pending = draftApproval(
+      db,
+      storage,
+      hiworks,
+      o.id,
+      "order",
+      leaseOpts,
+    );
+    void pending.catch(() => {});
+    await new Promise((r) => setTimeout(r, 250));
+    // 인계 호출 B — 실패 감사(㉡)만 actor FK 위반으로 유실시킨다
+    await expect(
+      draftApproval(
+        db,
+        storage,
+        hiworks,
+        o.id,
+        "order",
+        leaseOpts,
+        randomUUID(), // 존재하지 않는 actor → 감사 insert 실패
+      ),
+    ).rejects.toThrow("err-B");
+    await expect(pending).rejects.toThrow("err-A-late");
+    // A의 늦은 실패는 감사도 남기지 않는다 — 남겼으면 attemptId 중복 검사가
+    // B의 유실 감사 복구를 막는다
+    let audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(
+      audits.filter((a) => a.action === "approval.draft_failed"),
+    ).toHaveLength(0);
+    // 명시적 재시도가 같은 행을 재개하면 B의 실패 감사가 복구된다
+    await draftApproval(db, storage, hiworks, o.id, "order", leaseOpts);
+    audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const failed = audits.filter((a) => a.action === "approval.draft_failed");
+    expect(failed).toHaveLength(1);
+    const fd = failed[0].detail as { error?: string; recovered?: boolean };
+    expect(fd.error).toContain("err-B");
+    expect(fd.error).not.toContain("err-A");
+    expect(fd.recovered).toBe(true);
+  });
+
   it("진행 중 호출이 성공하면 대기자는 그 결과로 수렴한다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
@@ -1089,8 +1168,13 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     });
     void pending.catch(() => {});
     // 소유자 실패 마커 + 다른 호출이 문서를 만든 뒤 종결된 새 attempt로 교체 —
-    // 최신 행의 종결 안내가 옛 행의 확정 실패를 가리면 안 된다
-    await new Promise((r) => setTimeout(r, 750));
+    // 최신 행의 종결 안내가 옛 행의 확정 실패를 가리면 안 된다.
+    // advisory 잠금을 선점해 대기자의 재-claim이 커밋 이전에 미끄러지지
+    // 않게 한다
+    await new Promise((r) => setTimeout(r, 250));
+    const lock = postgres(process.env.DATABASE_URL!, { max: 1 });
+    await lock`select pg_advisory_lock(hashtextextended(${o.id} || ':order', 0))`;
+    await new Promise((r) => setTimeout(r, 700)); // 대기자 claim이 잠금 대기에 들어감
     await db
       .update(schema.approvalAttempts)
       .set({ lastError: "old sibling failure", leaseToken: null })
@@ -1106,6 +1190,9 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       popupUrl: "http://mock.test/popup",
       status: "canceled", // 연결됐지만 곧바로 종결된 문서
     });
+    await new Promise((r) => setTimeout(r, 200));
+    await lock`select pg_advisory_unlock(hashtextextended(${o.id} || ':order', 0))`;
+    await lock.end();
     await expect(pending).rejects.toThrow("old sibling failure");
     expect(calls).toHaveLength(0);
   });

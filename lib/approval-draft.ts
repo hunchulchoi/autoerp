@@ -1329,6 +1329,21 @@ export async function draftApproval(
           ) {
             return undefined;
           }
+          // ㉠과 같은 소유권 게이트 — 인계·교체된 시도에 이전 소유자의 늦은
+          // 실패 감사를 남기면 같은 attemptId의 중복 검사 때문에 최신
+          // 소유자의 유실 감사 복구까지 막힌다. 우리가 ㉠에서 남긴 마커
+          // (같은 오류)이거나 리스가 아직 우리 것인 경우만 기록한다 — ㉠이
+          // 리스를 해제한 뒤라 토큰만으로는 자기 마커를 구분할 수 없다
+          const msg = message.slice(0, 500);
+          if (
+            claimAttemptId &&
+            (!latest ||
+              latest.id !== claimAttemptId ||
+              (latest.leaseToken !== claimLeaseToken &&
+                latest.lastError !== msg))
+          ) {
+            return undefined;
+          }
           // 같은 실패의 감사는 한 번만 — 시도 연결 실패는 attemptId로,
           // 시도 행 이전(검증) 실패는 step+error로 중복을 걸러낸다
           const failedLogs = await tx
@@ -1340,7 +1355,6 @@ export async function draftApproval(
                 eq(schema.auditLogs.action, "approval.draft_failed"),
               ),
             );
-          const msg = message.slice(0, 500);
           const dup = failedLogs.some((a) => {
             const d = a.detail as
               | { attemptId?: string; step?: string; error?: string }
