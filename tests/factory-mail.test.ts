@@ -43,10 +43,10 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
   }
 
   const okMail = () =>
-    new Response(JSON.stringify({ sent: ["f@test.local"], invalid: [] }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
+    new Response(
+      JSON.stringify({ sent: ["factory@test.local"], invalid: [] }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
 
   const opts = {
     linkSecret: SECRET,
@@ -273,6 +273,56 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
         opts,
       ),
     ).rejects.toThrow(/수신자|invalid|rejected/i);
+    const [o] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, order.id));
+    expect(o.failedStep).toBe("MAIL_SEND");
+  });
+
+  it("수신자 목록이 없는 응답(계약 위반)은 성공으로 기록하지 않는다", async () => {
+    const order = await makeOrder("MAIL_PENDING");
+    await attachPdf(order.id);
+    await expect(
+      sendFactoryMail(
+        db,
+        // 200이지만 sent/invalid 목록이 없다 — 발송 여부를 판정할 수 없다
+        makeHiworks(() => new Response(JSON.stringify({}), { status: 200 })),
+        order.id,
+        opts,
+      ),
+    ).rejects.toThrow();
+    const [o] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, order.id));
+    expect(o.status).toBe("MAIL_PENDING");
+    expect(o.failedStep).toBe("MAIL_SEND");
+    const sends = await db
+      .select()
+      .from(schema.mailSends)
+      .where(eq(schema.mailSends.orderId, order.id));
+    expect(sends[0]?.result).toBe("failed");
+  });
+
+  it("성공 목록에 수신자가 없는 응답도 실패다", async () => {
+    const order = await makeOrder("MAIL_PENDING");
+    await attachPdf(order.id);
+    await expect(
+      sendFactoryMail(
+        db,
+        makeHiworks(
+          // 목록은 있지만 to가 없다 — 발송 안 된 것으로 본다
+          () =>
+            new Response(
+              JSON.stringify({ sent: ["someone-else@test.local"], invalid: [] }),
+              { status: 200 },
+            ),
+        ),
+        order.id,
+        opts,
+      ),
+    ).rejects.toThrow();
     const [o] = await db
       .select()
       .from(schema.purchaseOrders)

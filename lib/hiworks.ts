@@ -186,8 +186,11 @@ export class HiworksAdapter {
   /**
    * 메일 발송 — POST /mail/send. Mock 계약은 attachment 필드를 거부해
    * 실제 API 제약을 드러낸다 — 본문에 링크를 넣어 보낸다.
-   * 응답의 거부 수신자 목록(invalid/rejected/failed)이 비어 있지 않으면
-   * 실패로 돌려준다 — 호출부는 부분 성공도 재시도 가능 실패로 본다.
+   * 응답은 수신자 목록(sent/delivered·invalid/rejected/failed)으로 판정한다:
+   * 목록이 하나도 없으면 계약 위반(재시도 무의미), 목록에 to가 없거나
+   * 거부 목록에 있으면 미발송 실패다. 비멱등 POST이므로 5xx·타임아웃은
+   * 자동 재전송하지 않는다 — 서버가 발송했을 수 있어 이중 발송 위험.
+   * 멱등키는 본문에 실어 서버 측 중복 흡수를 돕는다.
    */
   async sendMail(
     input: {
@@ -222,22 +225,41 @@ export class HiworksAdapter {
             subject: input.subject,
             content: input.content,
             save_sent_mail: input.saveSentMail,
+            idempotency_key: meta.idempotencyKey,
           },
         }),
-      this.cfg.retry,
+      {
+        ...this.cfg.retry,
+        // 비멱등 발송 POST — 429(처리 전 거부)만 재시도. 5xx·타임아웃은
+        // 서버가 메일을 보냈을 수 있어 자동 재전송 시 이중 발송 위험.
+        onlyRetryIf: (e) =>
+          e instanceof ExternalHttpError && e.status === 429,
+      },
     );
     const list = (v: unknown) =>
       Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+    const hasLists = ["sent", "delivered", "invalid", "rejected", "failed"].some(
+      (k) => k in res,
+    );
+    if (!hasLists) {
+      // 계약은 수신자 목록을 돌려준다 — 없으면 판정 불가, 재시도 무의미
+      throw new ExternalHttpError(
+        502,
+        undefined,
+        "hiworks mail send response missing recipient lists",
+        true,
+      );
+    }
     const rejected = [
       ...list(res.invalid),
       ...list(res.rejected),
       ...list(res.failed),
     ];
-    const delivered = [
-      ...list(res.sent),
-      ...list(res.delivered),
-      ...(rejected.length === 0 ? [input.to] : []),
-    ];
+    const delivered = [...list(res.sent), ...list(res.delivered)];
+    // 수신자 목록은 있는데 to가 성공 목록에 없으면 미발송으로 본다
+    if (delivered.length === 0 || !delivered.includes(input.to)) {
+      rejected.push(input.to);
+    }
     return { delivered, rejected };
   }
 

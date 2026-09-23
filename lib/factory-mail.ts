@@ -263,6 +263,7 @@ export async function sendFactoryMail(
     // insert·전이·감사)의 실패는 메일이 실제로 나간 것이므로 실패 마커를
     // 찍으면 재시도가 이중 발송한다. sentContext 유무로 구분한다.
     if (!sentContext) throw e;
+    const ctx = sentContext;
     // posted=false(POST 실패·수신자 거부)는 결과 불명일 수 있다 — 서버가
     // 처리 후 응답이 끊겼을 수 있다. 실패로 기록하고 재시도하되 멱등키
     // mail:{orderId}:{fileId}가 붙어 서버 측 중복 흡수를 돕는다.
@@ -275,10 +276,10 @@ export async function sendFactoryMail(
           // 재시도 시 deduped로 수렴해 이중 발송을 막는다
           await tx.insert(schema.mailSends).values({
             orderId,
-            toAddress: sentContext!.to,
-            subject: sentContext!.subject,
-            downloadLink: sentContext!.downloadLink,
-            linkExpiresAt: sentContext!.linkExpiresAt,
+            toAddress: ctx.to,
+            subject: ctx.subject,
+            downloadLink: ctx.downloadLink,
+            linkExpiresAt: ctx.linkExpiresAt,
             result: "success",
             sentAt: new Date(),
           });
@@ -301,18 +302,18 @@ export async function sendFactoryMail(
             actorId: opts.actorId,
             action: "mail.sent",
             detail: {
-              to: sentContext!.to,
-              subject: sentContext!.subject,
+              to: ctx.to,
+              subject: ctx.subject,
               recovered: true,
             },
           });
         } else {
           await tx.insert(schema.mailSends).values({
             orderId,
-            toAddress: sentContext.to,
-            subject: sentContext.subject,
-            downloadLink: sentContext.downloadLink,
-            linkExpiresAt: sentContext.linkExpiresAt,
+            toAddress: ctx.to,
+            subject: ctx.subject,
+            downloadLink: ctx.downloadLink,
+            linkExpiresAt: ctx.linkExpiresAt,
             result: "failed",
             error: message,
           });

@@ -173,6 +173,19 @@ describe.skipIf(!hasDb)("PI 수신·업로드 (실DB)", () => {
     if (!res.accepted) expect(res.reason).toBe("invalid_file");
   });
 
+  it("actorId 없는 업로드 호출도 거부한다", async () => {
+    const order = await makeOrder("PI_WAITING");
+    const res = await uploadPi(
+      db,
+      storage,
+      order.id,
+      { fileName: "pi.pdf", body: VALID_PDF },
+      {},
+    );
+    expect(res.accepted).toBe(false);
+    if (!res.accepted) expect(res.reason).toBe("forbidden");
+  });
+
   it("order_manager가 아닌 역할은 업로드할 수 없다", async () => {
     const order = await makeOrder("PI_WAITING");
     const res = await uploadPi(
@@ -243,9 +256,14 @@ describe.skipIf(!hasDb)("PI 수신·업로드 (실DB)", () => {
 
   // ---------- 전용 수신 주소 자동 접수 ----------
 
-  const mailTo = (order: { orderNo: string | null }, from = "factory@test.local") => ({
+  const mailTo = (
+    order: { orderNo: string | null },
+    from = "factory@test.local",
+    fromVerified = true,
+  ) => ({
     to: INBOX,
     from,
+    fromVerified,
     subject: `[PI] ${order.orderNo} Proforma Invoice`,
     attachments: [{ fileName: `PI-${order.orderNo}.pdf`, body: VALID_PDF }],
   });
@@ -281,6 +299,7 @@ describe.skipIf(!hasDb)("PI 수신·업로드 (실DB)", () => {
       {
         to: INBOX,
         from: "factory@test.local",
+        fromVerified: true,
         subject: "PI입니다",
         attachments: [{ fileName: "pi.pdf", body: VALID_PDF }],
       },
@@ -297,6 +316,7 @@ describe.skipIf(!hasDb)("PI 수신·업로드 (실DB)", () => {
       {
         to: INBOX,
         from: "factory@test.local",
+        fromVerified: true,
         subject: "[PI] PO-XX-99999999-99",
         attachments: [{ fileName: "PI-PO-XX-99999999-99.pdf", body: VALID_PDF }],
       },
@@ -321,6 +341,20 @@ describe.skipIf(!hasDb)("PI 수신·업로드 (실DB)", () => {
     expect(acts).toContain("pi.rejected");
   });
 
+  it("인증되지 않은 발신자(fromVerified=false)는 공장 주소와 같아도 거부한다", async () => {
+    const order = await makeOrder("PI_WAITING");
+    const res = await ingestPiMail(
+      db,
+      storage,
+      // From 헤더만 공장 주소로 위조 — inbound 인증이 없다
+      mailTo(order, "factory@test.local", false),
+      { piInbox: INBOX },
+    );
+    expect(res.accepted).toBe(false);
+    if (!res.accepted) expect(res.reason).toBe("untrusted_sender");
+    expect(await files(order.id)).toHaveLength(0);
+  });
+
   it("PI 대기가 아닌 건으로 온 메일은 거부한다", async () => {
     const order = await makeOrder("MAIL_PENDING");
     const res = await ingestPiMail(db, storage, mailTo(order), {
@@ -341,12 +375,23 @@ describe.skipIf(!hasDb)("PI 수신·업로드 (실DB)", () => {
     expect(await files(order.id)).toHaveLength(1);
   });
 
+  it("동시에 같은 PI가 재전송돼도 파일은 하나만 남는다", async () => {
+    const order = await makeOrder("PI_WAITING");
+    const [a, b] = await Promise.all([
+      ingestPiMail(db, storage, mailTo(order), { piInbox: INBOX }),
+      ingestPiMail(db, storage, mailTo(order), { piInbox: INBOX }),
+    ]);
+    expect(a.accepted && b.accepted).toBe(true);
+    expect(await files(order.id)).toHaveLength(1);
+    expect((await getOrder(order.id)).status).toBe("PI_RECEIVED");
+  });
+
   it("첨부가 없거나 전부 무효하면 거부한다", async () => {
     const order = await makeOrder("PI_WAITING");
     const res = await ingestPiMail(
       db,
       storage,
-      { to: INBOX, from: "factory@test.local", subject: `[PI] ${order.orderNo}`, attachments: [] },
+      { to: INBOX, from: "factory@test.local", fromVerified: true, subject: `[PI] ${order.orderNo}`, attachments: [] },
       { piInbox: INBOX },
     );
     expect(res.accepted).toBe(false);
@@ -357,6 +402,7 @@ describe.skipIf(!hasDb)("PI 수신·업로드 (실DB)", () => {
       {
         to: INBOX,
         from: "factory@test.local",
+        fromVerified: true,
         subject: `[PI] ${order.orderNo}`,
         attachments: [{ fileName: "note.txt", body: Buffer.from("hi") }],
       },

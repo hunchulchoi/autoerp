@@ -17,13 +17,17 @@
   않는다. 상태 확인부터 POST·이력·전이까지 한 트랜잭션에서 끝내므로
   동시 발송 요청은 한 번만 나간다(패자는 MAIL_SENT를 보고 deduped 수렴).
   잠금 점유 상한은 `fetchTimeoutMs`(기본 15초).
-- **수신자 거부**: Mock이 돌려주는 `invalid`/`rejected`/`failed` 목록이
-  비어 있지 않으면 발송 실패로 본다.
+- **응답 판정**: Mock 계약은 수신자 목록을 돌려준다 —
+  `sent`/`delivered`에 수신지가 있어야 성공. `invalid`/`rejected`/
+  `failed`에 들어있거나 목록에 없으면 미발송 실패. 목록 필드가 하나도
+  없는 200은 계약 위반(502, 재시도 무의미)으로 거부한다.
+- **자동 재시도 없음**: 비멱등 발송 POST — 5xx·타임아웃은 서버가 보냈을
+  수 있어 어댑터가 재전송하지 않는다(429만 재시도). 멱등키
+  `mail:{orderId}:{fileId}`는 본문 `idempotency_key`에 실어 보낸다.
 - **실패**: `failedStep=MAIL_SEND` + `lastError`(마스킹) + `mail_sends`
   result=failed + `mail.failed` 감사. 재시도는 새 링크로 다시 보낸다.
 - **결과 불명**: POST가 실패했어도 서버가 처리했을 수 있다 — 실패로
-  기록·재시도하되 멱등키 `mail:{orderId}:{fileId}`를 실어 서버 측
-  중복 흡수를 돕는다. POST 성공 후 기록 단계가 실패하면 catch가 성공
+  기록·재시도하되 POST 성공 후 기록 단계가 실패하면 catch가 성공
   이력·전이를 복구해 이중 발송을 막는다.
 
 ## PI 수신 — `lib/pi-receive.ts`
@@ -32,8 +36,8 @@
 
 | 경로 | 함수 | 인증 |
 |---|---|---|
-| 직접 업로드 | `uploadPi(db, storage, orderId, file, {actorId})` | `order_manager` 역할 필수 |
-| 전용 수신 주소 | `ingestPiMail(db, storage, mail, {piInbox})` | 수신지·발주번호·발신자 대조 |
+| 직접 업로드 | `uploadPi(db, storage, orderId, file, {actorId})` | `actorId` 필수 — `order_manager` 역할만 |
+| 전용 수신 주소 | `ingestPiMail(db, storage, mail, {piInbox})` | 수신지·발주번호·인증된 발신자 대조 |
 
 ### 보안 검사 (ingestPiMail 순서)
 
@@ -41,8 +45,9 @@
 2. 제목→첨부 파일명 순으로 발주번호(`PO-코드-날짜-순번`) 추출. 없으면
    `no_order_no`(고아 감사), DB에 없으면 `unknown_order`(고아 감사).
 3. 건 상태가 `PI_WAITING`/`PI_RECEIVED`가 아니면 `bad_status`.
-4. `from`이 **그 건의 공장 `contactEmail`**과 다르면 `untrusted_sender` —
-   발주번호를 알아도 제3자는 접수 불가.
+4. `mail.fromVerified`(inbound 서비스의 SPF/DKIM 등 인증 결과)가
+   true이고 `from`이 **그 건의 공장 `contactEmail`**과 일치해야 한다 —
+   From 헤더 문자열은 위조 가능하므로 인증 없는 메일은 `untrusted_sender`.
 5. `.pdf` 첨부만 대상. 없으면 `no_attachment`, 내용 검증 실패면
    `invalid_file`.
 
@@ -55,12 +60,16 @@
 
 ### 접수·중복
 
-- 파일 저장 → `order_files(kind="pi")` 행 + 상태 전이 + `pi.received`
-  감사(sha256·경로·발신자 포함)가 한 트랜잭션.
+- 접수는 주문 행 `FOR UPDATE` 잠금 아래 한 트랜잭션 — 잠금 안에서 상태
+  재확인(그 사이 변경되면 `bad_status`), 중복 검사, `order_files
+  (kind="pi")` 행, 상태 전이, `pi.received` 감사(sha256·경로·발신자·
+  fileId 포함)를 함께 커밋한다.
 - `PI_WAITING → PI_RECEIVED`만 전이. `PI_RECEIVED` 건의 추가 파일은
-  정정본으로 쌓이되 전이·중복 감사는 내용 해시로 흡수한다.
-- **같은 내용(sha256) 재접수는 deduped** — 메일 재배달·중복 업로드가
-  파일 행을 늘리지 않는다.
+  정정본으로 쌓인다.
+- **같은 내용(sha256) 재접수는 deduped** — 메일 재배달·동시 중복
+  업로드가 파일 행을 늘리지 않는다(행 잠금으로 직렬화하므로 동시
+  요청도 안전). deduped 응답은 첫 접수 때 감사에 기록된 fileId를
+  돌려준다.
 
 ## 반환
 
@@ -79,10 +88,10 @@
 ## 남은 것 (후속 이슈)
 
 - 실제 수신 인프라(DNS/MX 또는 inbound 메일 서비스의 MIME 파싱·base64
-  디코딩)는 route/워커 몫 — 이 모듈은 디코딩된 메일 객체를 받는다.
+  디코딩·SPF/DKIM 판정)은 route/워커 몫 — 이 모듈은 디코딩·인증 결과가
+  채워진(`fromVerified`) 메일 객체를 받는다. 인증 결과를 채우지 않는
+  inbound 경계는 모든 메일이 거부된다.
 - 악성코드 스캔(AV)은 파일 판정 외 별도 훅 — 운영 전환 시 스토리지
   앞단 스캔 서비스를 꽂는다.
 - 다운로드 링크의 파일 서빙 route(verifyDownloadLink 호출)와 메일
   발송·수신 route 바인딩은 앱 진입점 작업.
-- 발신자 검증은 공장 `contactEmail` 일치 기준 — 실 운영에서는 도메인
-  인증(SPF/DKIM 결과)을 inbound 서비스에서 확인해 전달받는 편이 강하다.
