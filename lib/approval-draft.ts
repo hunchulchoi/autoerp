@@ -508,7 +508,7 @@ export interface ApprovalDraftOptions {
   stateTtlMs?: number;
   /**
    * 진행 중인 기안 호출의 리스(ms) — 기안 최대 시간(fetchTimeout×재시도+
-   * Retry-After 대기+첨부 읽기)보다 길어야 한다. 기본 120초. 이 시간 동안
+   * Retry-After 대기+첨부 읽기)보다 길어야 한다. 기본 180초. 이 시간 동안
    * 다른 호출은 같은 시도를 재개하지 않고 완료를 기다린다
    */
   draftLeaseMs?: number;
