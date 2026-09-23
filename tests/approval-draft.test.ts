@@ -2644,6 +2644,63 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(audits.map((a) => a.action)).toContain("step.retried");
   });
 
+  it("외부 오류의 비밀값은 lastError·실패 감사에 평문으로 남지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const hiworks = makeHiworks(
+      () =>
+        new Response(
+          JSON.stringify({
+            error:
+              "401 Authorization: Bearer SENTINEL_TOK " +
+              "https://x.test/cb?X-Amz-Signature=SENTINEL_SIG",
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        ),
+    );
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", opts),
+    ).rejects.toThrow();
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.lastError).toBeTruthy();
+    expect(order.lastError).not.toContain("SENTINEL_TOK");
+    expect(order.lastError).not.toContain("SENTINEL_SIG");
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const failed = audits.find((a) => a.action === "approval.draft_failed");
+    expect(failed).toBeTruthy();
+    const detail = failed!.detail as { error?: string };
+    expect(detail.error).not.toContain("SENTINEL_TOK");
+    expect(detail.error).not.toContain("SENTINEL_SIG");
+  });
+
+  it("draftLeaseMs·reclaimGraceMs가 0 이하로 깎이면 설정 오류로 거부한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    // 리스가 0이면 시도 행이 생성 즉시 만료돼 진행 중 POST를 형제가
+    // 재인계·재전송한다 — 이중 기안 방지가 무력화되는 설정은 거부
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", {
+        ...opts,
+        draftLeaseMs: 0,
+      }),
+    ).rejects.toThrow(/draftLeaseMs|reclaimGraceMs/);
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", {
+        ...opts,
+        reclaimGraceMs: -1,
+      }),
+    ).rejects.toThrow(/draftLeaseMs|reclaimGraceMs/);
+    expect(calls).toHaveLength(0);
+  });
+
   it("동시 기안 호출은 같은 시도 행으로 수렴하고 둘 다 같은 결과를 받는다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);

@@ -23,6 +23,7 @@ import {
   type OrderStatus,
 } from "./order-state";
 import { recordAudit } from "./audit";
+import { summarize } from "./external-call";
 import type { HiworksAdapter, HiworksFile } from "./hiworks";
 import type { FileStorage } from "./order-pdf";
 
@@ -495,6 +496,15 @@ export async function draftApproval(
   // 리스 만료 직후의 재인계 유예 — 소유자의 사후 부기(external_calls 기록·
   // 실패 마킹)가 리스보다 늦을 수 있어 만료 직후 재전송을 막는다
   const reclaimGraceMs = opts.reclaimGraceMs ?? 30_000;
+  // 리스가 0 이하로 깎이면 첫 POST가 진행 중인데도 시도 행이 생성 즉시
+  // 만료돼 다음 호출이 같은 멱등키로 재인계·재전송한다(이중 기안) —
+  // 설정 오류는 빠르게 실패시킨다. 리스는 기안 HTTP 최대 시간보다 길어야
+  // 한다(옵션 주석 참조)
+  if (!(leaseMs > 0) || !(reclaimGraceMs >= 0)) {
+    throw new Error(
+      "draftLeaseMs는 0보다 크고 reclaimGraceMs는 0 이상이어야 한다",
+    );
+  }
   const latestAttempt = (q: DbLike) =>
     q
       .select()
@@ -1300,7 +1310,12 @@ export async function draftApproval(
     // 검증 이전 오류(없는 주문·상태 불일치)는 단계 실패가 아니다 — 그대로 전파.
     // 검증 이후(데이터 준비·하이웍스 호출·finalize) 실패는 실패 단계를 보존한다.
     if (!pastChecks) throw e;
-    const message = e instanceof Error ? e.message : String(e);
+    // 외부 응답·SDK 오류에 토큰·서명·presigned URL 등의 비밀이 실릴 수
+    // 있다 — 주문 lastError·감사 detail에 영속화하기 전에 external_calls
+    // 요약과 같은 스크럽을 적용한다(요약 마스킹 우회 차단)
+    const message = String(
+      summarize(e instanceof Error ? e.message : String(e)),
+    );
     // 늦은 실패 기록 — 같은 advisory 잠금 아래에서 판단·기록한다.
     // 진행 중인 다른 기안 호출이 커밋될 때까지 잠금 대기 → 그 결과(살아있는
     // 기안)를 본 뒤에야 실패 표시 여부를 결정해 성공 건을 덮지 않는다.
