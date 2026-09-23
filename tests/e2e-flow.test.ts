@@ -178,7 +178,8 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
         name: "E2E공장",
         contactEmail: "factory@e2e.test",
         advanceRatio: 0.3,
-        advanceDays: 7,
+        // approval-callback 테스트가 오늘~+10일 카운터를 비우므로 윈도 밖으로 잡는다
+        advanceDays: 30,
       })
       .returning();
     ids.factory = f.id;
@@ -397,9 +398,9 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     expect(scheduled.status).toBe("ADVANCE_SCHEDULED");
     // 선금액 = 50,000 × 0.3 = 15,000
     expect(scheduled.advanceAmount).toBeCloseTo(15_000);
-    // 요청일 = 승인일(서울)+7일부터, 4건/일 한도가 찬 날은 뒤로 밀린다 —
+    // 요청일 = 승인일(서울)+30일부터, 4건/일 한도가 찬 날은 뒤로 밀린다 —
     // 다른 테스트 파일이 같은 일자 카운터를 채울 수 있어 범위로 검증한다
-    const base = addDaysStr(SEOUL_DATE.format(new Date()), 7);
+    const base = addDaysStr(SEOUL_DATE.format(new Date()), 30);
     expect(scheduled.advanceRequestDate! >= base).toBe(true);
     expect(scheduled.advanceRequestDate! <= addDaysStr(base, 370)).toBe(true);
     const [slot] = await db
