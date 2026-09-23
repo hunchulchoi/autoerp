@@ -571,19 +571,27 @@ describe.skipIf(!hasDb)("프로모션 협의·기발주량 (실DB)", () => {
     });
 
     const forOrder = await listPromotions(db, { orderId: o.id });
-    expect(forOrder.map((r) => r.id).sort()).toEqual([r1.id, r2.id].sort());
+    expect(forOrder.items.map((r) => r.id).sort()).toEqual(
+      [r1.id, r2.id].sort(),
+    );
+    expect(forOrder.truncated).toBe(false);
 
     const pending = await listPromotions(db, { status: "requested" });
-    expect(pending.map((r) => r.id)).toContain(r1.id);
-    expect(pending.map((r) => r.id)).toContain(r3.id);
-    expect(pending.map((r) => r.id)).not.toContain(r2.id);
+    expect(pending.items.map((r) => r.id)).toContain(r1.id);
+    expect(pending.items.map((r) => r.id)).toContain(r3.id);
+    expect(pending.items.map((r) => r.id)).not.toContain(r2.id);
 
     // 같은 품목의 다른 테스트 반려 건이 섞일 수 있어 membership으로 본다
     const forItem = await listPromotions(db, {
       itemId: ids.item!,
       status: "rejected",
     });
-    expect(forItem.map((r) => r.id)).toContain(r2.id);
-    expect(forItem.map((r) => r.id)).not.toContain(r1.id);
+    expect(forItem.items.map((r) => r.id)).toContain(r2.id);
+    expect(forItem.items.map((r) => r.id)).not.toContain(r1.id);
+
+    // 상한을 넘으면 잘렸음을 신호한다 — 대기 건이 조용히 누락되지 않게
+    const tight = await listPromotions(db, { orderId: o.id, limit: 1 });
+    expect(tight.items).toHaveLength(1);
+    expect(tight.truncated).toBe(true);
   });
 });

@@ -148,6 +148,12 @@ const SEOUL_DATE = new Intl.DateTimeFormat("en-CA", {
 /** 같은 날 해외 송금 요청 한도 — 공고의 "하루 해외 송금 4건" */
 const MAX_DAILY_REMITTANCE = 4;
 
+/** YYYY-MM-DD 문자열에 n일을 더한다 — UTC 달력 연산이라 서버 TZ·DST 영향 없음 */
+function addDaysStr(d: string, n: number): string {
+  const [y, m, dd] = d.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, dd + n)).toISOString().slice(0, 10);
+}
+
 /**
  * 선금 요청일을 배정한다 — baseDate부터 하루씩 미뤄가며
  * `advance_request_dates`의 일자 카운터를 원자적으로 하나 쓴다.
@@ -172,10 +178,29 @@ async function allocateAdvanceDate(
     if ((rows as unknown as unknown[]).length > 0) {
       return { date: d, bumped: d !== baseDate };
     }
-    const [y, m, dd] = d.split("-").map(Number);
-    d = new Date(Date.UTC(y, m - 1, dd + 1)).toISOString().slice(0, 10);
+    d = addDaysStr(d, 1);
   }
   throw new Error(`advance request date allocation exhausted from ${baseDate}`);
+}
+
+/**
+ * 재승인 시 기존 요청일을 재사용한다 — 단 해당 일자에 슬롯이 실제로
+ * 잡혀 있을 때만. 카운터 행이 없으면 정상 배정을 거치지 않은 값(수동
+ * 입력 등)이므로, 그 일자에 슬롯을 하나 써서 카운터 정합을 회복한다.
+ */
+async function reuseOrAllocateAdvanceDate(
+  tx: Pick<Db, "execute">,
+  date: string,
+): Promise<{ date: string; bumped: boolean }> {
+  const rows = await tx.execute(sql`
+    SELECT 1 FROM advance_request_dates
+    WHERE request_date = ${date}::date
+    LIMIT 1
+  `);
+  if ((rows as unknown as unknown[]).length > 0) {
+    return { date, bumped: false };
+  }
+  return allocateAdvanceDate(tx, date);
 }
 
 const DOC_LABEL: Record<ApprovalDocType, string> = {
@@ -586,16 +611,18 @@ export async function handleApprovalCallback(
             .where(eq(schema.factories.id, curOrder.factoryId))
             .limit(1);
           if (factory) {
-            const req = new Date();
-            req.setDate(req.getDate() + factory.advanceDays);
-            // 요청일은 업무 기준일(Asia/Seoul) — 서버 TZ(UTC 컨테이너 등)에
-            // 관계없이 "현재+선금일" 시점의 서울 일자로 고정한다
-            const ds = SEOUL_DATE.format(req);
+            // 요청일은 업무 기준일(Asia/Seoul) — 서울 일자를 먼저 구한 뒤
+            // 달력 연산으로 선금일을 더한다. Date.setDate로 더하면 서버 TZ의
+            // DST 경계에서 하루 어긋날 수 있다
+            const ds = addDaysStr(
+              SEOUL_DATE.format(new Date()),
+              factory.advanceDays,
+            );
             // 재승인(문서 취소→재기안→승인)이면 이전에 배정된 요청일·
             // 슬롯을 재사용한다 — 다시 배정하면 옛 슬롯이 새고 새 슬롯을
             // 하나 더 먹는다
             const alloc = curOrder.advanceRequestDate
-              ? { date: curOrder.advanceRequestDate, bumped: false }
+              ? await reuseOrAllocateAdvanceDate(tx, curOrder.advanceRequestDate)
               : await allocateAdvanceDate(tx, ds);
             if (alloc.bumped) detail.advanceRequestBase = ds;
             // 합계가 없는 건은 라인 합계로 폴백한다 — null로 두면

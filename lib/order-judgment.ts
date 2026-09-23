@@ -6,7 +6,7 @@
  *   공고에 없는 자동 보충 규칙을 새로 만들지 않는다).
  *   최소발주수량·발주단위 검증은 가산 후에도 유지한다.
  */
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import { recordAudit, recordOrphanAudit } from "./audit";
 import type { OrderStatus } from "./order-state";
@@ -218,13 +218,19 @@ export async function requestPromotion(
   });
 }
 
-/** 협의 목록 조회 — 발주 건·품목·상태로 필터한다 (모두 선택) */
+/**
+ * 협의 목록 조회 — 발주 건·품목·상태로 필터한다 (모두 선택). 최신순.
+ * 무필터 호출은 전체 테이블을 훑지 않도록 기본 500건 상한이고,
+ * 결과가 잘렸으면 truncated로 신호한다 — 대기 건 목록이 조용히
+ * 누락되는 일이 없게 한다.
+ */
 export async function listPromotions(
   db: Pick<Db, "select">,
   filter: {
     orderId?: string;
     itemId?: string;
     status?: (typeof schema.promotionRequests.$inferSelect)["status"];
+    limit?: number;
   } = {},
 ) {
   const conds = [];
@@ -237,11 +243,14 @@ export async function listPromotions(
   if (filter.status) {
     conds.push(eq(schema.promotionRequests.status, filter.status));
   }
-  return db
+  const limit = filter.limit ?? 500;
+  const rows = await db
     .select()
     .from(schema.promotionRequests)
     .where(conds.length ? and(...conds) : undefined)
-    .orderBy(schema.promotionRequests.createdAt);
+    .orderBy(desc(schema.promotionRequests.createdAt))
+    .limit(limit + 1);
+  return { items: rows.slice(0, limit), truncated: rows.length > limit };
 }
 
 /**

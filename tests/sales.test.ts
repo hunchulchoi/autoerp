@@ -86,6 +86,26 @@ describe("출고량 역산 (computeOutbound, 창고별 시계열)", () => {
     expect(r.netOutbound).toBe(30);
   });
 
+  it("반품 관측이 출고를 넘으면 순출고는 0으로 클램프되고 관측량은 그대로 남는다", () => {
+    const r = computeOutbound(
+      [
+        [
+          { date: "2026-09-01", qty: 100 },
+          { date: "2026-09-02", qty: 90 }, // 출고 10
+        ],
+      ],
+      [
+        [
+          { date: "2026-09-01", qty: 0 },
+          { date: "2026-09-02", qty: 30 }, // 반품 입고 30 > 출고 10
+        ],
+      ],
+    );
+    expect(r.outboundRaw).toBe(10);
+    expect(r.returnsObserved).toBe(30);
+    expect(r.netOutbound).toBe(0);
+  });
+
   it("날짜 공백은 gapDays로 보고한다", () => {
     const r = computeOutbound(
       [

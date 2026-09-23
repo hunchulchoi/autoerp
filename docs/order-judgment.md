@@ -37,7 +37,7 @@
 - `requestPromotion(db, {orderId?, orderLineId?, itemId, requestedBy, qty, message})` — qty 양의 정수 검증, `requested` 상태로 저장. `orderId`를 직접 보관해 라인 재생성·삭제 후에도 발주 건 추적 가능.
 - `respondPromotion(db, id, {respondedBy, accept, note})` — `status = 'requested'` 조건을 UPDATE에 포함한 원자 전이라 동시 응답이 덮어쓰지 못한다(동시 경쟁 시 정확히 하나만 성공). 이미 응답된 건·요청자 본인 응답(셀프 승인)은 거부.
 - 두 함수 모두 업무 변경과 감사 로그(`promotion.requested`/`promotion.responded`)를 `db.transaction` 안에서 함께 커밋 — 로그 저장 실패 시 변경도 롤백된다. `orderId`가 있으면 건별 로그, 없으면(발주 전 요청) orphan 로그 — 발주 건 미존재 시점의 협의를 허용하기 위한 의도적 예외.
-- `listPromotions(db, {orderId?, itemId?, status?})` — 협의 목록 조회. 요청 대기 건 조회·건별 이력 표시에 쓰인다.
+- `listPromotions(db, {orderId?, itemId?, status?, limit?})` → `{items, truncated}` — 협의 목록 조회. 최신순 정렬, 기본 500건 상한(무필터 전체 반환 방지). 상한 초과 시 `truncated=true`로 잘림을 신호해 대기 건이 조용히 누락되지 않게 한다.
 
 ## 설계 결정
 

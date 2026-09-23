@@ -246,13 +246,13 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     return rows;
   }
 
-  /** 구현과 같은 Asia/Seoul 일자 — 처리 시점과 비교 시점 사이 자정 경계를 ±1 허용 */
+  /** 구현과 같은 Asia/Seoul 일자 + UTC 달력 연산 — 자정 경계를 ±1 허용 */
   function seoulDates(plusDays: number): string[] {
     const fmt = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul" });
+    const today = fmt.format(new Date());
     return [plusDays, plusDays + 1].map((d) => {
-      const t = new Date();
-      t.setDate(t.getDate() + d);
-      return fmt.format(t);
+      const [y, m, dd] = today.split("-").map(Number);
+      return new Date(Date.UTC(y, m - 1, dd + d)).toISOString().slice(0, 10);
     });
   }
 
@@ -887,17 +887,40 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     for (const row of counts) {
       expect(row.usedCount).toBeLessThanOrEqual(4);
     }
-    // 6건이 오늘(4)+내일(2)로 나뉘어 배정된다
+    // 6건이 오늘(4)+내일(2)로 나뉘어 배정된다 — 다른 일자의 잔여
+    // 카운터 행은 비교에서 제외한다
     const today = seoulDates(0)[0];
     const tmr = seoulDates(1)[0];
-    const map = new Map(counts.map((r) => [r.requestDate, r.usedCount]));
+    const window = new Set([today, tmr, seoulDates(2)[0]]);
+    const map = new Map(
+      counts
+        .filter((r) => window.has(r.requestDate))
+        .map((r) => [r.requestDate, r.usedCount]),
+    );
     expect(map.get(today)).toBe(4);
     expect(map.get(tmr)).toBe(2);
+    // 주문별 배정일도 카운터와 일치한다 — 같은 날 4건 초과 없음
+    const perOrder = new Map<string, number>();
+    for (const { o } of pairs) {
+      const d = (await getOrder(o.id)).advanceRequestDate;
+      expect(d).toBeTruthy();
+      perOrder.set(d!, (perOrder.get(d!) ?? 0) + 1);
+    }
+    expect([...perOrder.entries()].sort()).toEqual(
+      [...map.entries()].sort(),
+    );
   });
 
   it("재승인은 기존 요청일을 유지하고 슬롯을 추가로 소비하지 않는다", async () => {
     const f0 = await makeFactory();
-    // 취소 후 재기안·재승인된 건 — 이전 배정일이 남아 있다
+    // 취소 후 재기안·재승인된 건 — 이전 배정일과 그 슬롯이 남아 있다
+    await db
+      .insert(schema.advanceRequestDates)
+      .values({ requestDate: "2020-01-01", usedCount: 1 })
+      .onConflictDoUpdate({
+        target: schema.advanceRequestDates.requestDate,
+        set: { usedCount: 1 },
+      });
     const { o, att } = await sealInProgress(f0.id, {
       advanceRequestDate: "2020-01-01",
       advanceAmount: 9999,
@@ -915,7 +938,34 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     expect(after.status).toBe("ADVANCE_SCHEDULED");
     expect(after.advanceRequestDate).toBe("2020-01-01");
     const counts = await db.select().from(schema.advanceRequestDates);
-    expect(counts.find((r) => r.requestDate === "2020-01-01")).toBeUndefined();
+    // 슬롯을 추가로 쓰지 않는다 — 기존 1 그대로
+    expect(counts.find((r) => r.requestDate === "2020-01-01")?.usedCount).toBe(
+      1,
+    );
+  });
+
+  it("카운터에 없는 요청일이 남아 있으면 그 일자에 슬롯을 새로 잡아 정합을 회복한다", async () => {
+    const f0 = await makeFactory();
+    // 수동 입력 등으로 배정 경로를 거치지 않은 요청일이 남은 건
+    const { o, att } = await sealInProgress(f0.id, {
+      advanceRequestDate: "2020-02-02",
+      advanceAmount: 9999,
+    });
+
+    const hiworks = makeHiworks(remoteHandler("complete"));
+    await handleApprovalCallback(
+      db,
+      hiworks,
+      cbQuery(o, att, "complete"),
+      { stateSecret: SECRET },
+    );
+
+    const after = await getOrder(o.id);
+    expect(after.advanceRequestDate).toBe("2020-02-02");
+    const counts = await db.select().from(schema.advanceRequestDates);
+    expect(counts.find((r) => r.requestDate === "2020-02-02")?.usedCount).toBe(
+      1,
+    );
   });
 
   it("알림 발송이 실패해도 전이·수신 결과는 유지된다", async () => {

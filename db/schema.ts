@@ -466,10 +466,21 @@ export const mailSends = pgTable(
 );
 
 /** 선금 지급 요청일 분산 — 같은 날 해외 송금 요청 4건 한도 카운터 */
-export const advanceRequestDates = pgTable("advance_request_dates", {
-  requestDate: date("request_date").primaryKey(),
-  usedCount: integer("used_count").notNull().default(0),
-});
+export const advanceRequestDates = pgTable(
+  "advance_request_dates",
+  {
+    requestDate: date("request_date").primaryKey(),
+    usedCount: integer("used_count").notNull().default(0),
+  },
+  () => [
+    // 앱의 WHERE used_count < 4와 같은 범위를 DB에서도 강제 — 직접 SQL로
+    // 들어온 초과치가 하루 송금 한도를 깨지 못하게 한다
+    check(
+      "advance_request_dates_used_count_chk",
+      sql.raw("used_count >= 0 and used_count <= 4"),
+    ),
+  ],
+);
 
 /** 발주 건에 연결되는 파일(PDF 발주서, PI 등) — S3 키만 보관 */
 export const ORDER_FILE_KINDS = ["order_pdf", "pi", "other"] as const;

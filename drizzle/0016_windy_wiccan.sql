@@ -1,0 +1,1 @@
+ALTER TABLE "advance_request_dates" ADD CONSTRAINT "advance_request_dates_used_count_chk" CHECK (used_count >= 0 and used_count <= 4);
