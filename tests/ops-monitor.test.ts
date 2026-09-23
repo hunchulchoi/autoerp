@@ -1,6 +1,6 @@
 import { randomUUID } from "crypto";
 import { beforeAll, describe, expect, it } from "vitest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import { createDb, schema } from "../db";
 import {
   collectOpsAlerts,
@@ -96,9 +96,13 @@ describe.skipIf(!hasDb)("ops-monitor (실DB)", () => {
     expect(auth.find((a) => a.detail.provider === "ecount")?.severity).toBe(
       "critical",
     );
-    // 윈도 밖의 오래된 인증 오류만으로는 알림이 나지 않는다
-    const scoped = await collectOpsAlerts(db, { authWindowMs: 1 });
-    expect(scoped.filter((a) => a.kind === "auth_error")).toHaveLength(0);
+    // 윈도 밖의 오래된 인증 오류만으로는 알림이 나지 않는다 —
+    // now를 미래로 밀면 모든 기존 행이 윈도 밖이라 공유 DB에서도 결정적이다
+    const future = await collectOpsAlerts(db, {
+      now: new Date(Date.now() + 48 * 60 * 60_000),
+      authWindowMs: 24 * 60 * 60_000,
+    });
+    expect(future.filter((a) => a.kind === "auth_error")).toHaveLength(0);
   });
 
   it("윈도 내 실패 호출이 임계를 넘으면 call_failures 알림을 낸다", async () => {
@@ -117,6 +121,32 @@ describe.skipIf(!hasDb)("ops-monitor (실DB)", () => {
     const hit = over.filter((a) => a.kind === "call_failures");
     expect(hit).toHaveLength(1);
     expect(hit[0].severity).toBe("warn");
+    // auth_error는 전용 알림이 있어 스파이크 집계에 섞이지 않는다 —
+    // 임계와 같은 건수에서 auth_error 1건을 추가해도 여전히 임계 이하여야 한다
+    const [countRow] = await db
+      .select({ c: sql<number>`count(*)::int` })
+      .from(schema.externalCalls)
+      .where(
+        and(
+          sql`${schema.externalCalls.result} <> 'success'`,
+          sql`${schema.externalCalls.result} <> 'auth_error'`,
+          gt(
+            schema.externalCalls.createdAt,
+            new Date(Date.now() - 60_000),
+          ),
+        ),
+      );
+    await db.insert(schema.externalCalls).values({
+      provider: "hiworks",
+      operation: "notify",
+      correlationId: `ops-auth-${randomUUID()}`,
+      result: "auth_error",
+    });
+    const exact = await collectOpsAlerts(db, {
+      failureWindowMs: 60_000,
+      failureThreshold: countRow.c, // auth_error가 섞이면 초과된다
+    });
+    expect(exact.filter((a) => a.kind === "call_failures")).toHaveLength(0);
     // 임계 이하면 알림 없음 — 성공 호출은 실패 집계에 섞이지 않는다
     await db.insert(schema.externalCalls).values({
       provider: "hiworks",
@@ -171,16 +201,33 @@ describe.skipIf(!hasDb)("ops-monitor (실DB)", () => {
     expect(hitIds).not.toContain(freshClaim.id);
   });
 
-  it("배정일은 있는데 카운터 행이 없으면 advance_counter_drift를 낸다", async () => {
+  it("일자별 배정 건수와 카운터가 어긋나면 advance_counter_drift를 낸다", async () => {
     // 매번 새 일자로 잔여 카운터 행과의 충돌을 피한다
     const base = `2${String(Math.floor(Math.random() * 800) + 200)}`;
     const driftDate = `${base}-06-15`;
+    const shortDate = `${base}-07-10`;
     const okDate = `${base}-06-16`;
-    const drift = await makeOrder("ADVANCE_SCHEDULED", {
+    const overDate = `${base}-06-17`;
+    // 카운터 행 없음
+    await makeOrder("ADVANCE_SCHEDULED", {
       advanceRequestDate: driftDate,
       advanceAmount: 1000,
     });
-    const ok = await makeOrder("ADVANCE_SCHEDULED", {
+    // 카운터 < 배정 건수 (한도 우회 흔적)
+    await makeOrder("ADVANCE_SCHEDULED", {
+      advanceRequestDate: shortDate,
+      advanceAmount: 1000,
+    });
+    await makeOrder("ADVANCE_SCHEDULED", {
+      advanceRequestDate: shortDate,
+      advanceAmount: 1000,
+    });
+    await db
+      .insert(schema.advanceRequestDates)
+      .values({ requestDate: shortDate, usedCount: 1 })
+      .onConflictDoNothing();
+    // 카운터 == 배정 건수 → 정합
+    await makeOrder("ADVANCE_SCHEDULED", {
       advanceRequestDate: okDate,
       advanceAmount: 1000,
     });
@@ -188,13 +235,24 @@ describe.skipIf(!hasDb)("ops-monitor (실DB)", () => {
       .insert(schema.advanceRequestDates)
       .values({ requestDate: okDate, usedCount: 1 })
       .onConflictDoNothing();
+    // 카운터 > 배정 건수는 비회수 슬롯의 정상 케이스 → 알림 없음
+    await makeOrder("ADVANCE_SCHEDULED", {
+      advanceRequestDate: overDate,
+      advanceAmount: 1000,
+    });
+    await db
+      .insert(schema.advanceRequestDates)
+      .values({ requestDate: overDate, usedCount: 3 })
+      .onConflictDoNothing();
 
     const alerts = await collectOpsAlerts(db);
     const hits = alerts
       .filter((a) => a.kind === "advance_counter_drift")
-      .map((a) => a.orderId);
-    expect(hits).toContain(drift.id);
-    expect(hits).not.toContain(ok.id);
+      .map((a) => String(a.detail.advanceRequestDate));
+    expect(hits).toContain(driftDate);
+    expect(hits).toContain(shortDate);
+    expect(hits).not.toContain(okDate);
+    expect(hits).not.toContain(overDate);
   });
 
   it("알림 발송은 ops.alert 감사를 남기고 같은 fingerprint는 dedupe된다", async () => {
@@ -251,6 +309,84 @@ describe.skipIf(!hasDb)("ops-monitor (실DB)", () => {
     void second;
   });
 
+  it("sink가 실패하면 감사를 남기지 않아 다음 스윕이 재시도한다", async () => {
+    const o = await makeOrder("ERP_REGISTERING", {
+      failedStep: "PDF_GENERATE",
+      lastError: "sink check",
+    });
+    const fp = `failed_step:${o.id}:PDF_GENERATE`;
+    const before = await db
+      .select({ id: schema.auditLogs.id })
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.action, "ops.alert"));
+    await expect(
+      dispatchOpsAlerts(
+        db,
+        async () => {
+          throw new Error("notify down");
+        },
+        [
+          {
+            kind: "failed_step",
+            severity: "critical",
+            orderId: o.id,
+            message: "m",
+            detail: { failedStep: "PDF_GENERATE" },
+          },
+        ],
+      ),
+    ).rejects.toThrow("notify down");
+    const after = await db
+      .select({ id: schema.auditLogs.id })
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.action, "ops.alert"));
+    // 감사가 없으므로 dedupe 대상도 없다 — 다음 스윕이 다시 보낸다
+    expect(after.length).toBe(before.length);
+    const sent: string[] = [];
+    await dispatchOpsAlerts(
+      db,
+      async (m) => {
+        sent.push(m);
+      },
+      [
+        {
+          kind: "failed_step",
+          severity: "critical",
+          orderId: o.id,
+          message: "m",
+          detail: { failedStep: "PDF_GENERATE" },
+        },
+      ],
+    );
+    const audits = await db
+      .select({ detail: schema.auditLogs.detail })
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.action, "ops.alert"));
+    expect(
+      audits.some(
+        (a) => (a.detail as { fingerprint?: string }).fingerprint === fp,
+      ),
+    ).toBe(true);
+  });
+
+  it("알림 감사의 lastError는 마스킹되어 비밀 패턴이 남지 않는다", async () => {
+    const o = await makeOrder("ERP_REGISTERING", {
+      failedStep: "ERP_REGISTER",
+      lastError:
+        'ecount POST https://x.test/api?session_id=SECRETSES failed {"token":"abc123"}',
+    });
+    const alerts = await collectOpsAlerts(db);
+    const mine = alerts.find(
+      (a) => a.kind === "failed_step" && a.orderId === o.id,
+    );
+    expect(mine).toBeDefined();
+    const le = String(mine!.detail.lastError);
+    expect(le).not.toContain("SECRETSES");
+    expect(le).not.toContain("abc123");
+    // 메시지 본문에도 오류 원문이 들어가지 않는다
+    expect(mine!.message).not.toContain("SECRETSES");
+  });
+
   it("알림이 없으면 sink를 호출하지 않고 감사도 남기지 않는다", async () => {
     const sent: string[] = [];
     const before = await db
@@ -271,5 +407,67 @@ describe.skipIf(!hasDb)("ops-monitor (실DB)", () => {
       .from(schema.auditLogs)
       .where(eq(schema.auditLogs.action, "ops.alert"));
     expect(after.length).toBe(before.length);
+  });
+
+  it("failedStep이 남은 건은 stuck 알림에 중복으로 잡히지 않는다", async () => {
+    const old = new Date(Date.now() - 72 * 60 * 60_000);
+    const both = await makeOrder("ERP_REGISTERING", {
+      failedStep: "ERP_REGISTER",
+      lastError: "stuck too",
+    });
+    await db
+      .update(schema.purchaseOrders)
+      .set({ updatedAt: old })
+      .where(eq(schema.purchaseOrders.id, both.id));
+
+    const alerts = await collectOpsAlerts(db, { stuckMs: 24 * 60 * 60_000 });
+    const mine = alerts.filter((a) => a.orderId === both.id);
+    expect(mine.map((a) => a.kind)).toEqual(["failed_step"]);
+  });
+
+  it("동시 스윕은 직렬화되어 같은 알림을 한 번만 발송한다", async () => {
+    const o = await makeOrder("ERP_REGISTERING", {
+      failedStep: "ERP_VERIFY",
+      lastError: "concurrent",
+    });
+    const fp = `failed_step:${o.id}:ERP_VERIFY`;
+    const alert = {
+      kind: "failed_step" as const,
+      severity: "critical" as const,
+      orderId: o.id,
+      message: "m",
+      detail: { failedStep: "ERP_VERIFY" },
+    };
+    const sentA: string[] = [];
+    const sentB: string[] = [];
+    const [ra, rb] = await Promise.all([
+      dispatchOpsAlerts(
+        db,
+        async (m) => {
+          sentA.push(m);
+        },
+        [alert],
+      ),
+      dispatchOpsAlerts(
+        db,
+        async (m) => {
+          sentB.push(m);
+        },
+        [alert],
+      ),
+    ]);
+    // advisory 잠금이 직렬화해 한쪽만 발송하고 다른 쪽은 dedupe로 건너뛴다
+    expect(ra.dispatched + rb.dispatched).toBe(1);
+    expect(sentA.length + sentB.length).toBe(1);
+    const audits = await db
+      .select({ detail: schema.auditLogs.detail })
+      .from(schema.auditLogs)
+      .where(
+        and(
+          eq(schema.auditLogs.action, "ops.alert"),
+          sql`${schema.auditLogs.detail}->>'fingerprint' = ${fp}`,
+        ),
+      );
+    expect(audits).toHaveLength(1);
   });
 });

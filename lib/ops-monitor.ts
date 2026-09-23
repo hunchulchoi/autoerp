@@ -13,9 +13,19 @@
  * 수집은 읽기 전용이라 장애·오판정이 업무 흐름을 깨지 않는다.
  * 백업·복구·전송구간 보호는 docs/ops-monitoring.md의 운영 절차로 다룬다.
  */
-import { and, eq, gt, lt, isNotNull, notInArray, sql } from "drizzle-orm";
+import {
+  and,
+  eq,
+  gt,
+  lt,
+  isNotNull,
+  isNull,
+  notInArray,
+  sql,
+} from "drizzle-orm";
 import { schema, type Db } from "../db";
 import { recordAudit, recordOrphanAudit } from "./audit";
+import { summarize } from "./external-call";
 import { DEFAULT_CLAIM_LEASE_MS } from "./factory-mail";
 
 export type OpsAlertKind =
@@ -58,7 +68,7 @@ const TERMINAL = ["CLOSED", "CANCELED"] as const;
  * 바꾸지 않으므로 스케줄러가 마음껏 재시도할 수 있다.
  */
 export async function collectOpsAlerts(
-  db: Pick<Db, "select">,
+  db: Pick<Db, "select" | "execute">,
   opts: CollectOptions = {},
 ): Promise<OpsAlert[]> {
   const now = opts.now ?? new Date();
@@ -90,12 +100,15 @@ export async function collectOpsAlerts(
       detail: {
         failedStep: o.failedStep,
         status: o.status,
-        lastError: o.lastError,
+        // 외부 연동 오류 문자열엔 토큰·URL이 섞일 수 있어 마스킹 후 보존한다
+        lastError: o.lastError ? summarize(o.lastError) : null,
       },
     });
   }
 
-  // 2. 비종결 상태 정체 — 결재 대기·공장 미회신·프로세스 고착을 포괄
+  // 2. 비종결 상태 정체 — 결재 대기·공장 미회신·프로세스 고착을 포괄.
+  //    failed_step이 남은 건은 critical 알림이 이미 나가므로 여기선 제외해
+  //    같은 건에 알림이 두 개 생기지 않게 한다.
   if (stuckMs >= 0) {
     const stuck = await db
       .select({
@@ -108,6 +121,7 @@ export async function collectOpsAlerts(
       .where(
         and(
           notInArray(schema.purchaseOrders.status, [...TERMINAL]),
+          isNull(schema.purchaseOrders.failedStep),
           lt(schema.purchaseOrders.updatedAt, new Date(now.getTime() - stuckMs)),
         ),
       );
@@ -149,13 +163,15 @@ export async function collectOpsAlerts(
     });
   }
 
-  // 4. 외부 호출 실패 스파이크 — 외부 시스템 장애 징후
+  // 4. 외부 호출 실패 스파이크 — 외부 시스템 장애 징후.
+  //    auth_error는 전용 critical 알림이 있어 여기선 제외한다 (이중 집계 방지)
   const [fails] = await db
     .select({ c: sql<number>`count(*)::int` })
     .from(schema.externalCalls)
     .where(
       and(
         sql`${schema.externalCalls.result} <> 'success'`,
+        sql`${schema.externalCalls.result} <> 'auth_error'`,
         gt(
           schema.externalCalls.createdAt,
           new Date(now.getTime() - failureWindowMs),
@@ -196,30 +212,32 @@ export async function collectOpsAlerts(
     });
   }
 
-  // 6. 선금 카운터 정합 — 배정일이 있는데 일별 카운터 행이 없으면 한도 우회 위험
-  const drift = await db
-    .select({
-      id: schema.purchaseOrders.id,
-      orderNo: schema.purchaseOrders.orderNo,
-      advanceRequestDate: schema.purchaseOrders.advanceRequestDate,
-    })
-    .from(schema.purchaseOrders)
-    .where(
-      and(
-        isNotNull(schema.purchaseOrders.advanceRequestDate),
-        sql`not exists (
-          select 1 from advance_request_dates ard
-          where ard.request_date = ${schema.purchaseOrders.advanceRequestDate}
-        )`,
-      ),
-    );
-  for (const o of drift) {
+  // 6. 선금 카운터 정합 — 일자별로 실제 배정 건수와 used_count를 대조한다.
+  //    카운터 행이 없거나 실제 배정 건수보다 작으면 일 4건 한도 우회 위험.
+  //    used_count > 배정 건수는 취소 등으로 슬롯이 회수되지 않은 정상 케이스라
+  //    알리지 않는다 (슬롯은 재사용·비회수가 설계다).
+  const drift = await db.execute<{
+    d: string;
+    assigned: number;
+    used: number | null;
+  }>(sql`
+    select po.advance_request_date as d,
+           count(*)::int as assigned,
+           ard.used_count as used
+    from purchase_orders po
+    left join advance_request_dates ard
+      on ard.request_date = po.advance_request_date
+    where po.advance_request_date is not null
+    group by po.advance_request_date, ard.used_count
+    having ard.used_count is null or ard.used_count < count(*)
+  `);
+  for (const r of drift) {
     alerts.push({
       kind: "advance_counter_drift",
       severity: "warn",
-      orderId: o.id,
-      message: `발주 ${o.orderNo ?? o.id}의 선금 요청일 ${o.advanceRequestDate}에 카운터 행이 없다 — 일 4건 한도 정합 확인`,
-      detail: { advanceRequestDate: o.advanceRequestDate },
+      orderId: null,
+      message: `선금 요청일 ${r.d}의 카운터 ${r.used ?? "없음"} < 배정 ${r.assigned}건 — 일 4건 한도 정합 확인`,
+      detail: { advanceRequestDate: r.d, assigned: r.assigned, used: r.used },
     });
   }
 
@@ -237,74 +255,102 @@ function fingerprint(a: OpsAlert): string {
           ? String(a.detail.provider)
           : a.kind === "stale_mail_claim"
             ? String(a.detail.mailSendId)
-            : "";
+            : a.kind === "advance_counter_drift"
+              ? String(a.detail.advanceRequestDate)
+              : a.kind === "call_failures"
+                ? failureBucket(a.detail)
+                : "";
   return `${a.kind}:${a.orderId ?? "-"}:${sub}`;
+}
+
+/** 실패 스파이크 버킷 — 임계 배수가 올라가면 새 fingerprint로 재알림한다 */
+function failureBucket(detail: Record<string, unknown>): string {
+  const count = Number(detail.count);
+  const threshold = Number(detail.threshold);
+  if (!Number.isFinite(count) || !Number.isFinite(threshold) || threshold <= 0) {
+    return "0";
+  }
+  return String(Math.floor(count / threshold));
 }
 
 export interface DispatchOptions {
   /** 같은 fingerprint의 재발송 억제 시간 (기본 6시간) */
   dedupeMs?: number;
+  /** 기준 시각 — dedupe 윈도 계산용. 테스트에서 고정값 주입 */
+  now?: Date;
 }
+
+/** 동시 스윕 직렬화용 advisory 잠금 키 */
+const OPS_SWEEP_LOCK = sql`select pg_advisory_xact_lock(hashtextextended('autoerp:ops-sweep', 0))`;
 
 /**
  * 알림을 sink로 발송한다. 발송한 알림은 ops.alert 감사에 fingerprint를
  * 남겨 dedupeMs 안의 재발송을 막는다 — 감사가 곧 dedupe 저장소다.
- * sink 실패 시 감사를 남기지 않으므로 다음 스윕이 재발송을 시도한다.
+ * 잠금 안에서 dedupe 조회→발송→감사를 원자적으로 처리해 동시 스윕의
+ * 중복 발송과 감사 부분 기록을 막는다. 잔여 한계: sink가 성공했는데
+ * 트랜잭션이 롤백되면 다음 스윕이 같은 알림을 한 번 더 보낼 수 있다
+ * (알림 중복은 허용하고 누락을 막는 쪽을 택했다).
  */
 export async function dispatchOpsAlerts(
-  db: Pick<Db, "select" | "insert">,
+  db: Pick<Db, "transaction">,
   sink: (message: string) => Promise<void>,
   alerts: OpsAlert[],
   opts: DispatchOptions = {},
 ): Promise<{ dispatched: number }> {
   if (alerts.length === 0) return { dispatched: 0 };
   const dedupeMs = opts.dedupeMs ?? 6 * HOUR;
-  const since = new Date(Date.now() - dedupeMs);
+  const since = new Date((opts.now ?? new Date()).getTime() - dedupeMs);
 
-  const recent = await db
-    .select({ detail: schema.auditLogs.detail })
-    .from(schema.auditLogs)
-    .where(
-      and(
-        eq(schema.auditLogs.action, "ops.alert"),
-        gt(schema.auditLogs.createdAt, since),
-      ),
+  return db.transaction(async (tx) => {
+    // 동시 스윕 직렬화 — 뒤따르는 스윕은 먼저 끝난 스윕의 dedupe 감사를 본다
+    await tx.execute(OPS_SWEEP_LOCK);
+    const recent = await tx
+      .select({ detail: schema.auditLogs.detail })
+      .from(schema.auditLogs)
+      .where(
+        and(
+          eq(schema.auditLogs.action, "ops.alert"),
+          gt(schema.auditLogs.createdAt, since),
+        ),
+      );
+    const seen = new Set(
+      recent
+        .map((r) => (r.detail as { fingerprint?: string })?.fingerprint)
+        .filter((f): f is string => typeof f === "string"),
     );
-  const seen = new Set(
-    recent
-      .map((r) => (r.detail as { fingerprint?: string })?.fingerprint)
-      .filter((f): f is string => typeof f === "string"),
-  );
 
-  const fresh = alerts.filter((a) => !seen.has(fingerprint(a)));
-  if (fresh.length === 0) return { dispatched: 0 };
+    const fresh = alerts.filter((a) => !seen.has(fingerprint(a)));
+    if (fresh.length === 0) return { dispatched: 0 };
 
-  const lines = fresh.map(
-    (a) =>
-      `[${a.severity === "critical" ? "CRITICAL" : "WARN"}] (${a.kind}) ${a.message}`,
-  );
-  await sink(
-    `[autoerp 운영 알림] ${fresh.length}건\n${lines.join("\n")}`,
-  );
-  for (const a of fresh) {
-    const detail = {
-      fingerprint: fingerprint(a),
-      kind: a.kind,
-      ...a.detail,
-    };
-    // 발주와 연결되는 알림은 건별 타임라인에, 집계 알림은 시스템 감사로
-    if (a.orderId) {
-      await recordAudit(db, { orderId: a.orderId, action: "ops.alert", detail });
-    } else {
-      await recordOrphanAudit(db, { action: "ops.alert", detail });
+    const lines = fresh.map(
+      (a) =>
+        `[${a.severity === "critical" ? "CRITICAL" : "WARN"}] (${a.kind}) ${a.message}`,
+    );
+    await sink(`[autoerp 운영 알림] ${fresh.length}건\n${lines.join("\n")}`);
+    for (const a of fresh) {
+      const detail = {
+        fingerprint: fingerprint(a),
+        kind: a.kind,
+        ...a.detail,
+      };
+      // 발주와 연결되는 알림은 건별 타임라인에, 집계 알림은 시스템 감사로
+      if (a.orderId) {
+        await recordAudit(tx, {
+          orderId: a.orderId,
+          action: "ops.alert",
+          detail,
+        });
+      } else {
+        await recordOrphanAudit(tx, { action: "ops.alert", detail });
+      }
     }
-  }
-  return { dispatched: fresh.length };
+    return { dispatched: fresh.length };
+  });
 }
 
 /** 주기 실행 진입점 — 수집 후 신규 알림만 발송한다 */
 export async function runOpsSweep(
-  db: Pick<Db, "select" | "insert">,
+  db: Pick<Db, "select" | "execute" | "transaction">,
   sink: (message: string) => Promise<void>,
   opts: CollectOptions & DispatchOptions = {},
 ): Promise<{ alerts: OpsAlert[]; dispatched: number }> {

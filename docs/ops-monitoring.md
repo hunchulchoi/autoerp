@@ -14,9 +14,9 @@
 | `failed_step` | critical | `failed_step`이 남은 건 | 해당 단계부터 재실행(등록·재조회·PDF·기안·메일은 모두 멱등 재개). `last_error`로 원인 확인 |
 | `stuck` | warn | 비종결 상태가 `stuckMs`(기본 48h) 정체 | 결재 대기·공장 미회신·프로세스 고착. 담당자 확인 |
 | `auth_error` | critical | 윈도(기본 24h) 내 `result='auth_error'` 호출 | 자격증명 만료·폐기. 재시도해도 통과 못하므로 키 교체 후 재개 |
-| `call_failures` | warn | 윈도(기본 1h) 내 실패 호출 > 임계(기본 5) | 외부 시스템 장애 징후 — 공급자 상태 확인 |
+| `call_failures` | warn | 윈도(기본 1h) 내 실패 호출 > 임계(기본 5). `auth_error`는 전용 알림이 있어 제외 | 외부 시스템 장애 징후 — 공급자 상태 확인 |
 | `stale_mail_claim` | warn | `sending` 클레임이 리스(60s)+유예(5m) 초과 | finalize가 멈춘 것 — 다음 발송 호출이 자동 회수 |
-| `advance_counter_drift` | warn | 배정일 있는데 `advance_request_dates` 행 없음 | 수동 입력·정합 이탈 — 일 4건 한도 우회 위험, 카운터 복구 |
+| `advance_counter_drift` | warn | 일자별 카운터 `used_count` < 실제 배정 건수 (행 없음 포함) | 수동 입력·정합 이탈 — 일 4건 한도 우회 위험, 카운터 복구. `used_count` > 배정은 비회수 슬롯의 정상 케이스라 알리지 않는다 |
 
 ## 알림 발송 — `dispatchOpsAlerts` / `runOpsSweep`
 
@@ -32,9 +32,27 @@ await runOpsSweep(db, async (msg) => {
   채널로 교체한다.
 - 발송한 알림은 `ops.alert` 감사에 `fingerprint`(kind·orderId·세부 키)를
   남기고, 같은 fingerprint는 `dedupeMs`(기본 6h) 안에서 재발송하지 않는다
-  — 알림 폭풍 방지. sink 실패 시 감사도 남지 않아 다음 스윕이 재시도한다.
-- 발주와 무관한 집계 알림(auth_error·call_failures)은 `order_id` 없는
-  감사로 남는다.
+  — 알림 폭풍 방지. `call_failures`는 임계 배수 버킷이 fingerprint에
+  들어가 급증 시 재알림한다.
+- dedupe 조회→발송→감사는 advisory 잠금 안의 한 트랜잭션이다 — 동시
+  스윕은 직렬화되고 감사 기록은 원자적이다. sink 실패 시 롤백되어 감사가
+  남지 않으므로 다음 스윕이 재시도한다. 잔여 한계: sink가 성공했는데
+  트랜잭션이 롤백되면 같은 알림이 한 번 더 갈 수 있다 (누락 방지 우선).
+- 발주와 무관한 집계 알림(auth_error·call_failures·counter_drift)은
+  `order_id` 없는 감사로 남는다.
+- `lastError` 등 오류 문자열은 외부 호출 이력과 같은 마스킹 규칙을 거쳐
+  감사에 남는다 — 토큰·세션·URL 쿼리는 제거된다.
+
+## 스케줄러 진입점
+
+`scripts/ops-sweep.ts`를 cron·스케줄러가 주기 호출한다:
+
+```bash
+OPS_ALERT_USER_IDS=u1,u2 HIWORKS_BASE_URL=... HIWORKS_ACCESS_TOKEN=... \
+  pnpm ops:sweep   # 또는 npx tsx scripts/ops-sweep.ts
+```
+
+`HIWORKS_*` 미설정 시 알림을 stdout에 출력한다(드라이런·로컬 확인용).
 
 ## 백업·복구 절차
 
