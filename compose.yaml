@@ -1,0 +1,76 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: production
+      APP_BASE_URL: ${APP_BASE_URL:-https://autoerp.devfor.link}
+      # DB_PASSWORD는 DATABASE_URL에 직접 삽입되므로 URL-safe 문자만 사용할 것
+      DATABASE_URL: postgresql://${DB_USER:-autoerp}:${DB_PASSWORD:?DB_PASSWORD required}@postgres:5432/${DB_NAME:-autoerp}
+      DB_HOST: postgres
+      DB_PORT: ${DB_PORT:-5432}
+      DB_USER: ${DB_USER:-autoerp}
+      DB_NAME: ${DB_NAME:-autoerp}
+      DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD required}
+      # S3 (MinIO) — canonical 시크릿은 S3_SECRET_ACCESS_KEY, AWS_/MINIO_ 별칭은 여기서 파생
+      S3_ENDPOINT: http://minio:9000
+      S3_PUBLIC_URL: ${S3_PUBLIC_URL:-https://s3.devfor.link}
+      S3_BUCKET: ${S3_BUCKET:-autoerp}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-autoerp}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?S3_SECRET_ACCESS_KEY required}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-${S3_ACCESS_KEY_ID:-autoerp}}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-${S3_SECRET_ACCESS_KEY}}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ENDPOINT_URL_S3: http://minio:9000
+      AWS_ENDPOINT: http://minio:9000
+      AWS_S3_BUCKET: ${AWS_S3_BUCKET:-autoerp}
+      AWS_S3_FORCE_PATH_STYLE: ${AWS_S3_FORCE_PATH_STYLE:-true}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-${S3_ACCESS_KEY_ID:-autoerp}}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-${S3_SECRET_ACCESS_KEY}}
+      MINIO_BUCKET: ${MINIO_BUCKET:-autoerp}
+      MINIO_PUBLIC_URL: ${S3_PUBLIC_URL:-https://s3.devfor.link}
+    init: true
+    restart: "no"
+    stop_grace_period: 30s
+    networks:
+      - traefik
+      - postgres
+      - minio
+    labels:
+      sablier.enable: "true"
+      sablier.group: autoerp
+      traefik.enable: "true"
+      traefik.docker.allownonrunning: "true"
+      traefik.docker.network: ${TRAEFIK_NETWORK:-traefik_default}
+      traefik.http.routers.autoerp.rule: Host(`autoerp.devfor.link`)
+      traefik.http.routers.autoerp.entrypoints: web,websecure
+      traefik.http.routers.autoerp.tls: "true"
+      traefik.http.routers.autoerp.tls.certresolver: letsencrypt
+      traefik.http.routers.autoerp.service: autoerp
+      traefik.http.routers.autoerp.middlewares: crowdsec-bouncer@file,global-ratelimit@file,sablier-autoerp@file
+      traefik.http.services.autoerp.loadbalancer.server.port: "3000"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/api/health').then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+
+networks:
+  traefik:
+    external: true
+    name: ${TRAEFIK_NETWORK:-traefik_default}
+  postgres:
+    external: true
+    name: ${POSTGRES_NETWORK:-postgres_default}
+  minio:
+    external: true
+    name: ${MINIO_NETWORK:-minio_default}
