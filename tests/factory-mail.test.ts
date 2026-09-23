@@ -638,4 +638,55 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
     expect(o.status).toBe("PI_WAITING");
     expect(o.failedStep).toBeNull();
   });
+
+  it("PI 수신으로 수렴된 클레임을 이전 소유자의 늦은 POST 실패가 되돌리지 않는다", async () => {
+    const order = await makeOrder("MAIL_PENDING", {
+      orderNo: `PO-FM-20260220-${Math.floor(Math.random() * 1e6)
+        .toString()
+        .padStart(6, "0")}`,
+    });
+    await attachPdf(order.id);
+    // A의 POST를 붙잡아 리스(150ms)를 넘긴다 — 그 사이 PI가 도착해
+    // stale 클레임을 success로 수렴한다
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const hw = makeHiworks(async () => {
+      await gate;
+      return new Response(JSON.stringify({ error: "late" }), {
+        status: 500,
+      });
+    });
+    const a = sendFactoryMail(db, hw, order.id, {
+      ...opts,
+      claimLeaseMs: 150,
+    }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 300)); // claim 커밋 + 리스 만료
+    const res = await ingestPiMail(
+      db,
+      storage,
+      {
+        to: opts.piInbox,
+        from: "factory@test.local",
+        fromVerified: true,
+        subject: `Re: [발주서] ${order.orderNo} — PI 첨부`,
+        attachments: [
+          { fileName: `PI-${order.orderNo}.pdf`, body: VALID_PDF },
+        ],
+      },
+      { piInbox: opts.piInbox, claimLeaseMs: 150 },
+    );
+    expect(res.accepted).toBe(true); // stale 클레임 수렴 → 접수
+    release(); // 이제 A의 POST가 500으로 끝난다
+    await a;
+    const [send] = await db
+      .select()
+      .from(schema.mailSends)
+      .where(eq(schema.mailSends.orderId, order.id));
+    expect(send.result).toBe("success"); // 수렴된 성공이 되돌아가지 않는다
+    const [o] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, order.id));
+    expect(o.status).toBe("PI_RECEIVED");
+  });
 });

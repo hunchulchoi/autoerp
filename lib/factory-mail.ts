@@ -391,6 +391,9 @@ export async function sendFactoryMail(
               },
             });
           } else {
+            // success로 확정된 행(정상 finalize·PI 수신 수렴)은 실패로
+            // 되돌리지 않는다 — 늦게 끝난 우리 POST의 결과가 이력을 깬다
+            if (cur.result !== "sending") return;
             await tx
               .update(schema.mailSends)
               .set({ result: "failed", error: message })
