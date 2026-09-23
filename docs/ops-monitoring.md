@@ -16,7 +16,7 @@
 | `auth_error` | critical | 윈도(기본 24h) 내 `result='auth_error'` 호출 | 자격증명 만료·폐기. 재시도해도 통과 못하므로 키 교체 후 재개 |
 | `call_failures` | warn | 윈도(기본 1h) 내 실패 호출 > 임계(기본 5). `auth_error`는 전용 알림이 있어 제외 | 외부 시스템 장애 징후 — 공급자 상태 확인 |
 | `stale_mail_claim` | warn | `sending` 클레임이 리스(60s)+유예(5m) 초과 | finalize가 멈춘 것 — 다음 발송 호출이 자동 회수 |
-| `advance_counter_drift` | warn | 일자별 카운터 `used_count` < 실제 배정 건수 (행 없음 포함) | 수동 입력·정합 이탈 — 일 4건 한도 우회 위험, 카운터 복구. `used_count` > 배정은 비회수 슬롯의 정상 케이스라 알리지 않는다 |
+| `advance_counter_drift` | warn | 일자별 카운터 `used_count` < 실제 배정 건수, 행 없음, 또는 배정 건수가 일 4건 초과 | 수동 입력·정합 이탈 — 한도 우회 위험, 카운터 복구. `used_count` > 배정은 비회수 슬롯의 정상 케이스라 알리지 않는다 |
 
 ## 알림 발송 — `dispatchOpsAlerts` / `runOpsSweep`
 

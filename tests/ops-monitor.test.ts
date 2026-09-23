@@ -244,6 +244,18 @@ describe.skipIf(!hasDb)("ops-monitor (실DB)", () => {
       .insert(schema.advanceRequestDates)
       .values({ requestDate: overDate, usedCount: 3 })
       .onConflictDoNothing();
+    // 카운터는 정상(4)인데 배정 건수가 한도 초과 → 우회 감지
+    const overLimitDate = `${base}-06-18`;
+    for (let i = 0; i < 5; i++) {
+      await makeOrder("ADVANCE_SCHEDULED", {
+        advanceRequestDate: overLimitDate,
+        advanceAmount: 1000,
+      });
+    }
+    await db
+      .insert(schema.advanceRequestDates)
+      .values({ requestDate: overLimitDate, usedCount: 4 })
+      .onConflictDoNothing();
 
     const alerts = await collectOpsAlerts(db);
     const hits = alerts
@@ -251,6 +263,7 @@ describe.skipIf(!hasDb)("ops-monitor (실DB)", () => {
       .map((a) => String(a.detail.advanceRequestDate));
     expect(hits).toContain(driftDate);
     expect(hits).toContain(shortDate);
+    expect(hits).toContain(overLimitDate);
     expect(hits).not.toContain(okDate);
     expect(hits).not.toContain(overDate);
   });

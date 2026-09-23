@@ -63,4 +63,6 @@ main()
     console.error("[ops-sweep] 실패:", e);
     process.exitCode = 1;
   })
-  .finally(() => client.end());
+  .finally(async () => {
+    await client.end();
+  });

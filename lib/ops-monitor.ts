@@ -213,9 +213,11 @@ export async function collectOpsAlerts(
   }
 
   // 6. 선금 카운터 정합 — 일자별로 실제 배정 건수와 used_count를 대조한다.
-  //    카운터 행이 없거나 실제 배정 건수보다 작으면 일 4건 한도 우회 위험.
-  //    used_count > 배정 건수는 취소 등으로 슬롯이 회수되지 않은 정상 케이스라
-  //    알리지 않는다 (슬롯은 재사용·비회수가 설계다).
+  //    카운터 행이 없거나 실제 배정 건수보다 작거나, 배정 건수 자체가
+  //    일 4건 한도를 넘으면 우회·수동 입력 위험.
+  //    used_count > 배정 건수는 취소 등으로 슬롯이 회수되지 않은 정상
+  //    케이스라(슬롯은 재사용·비회수가 설계) 그 자체로는 알리지 않는다.
+  //    취소 건도 슬롯을 점유한 채이므로 배정 건수에 포함해 계산한다.
   const drift = await db.execute<{
     d: string;
     assigned: number;
@@ -223,13 +225,15 @@ export async function collectOpsAlerts(
   }>(sql`
     select po.advance_request_date as d,
            count(*)::int as assigned,
-           ard.used_count as used
+           max(ard.used_count) as used
     from purchase_orders po
     left join advance_request_dates ard
       on ard.request_date = po.advance_request_date
     where po.advance_request_date is not null
-    group by po.advance_request_date, ard.used_count
-    having ard.used_count is null or ard.used_count < count(*)
+    group by po.advance_request_date
+    having max(ard.used_count) is null
+       or max(ard.used_count) < count(*)
+       or count(*) > 4
   `);
   for (const r of drift) {
     alerts.push({
