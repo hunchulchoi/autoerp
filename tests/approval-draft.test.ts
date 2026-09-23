@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { createDb, schema } from "../db";
 import {
   buildApprovalDocument,
@@ -2886,6 +2886,16 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       .where(eq(schema.purchaseOrders.id, o.id));
     expect(order.status).toBe("APPROVAL_DRAFTED");
     expect(order.failedStep).toBeNull();
+    // 문서 없이 끝난 우리 claim 행(attempt2)의 리스는 해제돼야 한다 —
+    // 리스가 남으면 뒤 호출들이 죽은 시도를 inflight로 보고 기다린다
+    const atts = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id))
+      .orderBy(desc(schema.approvalAttempts.attemptNo));
+    const ours = atts.find((a) => a.attemptNo === 2);
+    expect(ours?.approvalId).toBeNull();
+    expect(ours?.leaseExpiresAt).toBeNull();
   });
 
   it("만료 임박 기안을 재기안하면 버려지는 살아있는 문서를 고아로 추적한다", async () => {
@@ -2929,6 +2939,49 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect((orphan!.detail as { approvalId?: string }).approvalId).toBe(
       "AID-EXPIRING",
     );
+  });
+
+  it("만료 임박 재기안의 새 POST가 실패해 옛 문서로 수렴하면 고아 감사를 남기지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // drafted + 1분 뒤 만료 — 재기안 대상이지만 아직 살아있는 문서
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "order",
+      attemptNo: 1,
+      stateNonce: "n1",
+      stateExpiresAt: new Date(Date.now() + 60_000),
+      approvalId: "AID-EXPIRING",
+      approvalKey: "K1",
+      popupUrl: "http://mock.test/popup-old",
+      status: "drafted",
+    });
+    const calls: FetchCall[] = [];
+    // 새 기안 POST가 500으로 실패 — catch가 아직 살아있는 옛 문서로 수렴한다
+    const res = await draftApproval(
+      db,
+      storage,
+      makeHiworks(
+        () =>
+          Promise.resolve(
+            new Response(JSON.stringify({ error: "boom" }), { status: 500 }),
+          ),
+        calls,
+      ),
+      o.id,
+      "order",
+      opts,
+    );
+    // 수렴 결과로 돌려준 문서를 "수동 취소 대상"으로 기록하면 안 된다
+    expect(res.approvalId).toBe("AID-EXPIRING");
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(
+      audits.filter((a) => a.action === "approval.draft_orphan"),
+    ).toHaveLength(0);
   });
 
   it("draftLeaseMs·reclaimGraceMs가 0 이하로 깎이면 설정 오류로 거부한다", async () => {

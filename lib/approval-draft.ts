@@ -422,8 +422,12 @@ function isRecentlyExpiredAttempt(
  * 문서는 원격에서 이미 종결됐다). state가 만료된 drafted도 원격에는
  * 문서가 남아 있으므로 대상에 포함한다.
  * `adoptedId`는 이번에 결과로 채택한 문서 — 채택된 문서를 "취소 대상"으로
- * 잘못 기록하지 않기 위함이다. 같은 approvalId의 고아 감사는 중복하지
- * 않는다. 반드시 advisory 잠금을 잡은 트랜잭션 안에서 호출할 것.
+ * 잘못 기록하지 않기 위함이다. 채택이 확정되면(adoptedId 있음) 나머지
+ * 원격 문서는 전부 폐기되므로 살아있는 문서도 대상에 포함한다.
+ * 채택 문서가 아직 없으면(adoptedId 없음) 아직 살아있는 문서는 뒤 호출이
+ * 수렴해 채택할 수 있으므로 제외하고, 이미 죽은 문서만 기록한다.
+ * 같은 approvalId의 고아 감사는 중복하지 않는다. 반드시 advisory 잠금을
+ * 잡은 트랜잭션 안에서 호출할 것.
  */
 async function orphanAbandonedDocs(
   q: DbLike,
@@ -445,7 +449,10 @@ async function orphanAbandonedDocs(
     (a) =>
       a.approvalId &&
       a.status === "drafted" &&
-      a.approvalId !== adoptedId,
+      a.approvalId !== adoptedId &&
+      // 채택 전인데 아직 살아있는 문서는 뒤 호출이 채택할 수 있다 — 지금
+      // "수동 취소 대상"으로 남기면 채택된 문서와 모순된다
+      (adoptedId != null || !isLiveAttempt(a)),
   );
   if (abandoned.length === 0) return;
   const logged = await q
@@ -1082,39 +1089,10 @@ export async function draftApproval(
                 })
                 .returning()
             )[0];
-        // 만료 임박으로 버려지는 살아있는 기안 — 원격 문서는 남아 있으므로
-        // 운영 취소 대상으로 고아 감사를 남긴다(종결 문서는 이미 죽었으므로
-        // 대상 아님). 같은 approvalId의 고아 감사는 중복하지 않는다
-        if (!resumable && isLiveAttempt(latest)) {
-          const orphans = await tx
-            .select({ detail: schema.auditLogs.detail })
-            .from(schema.auditLogs)
-            .where(
-              and(
-                eq(schema.auditLogs.orderId, orderId),
-                eq(schema.auditLogs.action, "approval.draft_orphan"),
-              ),
-            );
-          const dup = orphans.some(
-            (r) =>
-              (r.detail as { approvalId?: string } | null)?.approvalId ===
-              latest.approvalId,
-          );
-          if (!dup) {
-            await recordAudit(tx as DbLike, {
-              orderId,
-              actorId,
-              action: "approval.draft_orphan",
-              detail: {
-                docType,
-                attemptId: latest.id,
-                // 임박 재기안으로 폐기되는 원격 문서 — 수동 취소 대상
-                approvalId: latest.approvalId,
-                superseded: "expiring_state",
-              },
-            });
-          }
-        }
+        // 만료 임박으로 버려지는 살아있는 기안의 고아 추적은 여기서 하지
+        // 않는다 — 새 POST가 실패하면 catch가 옛 문서로 수렴해 반환할 수
+        // 있는데, 반환된 문서에 "수동 취소 대상" 감사가 남으면 모순된다.
+        // 새 문서 채택이 확정되는 finalize·수렴 경로가 대신 기록한다
         const state = buildApprovalState(
           {
             orderId,
@@ -1400,6 +1378,15 @@ export async function draftApproval(
                 eq(schema.purchaseOrders.failedStep, def.step),
               ),
             );
+          // 연결만 남고 채택되지 못한 죽은 문서(우리 응답 포함)를 고아로
+          // 추적한다 — 살아있는 다른 문서는 뒤 호출이 채택할 수 있어 제외
+          await orphanAbandonedDocs(
+            tx as DbLike,
+            orderId,
+            docType,
+            null,
+            actorId,
+          );
           return { kind: "stale" as const };
         }
         // 상태 전이는 허용 상태일 때만 — claim~finalize 사이에 취소·진행된
@@ -1459,6 +1446,15 @@ export async function draftApproval(
             },
           });
         }
+        // 우리 문서 채택이 확정됐다 — 채택되지 않은 나머지 원격 문서(만료
+        // 임박으로 버린 옛 기안 등)를 고아로 추적한다
+        await orphanAbandonedDocs(
+          tx as DbLike,
+          orderId,
+          docType,
+          latest.approvalId,
+          actorId,
+        );
         return {
           kind: "result" as const,
           result: toResult(latest as ReusableAttempt, false),
@@ -1515,6 +1511,22 @@ export async function draftApproval(
           ? latest
           : await findLiveAttempt(tx as DbLike);
         if (live) {
+          // 우리 claim 행이 아직 리스를 들고 있으면 해제한다 — 문서 없이
+          // 끝난 시도가 리스를 쥐고 있으면 뒤 호출들이 그 행을 inflight로
+          // 보고 리스 만료까지 기다린다. 토큰 일치·미연결 행만 건드린다
+          // (인계된 리스나 ③a가 연결한 행은 건드리지 않는다)
+          if (claimAttemptId && claimLeaseToken) {
+            await tx
+              .update(schema.approvalAttempts)
+              .set({ leaseExpiresAt: null, updatedAt: new Date() })
+              .where(
+                and(
+                  eq(schema.approvalAttempts.id, claimAttemptId),
+                  eq(schema.approvalAttempts.leaseToken, claimLeaseToken),
+                  isNull(schema.approvalAttempts.approvalId),
+                ),
+              );
+          }
           await tx
             .update(schema.purchaseOrders)
             .set({ failedStep: null, lastError: null, updatedAt: new Date() })
