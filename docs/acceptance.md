@@ -16,7 +16,7 @@
 | 3 | 전표 등록 후 요청↔조회 필드 불일치 표시 | ✅ | `e2e-flow` "재조회한 전표 필드가 요청과 다르면" — Mock 저장값 변조 → `ERP_VERIFICATION_FAILED` + 불일치 상세 감사. `order-verify.test.ts` — `compareSlipDto` 필드 대조 단위 검증 |
 | 4 | PDF 필수 필드·6열 품목표·7개 거래조건 | ✅ | `order-pdf.test.ts` — `renderOrderPdf` 템플릿·페이지 초과 렌더 거부·스냅샷/DB 라인 폴백. E2E는 파일 보관 이력까지 확인(본문 필드는 단위 테스트 범위) |
 | 5 | 콜백 위변조·재전송 견딤 + 상태 조회 보완 | ✅ | `e2e-flow` — 위변조 콜백 거부(hmac_mismatch·orphan 감사) 후 정당 콜백 수렴. `approval-callback.test.ts` — HMAC·nonce·만료·approval_key 검증, **재전송 dedup·재조회 대조·stale 게이트는 단위 테스트 범위** |
-| 6 | API 실패 후 중단 단계부터 재실행 + 부작용 중복 없음 | ✅ | `e2e-flow` — 전표 POST 결과 불명(서버 저장+500) → `failedStep=ERP_REGISTER` 보존 → 재실행 시 같은 slipNo 수렴·전표 1건. 모듈별: `order-register`(멱등키), `order-pdf`(PDF_GENERATE 보존), `approval-draft`(claim-row·리스·인계·고아 추적), `factory-mail`(claim 리스·회수·소유권 토큰) |
+| 6 | API 실패 후 중단 단계부터 재실행 + 부작용 중복 없음 | ◐ | `e2e-flow` — 전표 POST 결과 불명(서버 저장+500) → `failedStep=ERP_REGISTER` 보존 → 같은 멱등키 재실행 시 같은 slipNo 수렴·Mock 저장소에 전표 1건. 모듈별: `order-register`(멱등키), `order-pdf`(PDF_GENERATE 보존), `approval-draft`(claim-row·리스·인계·고아 추적), `factory-mail`(claim 리스·회수·소유권 토큰). **「부작용 중복 없음」은 Mock의 멱등키 흡수 계약 기준 — 실제 이카운트의 중복 수렴 동작은 #18 실연동에서 검증** |
 | 7 | 원가 권한·전송 암호화·감사 로그·백업/복구 | ◐ | `permissions.test.ts`(원가 가시성), `audit.test.ts`+E2E(감사 완전성), `external-call.test.ts`(응답 마스킹), `factory-mail`(HMAC 링크), `pi-receive`(발신자 인증). **전송 구간 암호화(TLS)는 배포 인프라 속성이라 테스트로 검증 불가 — #17 운영 구성에서 HTTPS 강제로 문서화. 백업/복구 리허설도 #17** |
 
 ## E2E 파이프라인 (`tests/e2e-flow.test.ts`)
@@ -35,16 +35,18 @@ PENDING_CONFIRM ─confirmOrder→ CONFIRMED ─registerSlip→ ERP_REGISTERING
 ```
 
 Mock 계약 세부:
-- **Hiworks**: `POST /approval/documents` → 문서별 `approval_id` 발급·상태 추적,
+- **Hiworks**: 모든 경로에 `Authorization: Bearer` 필수(없으면 401).
+  `POST /approval/documents` → 문서별 `approval_id` 발급·상태 추적,
   `GET /approval/documents/{id}` → 해당 문서의 현재 상태, `POST /mail/send`
   → `delivered`/`rejected` 수신자 목록, `POST /notify` → ok.
 - **Ecount**: `POST /auth/zone`→ZONE, `POST /auth/login`→SESSION_ID,
-  `POST /purchase-orders` → 발주번호 기준 중복 흡수(재전송 시 같은 SLIP_NO),
-  `GET /purchase-orders/{slipNo}` → POST 시점 저장본 반환.
+  업무 경로는 `session_id` 필수(없으면 401). `POST /purchase-orders`는
+  본문 `idempotencyKey` 기준으로 중복을 흡수해 재전송 시 같은 SLIP_NO를
+  돌려준다. `GET /purchase-orders/{slipNo}` → POST 시점 저장본 반환.
 
 E2E 시나리오: ① 전 단계 happy path(상태·파일·감사·선금 배정 범위 검증)
 ② 위변조 콜백 거부·정당 콜백 수렴 ③ 전표 결과 불명→중단 단계 재실행·
-이중 전표 없음 ④ 저장 필드 불일치→검증 실패 정지.
+이중 전표 없음 ④ 저장 필드 불일치→검증 실패 정지→수정 후 재검증 통과.
 
 ## 회귀 방식
 

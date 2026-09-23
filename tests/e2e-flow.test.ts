@@ -76,6 +76,9 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
       fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
         const call = { url: String(url), init };
         const path = call.url.split("?")[0];
+        // Bearer 토큰 없는 요청은 실서버처럼 401 — 어댑터가 인증을 붙이는지 검증
+        const auth = (init?.headers as Record<string, string>)?.authorization;
+        if (auth !== "Bearer hw-token") return jsonRes({ error: "unauthorized" }, 401);
         if (path.includes("/mail/send")) {
           const to = JSON.parse(String(init?.body ?? "{}")).to as string;
           return jsonRes({ delivered: [to], rejected: [] });
@@ -113,7 +116,7 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
    *   요청 객체를 재사용하지 않아 필드 대조가 실제 비교를 한다.
    */
   const slipStore = new Map<string, Record<string, unknown>>();
-  const slipByOrderNo = new Map<string, string>();
+  const slipByIdem = new Map<string, string>();
   let slipSeq = 0;
   /** true면 다음 전표 POST는 저장 후에도 500을 돌린다 — 등록 결과 불명 재현 */
   let failNextSlipPost = false;
@@ -129,17 +132,21 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
         if (path.endsWith("/auth/zone")) return jsonRes({ Data: { ZONE: "AA" } });
         if (path.endsWith("/auth/login"))
           return jsonRes({ Data: { SESSION_ID: "SES-E2E" } });
+        // 업무 경로는 세션 필수 — 어댑터가 session_id를 붙이는지 검증
+        const session = new URL(call.url).searchParams.get("session_id");
+        if (session !== "SES-E2E") return jsonRes({ error: "session_expired" }, 401);
         if (init?.method === "POST" && path.endsWith("/purchase-orders")) {
           const dto = JSON.parse(String(init.body)) as Record<string, unknown>;
-          const orderNo = String(dto.orderNo);
-          const existing = slipByOrderNo.get(orderNo);
+          // 건별 멱등키(DTO 본문에 실림)로 중복을 흡수 — 재전송은 같은 전표로 수렴
+          const idem = String(dto.idempotencyKey);
+          const existing = slipByIdem.get(idem);
           if (existing) return jsonRes({ Data: { SLIP_NO: existing } });
           const slipNo = `SLIP-E2E-${++slipSeq}`;
           slipStore.set(
             slipNo,
             JSON.parse(JSON.stringify(dto)) as Record<string, unknown>,
           );
-          slipByOrderNo.set(orderNo, slipNo);
+          slipByIdem.set(idem, slipNo);
           if (failNextSlipPost) {
             failNextSlipPost = false;
             return jsonRes({ error: "stored but respond 500" }, 500);
@@ -512,16 +519,16 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     expect(mid.failedStep).toBe("ERP_REGISTER");
     expect(mid.slipNo).toBeNull();
 
-    // 중단 단계(ERP_REGISTER)부터 재실행 — 같은 발주번호라 서버가 기존 전표로 수렴
+    // 중단 단계(ERP_REGISTER)부터 재실행 — 같은 멱등키라 서버가 기존 전표로 수렴
     const { slipNo } = await registerSlip(ecount, db, o.id, ids.user!);
     const done = await getOrder(o.id);
     expect(done.slipNo).toBe(slipNo);
     expect(done.failedStep).toBeNull();
-    // 부작용 중복 없음 — 두 번의 POST가 도달해도 전표는 하나다
-    expect(slipByOrderNo.get(orderNo)).toBe(slipNo);
-    expect(
-      [...slipByOrderNo.entries()].filter(([no]) => no === orderNo),
-    ).toHaveLength(1);
+    // 부작용 중복 없음 — 두 번의 POST가 도달해도 서버 저장소의 전표는 하나다
+    const slipsForOrder = [...slipStore.values()].filter(
+      (d) => d.orderNo === orderNo,
+    );
+    expect(slipsForOrder).toHaveLength(1);
     // 재시도가 step.retried 감사를 남겼다
     expect(await auditActions(o.id)).toContain("step.retried");
     // 어댑터를 통해 external_calls에 실제 호출 이력이 기록됐다
@@ -532,13 +539,13 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     expect(ext.filter((e) => e.op === "erp.registerSlip").length).toBe(2);
   });
 
-  it("재조회한 전표 필드가 요청과 다르면 검증 실패로 멈춘다 (수용 기준 3)", async () => {
+  it("재조회한 전표 필드가 요청과 다르면 검증 실패로 멈추고, 바로잡으면 재검증된다 (수용 기준 3)", async () => {
     const o = await makeOrder("PENDING_CONFIRM");
-    const { orderNo } = await confirmOrder(db, o.id, ids.user!);
+    await confirmOrder(db, o.id, ids.user!);
     const { slipNo } = await registerSlip(ecount, db, o.id, ids.user!);
 
     // ERP 저장값이 요청과 다르다 — 총액이 1 증가한 것으로 흉내낸다
-    const stored = slipStore.get(slipByOrderNo.get(orderNo)!)!;
+    const stored = slipStore.get(slipNo)!;
     stored.totalAmount = Number(stored.totalAmount) + 1;
 
     const ver = await verifySlip(ecount, db, o.id, ids.user!);
@@ -546,7 +553,7 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     expect(ver.mismatches?.some((m) => m.startsWith("totalAmount"))).toBe(true);
     const done = await getOrder(o.id);
     expect(done.status).toBe("ERP_VERIFICATION_FAILED");
-    // 불일치 상세(필드·원본 요청)가 감사에 남아 사용자에게 표시 가능하다
+    // 불일치 상세(전표번호·필드·원본 요청)가 감사에 남아 사용자에게 표시 가능하다
     const acts = await db
       .select({ detail: schema.auditLogs.detail })
       .from(schema.auditLogs)
@@ -556,7 +563,19 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
           eq(schema.auditLogs.action, "erp.verification_failed"),
         ),
       );
-    const detail = acts[0].detail as { mismatches?: string[] };
+    const detail = acts[0].detail as {
+      slipNo?: string;
+      mismatches?: string[];
+      request?: unknown;
+    };
+    expect(detail.slipNo).toBe(slipNo);
     expect(detail.mismatches?.length).toBeGreaterThan(0);
+    expect(detail.request).toMatchObject({ orderNo: done.orderNo });
+
+    // 운영자가 ERP 측 값을 바로잡으면 ERP_VERIFICATION_FAILED에서 재검증해 통과한다
+    stored.totalAmount = Number(stored.totalAmount) - 1;
+    const re = await verifySlip(ecount, db, o.id, ids.user!);
+    expect(re.verified).toBe(true);
+    expect((await getOrder(o.id)).status).toBe("ERP_VERIFIED");
   });
 });
