@@ -307,6 +307,18 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     return s3Key;
   }
 
+  async function attachPi(orderId: string, fileName = "pi-scan.pdf") {
+    const s3Key = `orders/${orderId}/${fileName}`;
+    await storage.put(s3Key, Buffer.from("%PDF-pi"));
+    await db.insert(schema.orderFiles).values({
+      orderId,
+      kind: "pi",
+      s3Key,
+      fileName,
+    });
+    return s3Key;
+  }
+
   afterAll(async () => {
     if (orderIds.length) {
       // 테이블당 한 번의 DELETE로 정리 — 순차 반복은 훅 타임아웃을 넘긴다
@@ -1011,6 +1023,39 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     const body = JSON.parse(String(calls[0].init?.body));
     expect(body.form_id).toBe("FORM_ORDER");
     expect(body.files?.length).toBeGreaterThan(0);
+  });
+
+  it("file 객체가 깨진 스냅샷(s3Key·fileName 누락)은 재개하지 않고 새 attempt를 만든다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: null,
+        requestSnapshot: {
+          subject: "발주 품의",
+          contents: "snapshot-body",
+          formId: "FORM_ORDER",
+          callbackUrl: "http://app.test/api/approval/callback",
+          // 첨부가 있던 요청인데 키가 빠진 채 손상 — file:null로 뭉개 재개하면
+          // 같은 멱등키에 첨부 없는 본문이 나간다
+          file: { s3Key: "", fileName: "po.pdf" },
+        },
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    expect(res.attemptId).not.toBe(att.id);
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(String(calls[0].init?.body)).files).toHaveLength(1);
   });
 
   it("같은 오류 문자열의 이전 소유자 늦은 실패도 감사를 남기지 않는다 — 토큰으로 구분", async () => {
@@ -2214,6 +2259,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
   it("pi_seal: PI_RECEIVED → SEAL_DRAFTED", async () => {
     const o = await makeOrder("PI_RECEIVED");
     await makeLine(o.id);
+    await attachPi(o.id);
     const calls: FetchCall[] = [];
     const hiworks = makeHiworks(okHandler, calls);
     const res = await draftApproval(db, storage, hiworks, o.id, "pi_seal", opts);
@@ -2225,6 +2271,24 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       .from(schema.purchaseOrders)
       .where(eq(schema.purchaseOrders.id, o.id));
     expect(order.status).toBe("SEAL_DRAFTED");
+  });
+
+  it("pi_seal: 날인 대상 PI 파일이 없으면 기안하지 않고 실패 단계를 기록한다", async () => {
+    const o = await makeOrder("PI_RECEIVED");
+    await makeLine(o.id);
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    // PI 파일이 없는 채 기안하면 결재자가 볼 문서가 없는 빈 날인 요청이 된다
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "pi_seal", opts),
+    ).rejects.toThrow(/PI|파일/);
+    expect(calls).toHaveLength(0);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("PI_RECEIVED");
+    expect(order.failedStep).toBe("SEAL_DRAFT");
   });
 
   it("pi_seal: PI 파일이 있으면 첨부해 보낸다", async () => {
@@ -2402,6 +2466,10 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
         error: "sibling boom",
       },
     });
+    // 첫 호출의 POST가 실제로 시작될 때까지 기다린다
+    for (let i = 0; i < 100 && !releaseFirst; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     releaseFirst!(
       new Response(
         JSON.stringify({
@@ -2439,6 +2507,83 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(
       audits.filter((a) => a.action === "approval.draft_orphan"),
     ).toHaveLength(0);
+  });
+
+  it("기다리던 형제가 실패하고 우리 문서가 채택되면 고아 감사를 남기지 않는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    let releaseFirst: ((r: Response) => void) | undefined;
+    const hiworks = makeHiworks(
+      () => new Promise<Response>((r) => (releaseFirst = r)),
+      calls,
+    );
+    const first = draftApproval(db, storage, hiworks, o.id, "order", opts);
+    void first.catch(() => {});
+    // 첫 호출의 claim이 attempt1을 커밋할 때까지 기다린다
+    let att1: { id: string } | undefined;
+    for (let i = 0; i < 100 && !att1; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      [att1] = await db
+        .select({ id: schema.approvalAttempts.id })
+        .from(schema.approvalAttempts)
+        .where(eq(schema.approvalAttempts.orderId, o.id))
+        .limit(1);
+    }
+    expect(att1).toBeDefined();
+    // 더 새 attempt(2)가 아직 기안 진행 중인 상태를 시드한다
+    const [att2] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 2,
+        stateNonce: "nonce-2",
+        stateExpiresAt: new Date(Date.now() + 60_000),
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        leaseToken: "tok-2",
+        status: "drafted",
+      })
+      .returning();
+    // 첫 호출의 POST가 실제로 시작될 때까지 기다린다(claim 커밋 직후에는
+    // 핸들러가 아직 안 돌았을 수 있다)
+    for (let i = 0; i < 100 && !releaseFirst; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    // 첫 호출의 늦은 응답 — ③b는 진행 중인 att2를 보고 그 완료를 기다린다.
+    // 이때 우리 문서는 채택될 수 있으니 고아로 기록하면 안 된다
+    releaseFirst!(
+      new Response(
+        JSON.stringify({
+          approval_key: "KEY-A",
+          approval_id: "AID-LATE-A",
+          login_url: "http://mock.test/popup",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    // 기다리는 동안 att2의 소유자가 실패로 끝낸다
+    await new Promise((r) => setTimeout(r, 600));
+    await db
+      .update(schema.approvalAttempts)
+      .set({ lastError: "sibling boom", leaseExpiresAt: null })
+      .where(eq(schema.approvalAttempts.id, att2.id));
+    // 재-claim은 att1에 연결된 살아있는 문서로 수렴한다
+    const r1 = await first;
+    expect(r1.approvalId).toBe("AID-LATE-A");
+    expect(calls).toHaveLength(1);
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    // 채택된 문서에 "수동 취소 대상" 고아 감사가 남으면 안 된다
+    expect(
+      audits.filter((a) => a.action === "approval.draft_orphan"),
+    ).toHaveLength(0);
+    expect(
+      audits.filter((a) => a.action === "approval.drafted"),
+    ).toHaveLength(1);
   });
 
   it("채택 문서가 종결 상태여도 다른 응답의 고아 감사는 남는다", async () => {
@@ -2526,6 +2671,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
 
     const oSeal = await makeOrder("PI_RECEIVED");
     await makeLine(oSeal.id);
+    await attachPi(oSeal.id);
     await seedTerminal(oSeal.id, "pi_seal");
     const rSeal = await draftApproval(
       db,

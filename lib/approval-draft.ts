@@ -216,7 +216,8 @@ interface DocDef {
   allowedFrom: readonly OrderStatus[];
   target: OrderStatus;
   step: FailedStep;
-  /** 첨부 필수 여부 — order만 필수(발주서 PDF), pi는 있으면 첨부 */
+  /** 첨부 필수 여부 — order(발주서 PDF)·pi_seal(날인 대상 PI)은 필수,
+   *  advance는 첨부 없음 */
   fileRequired: boolean;
   /** 첨부로 찾는 order_files.kind — 스냅샷 첨부의 최신성 검사에도 쓴다 */
   fileKind: "order_pdf" | "pi" | null;
@@ -234,7 +235,9 @@ const DOC_DEFS: Record<ApprovalDocType, DocDef> = {
     allowedFrom: ["PI_RECEIVED", "SEAL_DRAFTED"],
     target: "SEAL_DRAFTED",
     step: "SEAL_DRAFT",
-    fileRequired: false,
+    // PI가 날인 대상 문서 — 없이 기안하면 결재자가 볼 문서가 없는 빈
+    // 날인 요청이 되므로 필수다
+    fileRequired: true,
     fileKind: "pi",
   },
   advance: {
@@ -276,19 +279,32 @@ function asRequestSnapshot(v: unknown): DraftRequestSnapshot | undefined {
     return undefined;
   }
   const f = s.file;
-  const file =
-    f && typeof f === "object"
-      ? (f as { s3Key?: unknown; fileName?: unknown })
-      : null;
+  // file 키가 있으면 온전한 객체여야 한다 — s3Key·fileName이 빠진 깨진
+  // 첨부를 file:null로 뭉개 재개하면 원래 첨부가 있던 요청과 같은 멱등키에
+  // 첨부 없는 본문이 나간다
+  if (f !== null && f !== undefined) {
+    const fo = f as { s3Key?: unknown; fileName?: unknown };
+    if (
+      typeof f !== "object" ||
+      !filled(fo.s3Key) ||
+      !filled(fo.fileName)
+    ) {
+      return undefined;
+    }
+    return {
+      subject: s.subject,
+      contents: s.contents,
+      formId: s.formId,
+      callbackUrl: s.callbackUrl,
+      file: { s3Key: fo.s3Key, fileName: fo.fileName },
+    };
+  }
   return {
     subject: s.subject,
     contents: s.contents,
     formId: s.formId,
     callbackUrl: s.callbackUrl,
-    file:
-      file && filled(file.s3Key) && filled(file.fileName)
-        ? { s3Key: file.s3Key, fileName: file.fileName }
-        : null,
+    file: null,
   };
 }
 
@@ -397,6 +413,70 @@ function isRecentlyExpiredAttempt(
     leaseEnd <= Date.now() &&
     leaseEnd + graceMs > Date.now()
   );
+}
+
+/**
+ * 채택되지 않고 버려지는 원격 문서를 고아로 추적한다 — 하이웍스에 남은
+ * 문서는 수동 취소가 필요하다. 대상은 `approvalId`가 붙은 `drafted`
+ * 시도뿐이다(상신·승인 문서는 결재선이 도는 중이고, 반려·취소·삭제된
+ * 문서는 원격에서 이미 종결됐다). state가 만료된 drafted도 원격에는
+ * 문서가 남아 있으므로 대상에 포함한다.
+ * `adoptedId`는 이번에 결과로 채택한 문서 — 채택된 문서를 "취소 대상"으로
+ * 잘못 기록하지 않기 위함이다. 같은 approvalId의 고아 감사는 중복하지
+ * 않는다. 반드시 advisory 잠금을 잡은 트랜잭션 안에서 호출할 것.
+ */
+async function orphanAbandonedDocs(
+  q: DbLike,
+  orderId: string,
+  docType: ApprovalDocType,
+  adoptedId: string | null | undefined,
+  actorId?: string,
+): Promise<void> {
+  const rows = await q
+    .select()
+    .from(schema.approvalAttempts)
+    .where(
+      and(
+        eq(schema.approvalAttempts.orderId, orderId),
+        eq(schema.approvalAttempts.docType, docType),
+      ),
+    );
+  const abandoned = rows.filter(
+    (a) =>
+      a.approvalId &&
+      a.status === "drafted" &&
+      a.approvalId !== adoptedId,
+  );
+  if (abandoned.length === 0) return;
+  const logged = await q
+    .select({ detail: schema.auditLogs.detail })
+    .from(schema.auditLogs)
+    .where(
+      and(
+        eq(schema.auditLogs.orderId, orderId),
+        eq(schema.auditLogs.action, "approval.draft_orphan"),
+      ),
+    );
+  const seen = new Set(
+    logged.map(
+      (r) => (r.detail as { approvalId?: string } | null)?.approvalId,
+    ),
+  );
+  for (const a of abandoned) {
+    if (!a.approvalId || seen.has(a.approvalId)) continue;
+    seen.add(a.approvalId);
+    await recordAudit(q, {
+      orderId,
+      actorId,
+      action: "approval.draft_orphan",
+      detail: {
+        docType,
+        attemptId: a.id,
+        // 채택되지 않고 원격에만 남은 문서 — 수동 취소 대상
+        approvalId: a.approvalId,
+      },
+    });
+  }
 }
 
 /**
@@ -607,6 +687,10 @@ export async function draftApproval(
         },
       });
     }
+    // 이 문서를 채택하는 순간 다른 시도에 연결된 채 버려지는 문서는
+    // 고아로 추적한다 — 대기·재-claim을 거쳐 채택이 확정된 뒤에 기록하므로
+    // 나중에 채택될 문서를 "수동 취소 대상"으로 잘못 남기지 않는다
+    await orphanAbandonedDocs(q, orderId, docType, att.approvalId, actorId);
   };
   /** 외부 저장소 읽기 상한 — 리스가 커버하는 작업에 무제한 대기를 넣지 않는다 */
   const withTimeout = <T>(p: Promise<T>, ms: number, label: string): Promise<T> => {
@@ -635,7 +719,11 @@ export async function draftApproval(
       const cur = await latestAttempt(db);
       if (!cur || cur.id !== attemptId) return; // 행 교체 → 재-claim
       if (cur.approvalId && cur.popupUrl) return; // 완료 → 재-claim이 수렴·복구
-      if (cur.lastError) throw new Error(cur.lastError); // 형제 실패 전파
+      // 형제 실패도 재-claim이 판정한다 — 여기서 던지면 옛 행에 늦게 연결된
+      // 살아있는 문서(우리 응답 등)를 수렴할 기회를 잃는다. 재-claim은 live
+      // 문서가 있으면 수렴하고, 없으면 waitedAttemptId 가드가 같은 오류를
+      // 던진다
+      if (cur.lastError) return;
       // 리스 유효·유예 중이면 계속 기다리고, 유예도 지나면 재-claim이
       // "결과 불명"으로 끝낸다
       if (
@@ -930,7 +1018,8 @@ export async function draftApproval(
           });
           doc = { subject: built.subject, contents: built.contents };
 
-          // 첨부 파일 레코드 — order는 발주서 PDF 필수, pi_seal은 있으면 첨부
+          // 첨부 파일 레코드 — order는 발주서 PDF, pi_seal은 날인 대상
+          // PI가 필수다
           if (built.fileKind) {
             fileRow = await tx
               .select()
@@ -945,8 +1034,12 @@ export async function draftApproval(
               .limit(1)
               .then((r) => r[0]);
             if (!fileRow && def.fileRequired) {
+              const label =
+                built.fileKind === "pi"
+                  ? "날인 대상 PI 파일을 먼저 접수할 것"
+                  : "먼저 발주서 PDF를 생성할 것";
               throw new Error(
-                `기안 첨부 파일이 없다 (kind=${built.fileKind}) — 먼저 발주서 PDF를 생성할 것`,
+                `기안 첨부 파일이 없다 (kind=${built.fileKind}) — ${label}`,
               );
             }
           }
@@ -1219,9 +1312,9 @@ export async function draftApproval(
             isReusableAttempt(latest, minExpiry()) ||
             isSubmittedAttempt(latest)
           ) {
-            // 형제의 최신 기안으로 수렴 — 우리 문서가 채택되지 않았으면
-            // 원격에만 남은 문서로 고아 감사를 남긴다
-            if (latest.approvalId !== res.approvalId) await orphanAudit();
+            // 형제의 최신 기안으로 수렴 — 수렴 안에서 버려진 문서를 고아로
+            // 추적한다. 우리 응답 문서가 어느 행에도 없으면 별도 추적
+            if (mine?.approvalId !== res.approvalId) await orphanAudit();
             return converge(latest);
           }
           // lastError가 박힌 행은 실패로 끝난 시도다 — 기다려도 그 오류를
@@ -1231,10 +1324,22 @@ export async function draftApproval(
             !latest.approvalId &&
             !latest.lastError
           ) {
-            // 더 새 시도가 진행 중 — 그 완료를 기다려 수렴한다. 우리 문서의
-            // 채택 여부는 뒤의 재-claim이 정하지만 원격 문서는 이미 있으니
-            // 고아로 미리 추적해 둔다(채택되면 approval.drafted 감사로 상쇄)
-            await orphanAudit();
+            // 더 새 시도가 진행 중 — 그 완료를 기다려 수렴한다. 우리 응답
+            // 문서가 어느 행에도 없으면 채택될 수 없으니 지금 고아로
+            // 추적하고, 우리 행에 살아있는 문서로 연결돼 있으면 채택
+            // 가능성이 남아 있으니 행 단위 고아 판정은 뒤의 재-claim으로
+            // 미룬다(채택 확정 지점의 orphanAbandonedDocs가 기록한다 —
+            // 채택될 문서를 "수동 취소 대상"으로 잘못 남기지 않기 위함)
+            if (mine?.approvalId !== res.approvalId) await orphanAudit();
+            if (!isLiveAttempt(mine)) {
+              await orphanAbandonedDocs(
+                tx as DbLike,
+                orderId,
+                docType,
+                null,
+                actorId,
+              );
+            }
             return { kind: "inflight" as const, attemptId: latest.id };
           }
           // 더 새 시도가 결과 없이 끝났어도 우리 문서는 연결돼 있다 —
@@ -1244,7 +1349,15 @@ export async function draftApproval(
             if (mine.approvalId !== res.approvalId) await orphanAudit();
             return converge(mine);
           }
-          // 우리 문서는 채택되지 않았다 — 원격에만 남는 고아로 추적
+          // 우리 문서는 채택되지 않았다 — 원격에만 남는 고아로 추적.
+          // orphanAudit은 응답 문서가 어느 행에도 없는 경우까지 커버한다
+          await orphanAbandonedDocs(
+            tx as DbLike,
+            orderId,
+            docType,
+            null,
+            actorId,
+          );
           await orphanAudit();
           return { kind: "stale" as const };
         }
