@@ -33,17 +33,34 @@ export const users = pgTable("users", {
 });
 
 /** 해외 공장 (거래처). 공장별 선금 비율·선금일은 선금 요청 분산에 사용 */
-export const factories = pgTable("factories", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  code: text("code").notNull().unique(),
-  name: text("name").notNull(),
-  contactEmail: text("contact_email").notNull(),
-  advanceRatio: numeric("advance_ratio", { mode: "number" }).notNull().default(0),
-  advanceDays: integer("advance_days").notNull().default(0),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export const factories = pgTable(
+  "factories",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    code: text("code").notNull().unique(),
+    name: text("name").notNull(),
+    contactEmail: text("contact_email").notNull(),
+    advanceRatio: numeric("advance_ratio", { mode: "number" })
+      .notNull()
+      .default(0),
+    advanceDays: integer("advance_days").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  () => [
+    // 입력 검증(0~1·0 이상)과 같은 범위를 DB에서도 강제 — 직접 SQL로
+    // 들어온 음수·초과 비율이 음수/과다 선금을 만들지 못하게 한다
+    check(
+      "factories_advance_ratio_chk",
+      sql.raw("advance_ratio >= 0 and advance_ratio <= 1"),
+    ),
+    check(
+      "factories_advance_days_chk",
+      sql.raw("advance_days >= 0"),
+    ),
+  ],
+);
 
 /** 창고. 가용재고 산정에 포함할지 기준정보로 관리 */
 export const warehouses = pgTable("warehouses", {

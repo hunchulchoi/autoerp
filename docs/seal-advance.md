@@ -29,11 +29,20 @@ pi_seal `complete` 콜백이 재조회 대조를 통과해 주문이 `ADVANCE_SC
 전이되는 같은 트랜잭션에서 계산한다 — 전이와 배정이 원자적이라 중간에 끊겨도
 "상태는 갔는데 금액이 없는" 건이 생기지 않는다.
 
-- `advanceAmount` = `purchaseOrders.totalAmount` × `factories.advanceRatio`.
-  `totalAmount`가 없으면 null로 두고 advance 기안 단계의 가드가 걸러낸다
-- `advanceRequestDate` = 날인 승인 처리일(로컬 일자) + `factories.advanceDays`.
-  "선금일"의 기준 시점(PI 접수일인지 날인 승인일인지)은 공고에 명시가 없어
-  날인 승인일 기준으로 구현 — **고객 확인 필요 항목**
+- `advanceAmount` = `purchaseOrders.totalAmount` × `factories.advanceRatio`,
+  통화 소수 둘째자리로 반올림(JS float 오차 방지). `totalAmount`가 없는 건은
+  `orderLines.lineAmount` 합계로 폴백한다 — null로 두면 advance 기안 가드에
+  걸려 선금 요청을 만들 수 없기 때문이다. 라인도 없으면 null이 남고
+  기안 단계에서 걸러진다(빈 합계를 0원으로 배정하면 0원 기안이 생긴다)
+- `advanceRequestDate` = 날인 승인 처리일 + `factories.advanceDays`.
+  업무 기준일은 `Asia/Seoul`로 고정 — 서버 TZ(UTC 컨테이너)에 관계없이
+  같은 날짜가 나온다. "선금일"의 기준 시점(PI 접수일인지 날인 승인일인지)은
+  공고에 명시가 없어 날인 승인일 기준으로 구현 — **고객 확인 필요 항목**
+- `factories.advanceRatio`(0~1)·`advanceDays`(0 이상)는 입력 검증과 DB
+  CHECK 제약 양쪽으로 강제한다 — 직접 SQL로 들어온 범위 밖 값도 차단
+- 공장 행이 없으면( FK상 거의 불가능) 배정 없이 전이만 되고 콜백 감사
+  detail에 `advanceSkipped: "no_factory"`가 남는다 — advance 기안 가드가
+  걸러내므로 고착 건은 감사로 추적 가능하다
 - 비율 0인 공장은 요청액 0·요청일 = 처리일로 배정된다(선금 불요 공장도
   흐름은 동일하게 CLOSED까지 진행)
 - 배정 결과는 `advance.scheduled` 감사로 남고, 콜백 이벤트 감사 detail에도

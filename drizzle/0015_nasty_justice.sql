@@ -1,0 +1,2 @@
+ALTER TABLE "factories" ADD CONSTRAINT "factories_advance_ratio_chk" CHECK (advance_ratio >= 0 and advance_ratio <= 1);--> statement-breakpoint
+ALTER TABLE "factories" ADD CONSTRAINT "factories_advance_days_chk" CHECK (advance_days >= 0);

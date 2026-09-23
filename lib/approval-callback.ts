@@ -140,6 +140,11 @@ const EVENT_AUDIT: Record<CallbackEvent, AuditAction> = {
   deleted: "approval.deleted",
 };
 
+/** 선금 요청일의 업무 기준일 포맷 — en-CA는 YYYY-MM-DD를 만든다 */
+const SEOUL_DATE = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Seoul",
+});
+
 const DOC_LABEL: Record<ApprovalDocType, string> = {
   order: "발주 품의",
   pi_seal: "PI 명판 날인",
@@ -551,18 +556,38 @@ export async function handleApprovalCallback(
           if (factory) {
             const req = new Date();
             req.setDate(req.getDate() + factory.advanceDays);
-            // date 컬럼은 로컬 일자 기준 — toISOString(UTC)과 혼용하면
-            // 자정 경계에서 하루 어긋난다
-            const ds = `${req.getFullYear()}-${String(req.getMonth() + 1).padStart(2, "0")}-${String(req.getDate()).padStart(2, "0")}`;
+            // 요청일은 업무 기준일(Asia/Seoul) — 서버 TZ(UTC 컨테이너 등)에
+            // 관계없이 "현재+선금일" 시점의 서울 일자로 고정한다
+            const ds = SEOUL_DATE.format(req);
+            // 합계가 없는 건은 라인 합계로 폴백한다 — null로 두면
+            // advance 기안 가드에 걸려 선금 요청을 만들 수 없다.
+            // 라인도 없으면 null이 남아 기안 단계에서 걸러진다
+            let base = curOrder.totalAmount;
+            if (base == null) {
+              const [agg] = await tx
+                .select({
+                  total: sql<string | null>`sum(${schema.orderLines.lineAmount})`,
+                })
+                .from(schema.orderLines)
+                .where(eq(schema.orderLines.orderId, orderId));
+              // numeric 집계는 문자열로 온다 — TS 캐스트만으로는 런타임
+              // 변환이 없으므로 명시적으로 숫자화한다
+              base = agg?.total != null ? Number(agg.total) : null;
+            }
             advancePatch = {
               advanceAmount:
-                curOrder.totalAmount != null
-                  ? curOrder.totalAmount * factory.advanceRatio
+                // 통화 소수 둘째자리까지 — JS float 오차(9999.9989…) 방지
+                base != null
+                  ? Math.round(base * factory.advanceRatio * 100) / 100
                   : null,
               advanceRequestDate: ds,
             };
             detail.advanceAmount = advancePatch.advanceAmount;
             detail.advanceRequestDate = advancePatch.advanceRequestDate;
+          } else {
+            // 공장 행이 없으면 배정 없이 전이만 된다 — advance 기안 가드가
+            // 걸러내므로 감사에 흔적을 남긴다(FK상 거의 불가능하지만 방어)
+            detail.advanceSkipped = "no_factory";
           }
         }
         await tx

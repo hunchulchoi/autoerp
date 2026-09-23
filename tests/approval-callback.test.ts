@@ -246,6 +246,16 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     return rows;
   }
 
+  /** 구현과 같은 Asia/Seoul 일자 — 처리 시점과 비교 시점 사이 자정 경계를 ±1 허용 */
+  function seoulDates(plusDays: number): string[] {
+    const fmt = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul" });
+    return [plusDays, plusDays + 1].map((d) => {
+      const t = new Date();
+      t.setDate(t.getDate() + d);
+      return fmt.format(t);
+    });
+  }
+
   async function getOrder(id: string) {
     return db
       .select()
@@ -635,13 +645,8 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     expect(o.status).toBe("ADVANCE_SCHEDULED");
     // 공장 advanceRatio=0.3 × totalAmount 50,000
     expect(o.advanceAmount).toBeCloseTo(15_000);
-    // 요청일 = 승인 처리일 + advanceDays(7일)
-    const expectDates = [0, 1].map((d) => {
-      const t = new Date();
-      t.setDate(t.getDate() + 7 + d);
-      return t.toISOString().slice(0, 10);
-    });
-    expect(expectDates).toContain(o.advanceRequestDate);
+    // 요청일 = 승인 처리일 + advanceDays(7일), Asia/Seoul 기준
+    expect(seoulDates(7)).toContain(o.advanceRequestDate);
 
     const actions = (await auditActions(pi.order.id)).map((r) => r.action);
     expect(actions).toContain("advance.scheduled");
@@ -695,11 +700,68 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     const after = await getOrder(o.id);
     expect(after.status).toBe("ADVANCE_SCHEDULED");
     expect(after.advanceAmount).toBe(0);
-    const today = new Date().toISOString().slice(0, 10);
-    const tomorrow = new Date(Date.now() + 86400_000)
-      .toISOString()
-      .slice(0, 10);
-    expect([today, tomorrow]).toContain(after.advanceRequestDate);
+    expect(seoulDates(0)).toContain(after.advanceRequestDate);
+  });
+
+  it("합계가 없는 건은 라인 합계로 선금 요청액을 계산한다", async () => {
+    const o = await makeOrder("SEAL_IN_PROGRESS", { totalAmount: null });
+    await makeLine(o.id); // lineAmount 50,000
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "pi_seal",
+        attemptNo: 1,
+        status: "in_progress",
+        approvalId: "AID-N",
+        approvalKey: "KEY-N",
+        stateNonce: randomUUID(),
+        stateExpiresAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    const hiworks = makeHiworks(remoteHandler("complete"));
+    await handleApprovalCallback(
+      db,
+      hiworks,
+      cbQuery(o, att, "complete"),
+      { stateSecret: SECRET },
+    );
+
+    const after = await getOrder(o.id);
+    expect(after.status).toBe("ADVANCE_SCHEDULED");
+    expect(after.advanceAmount).toBeCloseTo(15_000);
+    // 기본 공장 advanceDays=7 → 승인일+7일
+    expect(seoulDates(7)).toContain(after.advanceRequestDate);
+  });
+
+  it("합계도 라인도 없는 건은 요청액이 null로 남아 기안 가드가 걸러낸다", async () => {
+    const o = await makeOrder("SEAL_IN_PROGRESS", { totalAmount: null });
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "pi_seal",
+        attemptNo: 1,
+        status: "in_progress",
+        approvalId: "AID-E",
+        approvalKey: "KEY-E",
+        stateNonce: randomUUID(),
+        stateExpiresAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    const hiworks = makeHiworks(remoteHandler("complete"));
+    await handleApprovalCallback(
+      db,
+      hiworks,
+      cbQuery(o, att, "complete"),
+      { stateSecret: SECRET },
+    );
+
+    const after = await getOrder(o.id);
+    expect(after.status).toBe("ADVANCE_SCHEDULED");
+    // 빈 라인 합계를 0원으로 배정하면 0원 선금 기안이 만들어진다 — null 유지
+    expect(after.advanceAmount).toBeNull();
+    expect(after.advanceRequestDate).toBeTruthy();
   });
 
   it("알림 발송이 실패해도 전이·수신 결과는 유지된다", async () => {
