@@ -49,13 +49,14 @@ ERP_VERIFIED → PDF_READY → APPROVAL_DRAFTED → APPROVAL_IN_PROGRESS
                                                   ↓
               ┌─ 승인 → MAIL_PENDING → MAIL_SENT → PI_WAITING
               ├─ 반려 → APPROVAL_REJECTED → CANCELED (전표 유지, 수습 종결)
-              └─ 취소·삭제 → APPROVAL_DRAFTED (재기안)
+              └─ 취소·삭제 → APPROVAL_DRAFTED (재기안) ← MAIL_PENDING에서도
+                 승인 후 문서 취소·삭제 콜백이 오면 같은 경로로 되돌아간다
 
 PI_WAITING → PI_RECEIVED → SEAL_DRAFTED → SEAL_IN_PROGRESS
               ↑_________ 취소·삭제 시 재기안 ________│
                                                 ↓
               ┌─ 승인 → ADVANCE_SCHEDULED → ADVANCE_DRAFTED → ADVANCE_IN_PROGRESS → CLOSED
-              │                                       ↑______ 취소·삭제 시 재기안 ______│
+              │       ↑__ 날인 문서 취소·삭제 시 재기안 __│   ↑______ 취소·삭제 시 재기안 ______│
               ├─ 반려 → SEAL_REJECTED → CANCELED        ↘ 반려 → ADVANCE_REJECTED → CANCELED
 ```
 

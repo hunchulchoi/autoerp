@@ -31,7 +31,7 @@
  * POST /notify로 알린다. 알림 실패는 전이를 되돌리지 않는다.
  */
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import {
   CALLBACK_EVENTS,
@@ -70,7 +70,8 @@ export type CallbackRejectReason =
   | "link_mismatch"
   | "bad_event"
   | "status_mismatch"
-  | "refetch_failed";
+  | "refetch_failed"
+  | "in_flight";
 
 export type CallbackResult =
   | {
@@ -152,6 +153,13 @@ const EVENT_LABEL: Record<CallbackEvent, string> = {
   deleted: "삭제",
 };
 
+/**
+ * 미처리 이벤트 행의 인계 유예 — 재조회 대조(GET ~15초 상한)+전이가 이 시간을
+ * 넘기면 원본은 크래시한 것으로 보고 다음 수신이 행을 인계해 재처리한다.
+ * 유예 안의 미처리 행은 "처리 중"이므로 재전송에는 in_flight를 돌려준다.
+ */
+const EVENT_CLAIM_STALE_MS = 120_000;
+
 /** 시도 상태의 진행 순위 — 늦게 도착한 과거 이벤트가 상태를 되돌리지 않게 */
 const ATTEMPT_RANK: Record<AttemptRow["status"], number> = {
   drafted: 0,
@@ -189,9 +197,12 @@ export async function handleApprovalCallback(
   const v = verifyApprovalState(stateStr, opts.stateSecret);
   if (!v.valid) {
     if (v.reason === "expired") {
-      // 서명이 맞으므로 payload는 진짜 — 발주에 연결해 거부를 기록한다
+      // 서명이 맞으므로 payload는 진짜 — 발주에 연결해 거부를 기록한다.
+      // approvalId까지 남겨 운영자가 원격 문서를 대조할 수 있게 한다 —
+      // 만료 거부로 소실된 이벤트는 담당자 재기안(새 state)으로 풀린다
       await reject(db, v.payload.orderId, "expired", {
         attemptId: v.payload.attemptId,
+        approvalId,
       });
     } else {
       // malformed·hmac_mismatch·unconfigured — payload를 믿을 수 없어
@@ -261,12 +272,18 @@ export async function handleApprovalCallback(
     ) {
       return { kind: "reject", reason: "link_mismatch" };
     }
-    const event = approvalCode as CallbackEvent;
-    if (!CALLBACK_EVENTS.includes(event)) {
+    if (
+      !CALLBACK_EVENTS.includes(approvalCode as CallbackEvent)
+    ) {
       return { kind: "reject", reason: "bad_event" };
     }
+    const event = approvalCode as CallbackEvent;
 
-    // (시도, 이벤트) unique로 재전송을 차단한다 — 충돌이면 이미 처리된 것
+    // (시도, 이벤트) unique로 재전송을 차단한다 — 충돌이면 기존 행의
+    // 처리 상태를 본다: processedAt이 있어야 완료된 것(dedup 성공).
+    // NULL은 원본이 재조회 대조·전이를 아직 처리 중이거나 실패 직전이다 —
+    // 이 재전송이 성공으로 응답되면 원본 실패 시 아무도 처리하지 않으므로
+    // 재시도 가능 거부로 돌려보낸다
     const inserted = await tx
       .insert(schema.approvalCallbackEvents)
       .values({
@@ -277,7 +294,46 @@ export async function handleApprovalCallback(
       })
       .onConflictDoNothing()
       .returning({ id: schema.approvalCallbackEvents.id });
-    if (!inserted.length) return { kind: "deduped", event };
+    if (!inserted.length) {
+      const [existing] = await tx
+        .select({
+          processedAt: schema.approvalCallbackEvents.processedAt,
+          receivedAt: schema.approvalCallbackEvents.receivedAt,
+        })
+        .from(schema.approvalCallbackEvents)
+        .where(
+          and(
+            eq(schema.approvalCallbackEvents.approvalAttemptId, attempt.id),
+            eq(schema.approvalCallbackEvents.event, event),
+          ),
+        )
+        .limit(1);
+      if (existing?.processedAt) return { kind: "deduped", event };
+      // 원본이 처리 중이면 재시도 응답으로 돌려보낸다 — 성공으로 응답하면
+      // 원본 실패 시 이 이벤트를 아무도 처리하지 않는다. 단 원본이 크래시해
+      // 행이 영구 미처리로 남는 고착을 막기 위해, 유예를 넘긴 미처리 행은
+      // 이 요청이 인계해 다시 처리한다(같은 잠금 아래라 원자적)
+      if (
+        existing &&
+        existing.receivedAt.getTime() > Date.now() - EVENT_CLAIM_STALE_MS
+      ) {
+        return { kind: "reject", reason: "in_flight" };
+      }
+      await tx
+        .delete(schema.approvalCallbackEvents)
+        .where(
+          and(
+            eq(schema.approvalCallbackEvents.approvalAttemptId, attempt.id),
+            eq(schema.approvalCallbackEvents.event, event),
+          ),
+        );
+      await tx.insert(schema.approvalCallbackEvents).values({
+        approvalAttemptId: attempt.id,
+        event,
+        requestHash: requestHash ?? null,
+        payload: safeQuery(query),
+      });
+    }
 
     await recordAudit(tx, {
       orderId,
@@ -293,12 +349,20 @@ export async function handleApprovalCallback(
   });
 
   if (claim.kind === "reject") {
-    await reject(db, orderId, claim.reason, {
-      attemptId,
-      approvalId,
-      approvalCode,
-    });
-    return { accepted: false, reason: claim.reason };
+    // in_flight은 유효성 거부가 아니라 "처리 중" 신호 — 거부 감사를 남기지
+    // 않고 재시도 가능으로만 돌려보낸다
+    if (claim.reason !== "in_flight") {
+      await reject(db, orderId, claim.reason, {
+        attemptId,
+        approvalId,
+        approvalCode,
+      });
+    }
+    return {
+      accepted: false,
+      reason: claim.reason,
+      retryable: claim.reason === "in_flight" || undefined,
+    };
   }
   if (claim.kind === "deduped") {
     return {
@@ -325,8 +389,11 @@ export async function handleApprovalCallback(
     remoteStatus = str(doc.status);
   } catch (e) {
     // 재조회 실패는 재시도 가능 — 이벤트 행을 지워 다음 콜백이 다시
-    // 처리할 수 있게 하고, 주문에 실패 단계를 남긴다(현 상태가 허용하는 경우)
+    // 처리할 수 있게 하고, 주문에 실패 단계를 남긴다. 같은 advisory 잠금을
+    // 잡고 허용 상태 조건을 UPDATE에 건다 — 사이에 다른 콜백이 주문을
+    // 진행시켰으면 그 결과를 실패 마커로 덮지 않는다
     await db.transaction(async (tx) => {
+      await tx.execute(lockSql);
       await tx
         .delete(schema.approvalCallbackEvents)
         .where(
@@ -335,26 +402,23 @@ export async function handleApprovalCallback(
             eq(schema.approvalCallbackEvents.event, event),
           ),
         );
-      const [cur] = await tx
-        .select({ status: schema.purchaseOrders.status, failedStep: schema.purchaseOrders.failedStep })
-        .from(schema.purchaseOrders)
-        .where(eq(schema.purchaseOrders.id, orderId))
-        .limit(1);
-      if (
-        cur &&
-        STEP_ALLOWED_STATUSES.CALLBACK_VERIFY.includes(cur.status)
-      ) {
-        await tx
-          .update(schema.purchaseOrders)
-          .set({
-            failedStep: "CALLBACK_VERIFY",
-            lastError: String(
-              summarize(e instanceof Error ? e.message : String(e)),
-            ),
-            updatedAt: new Date(),
-          })
-          .where(eq(schema.purchaseOrders.id, orderId));
-      }
+      await tx
+        .update(schema.purchaseOrders)
+        .set({
+          failedStep: "CALLBACK_VERIFY",
+          lastError: String(
+            summarize(e instanceof Error ? e.message : String(e)),
+          ),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(schema.purchaseOrders.id, orderId),
+            inArray(schema.purchaseOrders.status, [
+              ...STEP_ALLOWED_STATUSES.CALLBACK_VERIFY,
+            ]),
+          ),
+        );
     });
     return { accepted: false, reason: "refetch_failed", retryable: true };
   }
@@ -400,12 +464,30 @@ export async function handleApprovalCallback(
       .from(schema.purchaseOrders)
       .where(eq(schema.purchaseOrders.id, orderId))
       .limit(1);
-    if (!curAttempt || !curOrder) return { transitioned: false };
+    if (!curAttempt || !curOrder) {
+      // 대상이 사라져도 이벤트는 처리 완료로 표시 — 미처리로 남기면
+      // 이후 재전송이 in_flight로 고착된다(행 자체는 cascade로 사라질 수 있음)
+      await tx
+        .update(schema.approvalCallbackEvents)
+        .set({ processedAt: new Date() })
+        .where(
+          and(
+            eq(schema.approvalCallbackEvents.approvalAttemptId, attempt.id),
+            eq(schema.approvalCallbackEvents.event, event),
+          ),
+        );
+      return { transitioned: false };
+    }
 
-    // 시도 상태는 원격 진실을 반영한다 — 단 늦게 온 과거 이벤트가
-    // 이미 종결된 상태를 되돌리지 않게 순위가 오를 때만 갱신
+    // 시도 상태는 원격 진실을 반영한다 — 늦게 온 과거 이벤트(순위가 낮은
+    // 것)는 되돌리지 않되, 종결 후 다른 종결(승인 후 취소 등)은 원격
+    // 상태를 추적하게 같은 순위의 다른 값도 반영한다
     const nextAttemptStatus = EVENT_ATTEMPT_STATUS[event];
-    if (ATTEMPT_RANK[nextAttemptStatus] > ATTEMPT_RANK[curAttempt.status]) {
+    const eventStale =
+      ATTEMPT_RANK[nextAttemptStatus] < ATTEMPT_RANK[curAttempt.status];
+    const attemptAdvanced =
+      !eventStale && curAttempt.status !== nextAttemptStatus;
+    if (attemptAdvanced) {
       await tx
         .update(schema.approvalAttempts)
         .set({ status: nextAttemptStatus, updatedAt: new Date() })
@@ -439,6 +521,12 @@ export async function handleApprovalCallback(
     if (!isLatest) {
       // 비-최신 시도 — 시도 상태만 반영하고 주문은 새 기안 대기를 유지한다
       detail.skipped = "stale_attempt";
+    } else if (eventStale) {
+      // 늦게 도착한 과거 이벤트 — 시도가 이미 더 뒤의 상태(예: canceled
+      // 처리 후 늦은 progress)라 주문을 되돌리면 안 된다. 같은 순위의
+      // 다른 종결(승인 후 취소)은 stale이 아니라 새 원격 이벤트다
+      detail.skipped = "stale_event";
+      detail.attemptStatus = curAttempt.status;
     } else if (path === null) {
       // 이미 지나온 상태(늦은 progress 등)·취소된 건 등 — 전이 경로가 없다
       detail.skipped = "no_transition_path";
@@ -473,11 +561,24 @@ export async function handleApprovalCallback(
       action: EVENT_AUDIT[event],
       detail,
     });
+    // 이벤트 처리 완료 표시 — 이후 같은 (시도, 이벤트) 재전송만 dedup 성공
+    await tx
+      .update(schema.approvalCallbackEvents)
+      .set({ processedAt: new Date() })
+      .where(
+        and(
+          eq(schema.approvalCallbackEvents.approvalAttemptId, attempt.id),
+          eq(schema.approvalCallbackEvents.event, event),
+        ),
+      );
 
-    // 결과 이벤트 알림 수신자 — 발주담당 전원(업무 진행 주체)
-    const notifyUserIds = event === "progress"
-      ? []
-      : (
+    // 결과 이벤트 알림 수신자 — 발주담당 전원(업무 진행 주체).
+    // 주문이 실제로 전이된 경우에만 알린다 — 전이를 건너뛴 옛 시도의
+    // 결과("승인되었습니다")를내면 담당자가 현재 상태를 오해한다
+    const notifyUserIds =
+      event === "progress" || !transitioned
+        ? []
+        : (
           await tx
             .select({ id: schema.users.id })
             .from(schema.users)

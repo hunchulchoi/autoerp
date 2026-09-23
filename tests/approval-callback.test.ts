@@ -641,6 +641,199 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     expect((await getOrder(order.id)).status).toBe("MAIL_PENDING");
   });
 
+  it("취소 처리 후 늦게 끝난 progress 콜백은 주문을 되돌리지 않는다", async () => {
+    const { order, attempt } = await drafted("order", "progress");
+    // 첫 progress 콜백의 GET을 게이트로 멈춘다
+    let releaseGet: (() => void) | null = null;
+    const gated = (call: FetchCall) => {
+      if (call.init?.method === "GET") {
+        return new Promise<Response>((res) => {
+          releaseGet = () =>
+            res(
+              new Response(JSON.stringify({ status: "progress" }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+            );
+        });
+      }
+      return remoteHandler("progress")(call);
+    };
+    const p1 = handleApprovalCallback(
+      db,
+      makeHiworks(gated),
+      cbQuery(order, attempt, "progress"),
+      { stateSecret: SECRET },
+    );
+    for (let i = 0; i < 100 && !releaseGet; i++) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    // 그 사이 canceled 콜백이 먼저 완료된다 — 시도 canceled, 주문 DRAFTED 유지
+    const r2 = await handleApprovalCallback(
+      db,
+      makeHiworks(remoteHandler("canceled")),
+      cbQuery(order, attempt, "canceled"),
+      { stateSecret: SECRET },
+    );
+    expect(r2.accepted).toBe(true);
+    expect((await getAttempt(attempt.id)).status).toBe("canceled");
+
+    releaseGet!();
+    const r1 = await p1;
+    expect(r1.accepted).toBe(true);
+    // 늦은 progress가 canceled 이후로 주문을 되돌리지 않는다
+    expect((await getOrder(order.id)).status).toBe("APPROVAL_DRAFTED");
+    expect((await getAttempt(attempt.id)).status).toBe("canceled");
+  });
+
+  it("처리 중인 같은 이벤트의 재전송은 성공이 아니라 in_flight를 돌려준다", async () => {
+    const { order, attempt } = await drafted("order", "progress");
+    let releaseGet: (() => void) | null = null;
+    const gated = (call: FetchCall) => {
+      if (call.init?.method === "GET") {
+        return new Promise<Response>((res) => {
+          releaseGet = () =>
+            res(
+              new Response(JSON.stringify({ status: "progress" }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+            );
+        });
+      }
+      return remoteHandler("progress")(call);
+    };
+    const p1 = handleApprovalCallback(
+      db,
+      makeHiworks(gated),
+      cbQuery(order, attempt, "progress"),
+      { stateSecret: SECRET },
+    );
+    for (let i = 0; i < 100 && !releaseGet; i++) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    // 원본이 재조회 중인 동안 같은 이벤트 재전송 — 처리 완료가 아니므로
+    // 성공이 아니라 재시도 가능 응답이어야 한다
+    const r2 = await handleApprovalCallback(
+      db,
+      makeHiworks(remoteHandler("progress")),
+      cbQuery(order, attempt, "progress"),
+      { stateSecret: SECRET },
+    );
+    expect(r2.accepted).toBe(false);
+    if (!r2.accepted) expect(r2.reason).toBe("in_flight");
+
+    releaseGet!();
+    expect((await p1).accepted).toBe(true);
+    // 완료 후 재전송은 dedup 성공이다
+    const r3 = await handleApprovalCallback(
+      db,
+      makeHiworks(remoteHandler("progress")),
+      cbQuery(order, attempt, "progress"),
+      { stateSecret: SECRET },
+    );
+    expect(r3.accepted).toBe(true);
+    if (r3.accepted) expect(r3.deduped).toBe(true);
+  });
+
+  it("승인 후 원격 문서가 취소되면 재기안을 위해 APPROVAL_DRAFTED로 되돌린다", async () => {
+    const { order, attempt } = await drafted("order", "complete");
+    await handleApprovalCallback(
+      db,
+      makeHiworks(remoteHandler("complete")),
+      cbQuery(order, attempt, "complete"),
+      { stateSecret: SECRET },
+    );
+    expect((await getOrder(order.id)).status).toBe("MAIL_PENDING");
+
+    // 승인된 문서가 원격에서 취소됨 — 종결 후 다른 종결 이벤트도 원격 진실
+    const res = await handleApprovalCallback(
+      db,
+      makeHiworks(remoteHandler("canceled")),
+      cbQuery(order, attempt, "canceled"),
+      { stateSecret: SECRET },
+    );
+    expect(res.accepted).toBe(true);
+    expect((await getAttempt(attempt.id)).status).toBe("canceled");
+    expect((await getOrder(order.id)).status).toBe("APPROVAL_DRAFTED");
+  });
+
+  it("재조회 실패 마커는 이미 진행된 주문 상태를 덮지 않는다", async () => {
+    const { order, attempt } = await drafted("order", "complete");
+    // 먼저 complete로 MAIL_PENDING까지 진행
+    await handleApprovalCallback(
+      db,
+      makeHiworks(remoteHandler("complete")),
+      cbQuery(order, attempt, "complete"),
+      { stateSecret: SECRET },
+    );
+    expect((await getOrder(order.id)).status).toBe("MAIL_PENDING");
+
+    // 늦게 도착한 canceled 콜백의 재조회가 실패해도 진행된 주문에
+    // 실패 마커를 찍지 않는다 (MAIL_PENDING은 CALLBACK_VERIFY 허용 상태가 아님)
+    const failHandler = (call: FetchCall) => {
+      if (call.init?.method === "GET") {
+        return new Response("boom", { status: 500 });
+      }
+      return remoteHandler("canceled")(call);
+    };
+    const res = await handleApprovalCallback(
+      db,
+      makeHiworks(failHandler),
+      cbQuery(order, attempt, "canceled"),
+      { stateSecret: SECRET },
+    );
+    expect(res.accepted).toBe(false);
+    const o = await getOrder(order.id);
+    expect(o.status).toBe("MAIL_PENDING");
+    expect(o.failedStep).toBeNull();
+  });
+
+  it("비-최신 시도의 결과 이벤트는 알림을 보내지 않는다", async () => {
+    const { order, attempt } = await drafted("order", "complete");
+    // 두 번째 기안으로 att1을 비-최신으로 만든다
+    await db
+      .update(schema.approvalAttempts)
+      .set({ stateExpiresAt: new Date(Date.now() - 1000) })
+      .where(eq(schema.approvalAttempts.id, attempt.id));
+    await draftApproval(
+      db,
+      storage,
+      makeHiworks(remoteHandler("progress")),
+      order.id,
+      "order",
+      opts,
+      ids.user,
+    );
+    const att2 = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, order.id))
+      .orderBy(desc(schema.approvalAttempts.attemptNo))
+      .limit(1)
+      .then((r) => r[0]);
+    expect(att2.id).not.toBe(attempt.id);
+
+    // 옛 문서의 complete 콜백 — 재서명된 살아있는 state
+    const calls: FetchCall[] = [];
+    const liveStale = {
+      ...attempt,
+      stateExpiresAt: new Date(Date.now() + 60_000),
+    };
+    const res = await handleApprovalCallback(
+      db,
+      makeHiworks(remoteHandler("complete"), calls),
+      cbQuery(order, liveStale, "complete"),
+      { stateSecret: SECRET },
+    );
+
+    expect(res.accepted).toBe(true);
+    expect((await getAttempt(attempt.id)).status).toBe("approved");
+    expect((await getOrder(order.id)).status).toBe("APPROVAL_DRAFTED");
+    // 주문이 전이되지 않았으므로 "승인되었습니다" 알림은 나가지 않는다
+    expect(calls.some((c) => c.url.includes("/notify"))).toBe(false);
+  });
+
   it("필수 파라미터가 빠진 콜백은 거부한다", async () => {
     const hiworks = makeHiworks(remoteHandler("progress"));
     const res = await handleApprovalCallback(

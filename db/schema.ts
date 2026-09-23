@@ -332,6 +332,10 @@ export const approvalCallbackEvents = pgTable(
     event: text("event", { enum: CALLBACK_EVENTS }).notNull(),
     requestHash: text("request_hash"),
     payload: jsonb("payload"),
+    /** 재조회 대조·전이까지 끝난 시각 — NULL이면 아직 검증 중이거나
+     *  실패로 재처리 대상이다. 재전송은 이 값이 있을 때만 dedup 성공을
+     *  반환한다(검증 중 재전송이 거짓 성공을 받는 걸 막는다) */
+    processedAt: timestamp("processed_at", { withTimezone: true }),
     receivedAt: timestamp("received_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
