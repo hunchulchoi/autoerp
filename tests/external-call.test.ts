@@ -368,6 +368,23 @@ describe("runExternalCall (mock)", () => {
     expect(s.error).toContain("https://***@h.test/cb");
   });
 
+  it("Basic·Digest 등 다른 인증 스킴의 자격증명도 마스킹한다", async () => {
+    const { db, rows } = fakeDb();
+    const fn = vi
+      .fn()
+      .mockRejectedValue(
+        new Error(
+          "401 Authorization: Basic dXNlcjpTRU5USU5FTF9QQVNT Digest SENTINEL_DIGEST",
+        ),
+      );
+    await expect(
+      runExternalCall(db as never, meta, fn, { sleep }),
+    ).rejects.toThrow();
+    const s = rows[0].responseSummary as { error: string };
+    expect(s.error).not.toContain("dXNlcjpTRU5USU5FTF9QQVNT");
+    expect(s.error).not.toContain("SENTINEL_DIGEST");
+  });
+
   it("approval_key·키 없는 긴 base64 블롭도 마스킹한다", async () => {
     const { db, rows } = fakeDb();
     await runExternalCall(

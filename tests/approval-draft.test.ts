@@ -1090,6 +1090,165 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(fd.recovered).toBe(true);
   });
 
+  it("스냅샷의 첨부가 최신 파일과 다르면 재개하지 않고 새 attempt를 만든다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    const curKey = await attachPdf(o.id); // 현재 최신 발주서
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: null,
+        requestSnapshot: {
+          subject: "발주 품의",
+          contents: "snapshot-body",
+          formId: "FORM_ORDER",
+          callbackUrl: "http://app.test/api/approval/callback",
+          file: { s3Key: `orders/${o.id}/old.pdf`, fileName: "old.pdf" }, // 재생성으로 교체된 옛 키
+        },
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    // 삭제·교체된 첨부의 스냅샷을 재개하면 없는 키를 읽다 실패 루프에
+    // 갇힌다 — 새 attempt가 현재 파일로 다시 보낸다
+    expect(res.attemptId).not.toBe(att.id);
+    expect(calls).toHaveLength(1);
+    const body = JSON.parse(String(calls[0].init?.body));
+    expect(body.files?.[0]?.name).toBe("po.pdf");
+    expect(curKey).toContain("po.pdf");
+  });
+
+  it("최신 행이 pending이어도 옛 행에 늦게 연결된 살아있는 기안으로 수렴한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // 이전 소유자의 늦은 응답이 연결한 옛 행 — 문서가 살아있다
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "order",
+      attemptNo: 1,
+      stateNonce: "n1",
+      stateExpiresAt: new Date(Date.now() + 3_600_000),
+      approvalId: "AID-OLD-LATE",
+      approvalKey: "K1",
+      popupUrl: "http://mock.test/popup-old",
+      status: "drafted",
+    });
+    // 최신 행은 문서 없는 pending — 이 행만 보면 live 시도를 놓친다
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "order",
+      attemptNo: 2,
+      stateNonce: "n2",
+      stateExpiresAt: new Date(Date.now() - 1000), // 만료 — 비재개
+      leaseExpiresAt: null,
+      status: "drafted",
+    });
+    const calls: FetchCall[] = [];
+    const res = await draftApproval(
+      db,
+      storage,
+      makeHiworks(okHandler, calls),
+      o.id,
+      "order",
+      opts,
+    );
+    expect(res.approvalId).toBe("AID-OLD-LATE");
+    expect(calls).toHaveLength(0); // 새 POST를 보내지 않는다
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("APPROVAL_DRAFTED");
+  });
+
+  it("③b 수렴 경로도 채택자의 롤백된 전이·감사를 복구한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    let releaseA: ((r: Response) => void) | undefined;
+    let releaseB: ((r: Response) => void) | undefined;
+    let n = 0;
+    const hiworks = makeHiworks(() => {
+      const i = ++n;
+      return new Promise<Response>((r) =>
+        i === 1 ? (releaseA = r) : (releaseB = r),
+      );
+    });
+    const leaseOpts = { ...opts, draftLeaseMs: 100, reclaimGraceMs: 50 };
+    // A가 먼저 claim하고 POST가 hang — 없는 actor로 A의 ③b 감사가 롤백된다
+    const a = draftApproval(
+      db,
+      storage,
+      hiworks,
+      o.id,
+      "order",
+      leaseOpts,
+      randomUUID(),
+    );
+    void a.catch(() => {});
+    // A의 claim·리스·유예가 지나면 B가 같은 행을 인계해 POST한다
+    let att1: typeof schema.approvalAttempts.$inferSelect | undefined;
+    for (let i = 0; i < 8 && !att1; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      [att1] = await db
+        .select()
+        .from(schema.approvalAttempts)
+        .where(eq(schema.approvalAttempts.orderId, o.id));
+    }
+    if (!att1) throw new Error("claim이 시도 행을 만들지 않았다");
+    await new Promise((r) => setTimeout(r, 250));
+    const b = draftApproval(
+      db,
+      storage,
+      hiworks,
+      o.id,
+      "order",
+      leaseOpts,
+      ids.user,
+    );
+    // B의 fetch가 나간 뒤 A의 응답을 먼저 푼다 — A가 문서를 연결하고
+    // A의 ③b는 actor FK로 롤백된다
+    await new Promise((r) => setTimeout(r, 50));
+    releaseA!(okHandler());
+    await a; // 성공 반환 — 그러나 A의 ③b는 롤백돼 전이·감사가 없다
+    // B의 응답 — 같은 행이 이미 채워져 수렴 경로를 탄다
+    releaseB!(okHandler());
+    const rb = await b;
+    const [att] = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id));
+    expect(rb.approvalId).toBe(att.approvalId);
+    // 수렴한 B가 롤백된 전이·감사를 복구한다 — 없으면 주문이
+    // PDF_READY에 멈추고 콜백 전이도 막힌다
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("APPROVAL_DRAFTED");
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const drafted = audits.filter((a2) => a2.action === "approval.drafted");
+    expect(drafted).toHaveLength(1);
+    expect(
+      (drafted[0].detail as { recovered?: boolean }).recovered,
+    ).toBe(true);
+    // B의 문서는 채택되지 못한 고아로 추적된다
+    expect(
+      audits.some((a2) => a2.action === "approval.draft_orphan"),
+    ).toBe(true);
+  });
+
   it("같은 시도의 연속 실패는 오류별로 감사가 남는다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
@@ -1390,6 +1549,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     const pending = draftApproval(db, storage, hiworks, o.id, "order", {
       ...opts,
       reclaimGraceMs: 100,
+      draftLeaseMs: 2_000, // 대기 데드라인(리스×3)을 테스트 범위로
     });
     void pending.catch(() => {});
     // 대기 중에 다른 호출이 만료된 시도를 넘겨 더 새 attempt를 만들고
@@ -1493,8 +1653,13 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     });
     void pending.catch(() => {});
     // 소유자가 실패 마커를 남기고, 다른 호출이 리스 유효한 새 attempt로
-    // 교체한다 — inflight 반환이 옛 행 확인보다 먼저면 실패가 덮인다
-    await new Promise((r) => setTimeout(r, 750));
+    // 교체한다 — inflight 반환이 옛 행 확인보다 먼저면 실패가 덮인다.
+    // advisory 잠금을 선점해 대기자의 재-claim이 커밋 이전에 미끄러지지
+    // 않게 한다
+    await new Promise((r) => setTimeout(r, 250));
+    const lock = postgres(process.env.DATABASE_URL!, { max: 1 });
+    await lock`select pg_advisory_lock(hashtextextended(${o.id} || ':order', 0))`;
+    await new Promise((r) => setTimeout(r, 700)); // 대기자 claim이 잠금 대기에 들어감
     await db
       .update(schema.approvalAttempts)
       .set({ lastError: "old sibling failure", leaseToken: null })
@@ -1509,6 +1674,9 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       leaseToken: "live-token",
       status: "drafted",
     });
+    await new Promise((r) => setTimeout(r, 200));
+    await lock`select pg_advisory_unlock(hashtextextended(${o.id} || ':order', 0))`;
+    await lock.end();
     await expect(pending).rejects.toThrow("old sibling failure");
     expect(calls).toHaveLength(0);
     const [order] = await db

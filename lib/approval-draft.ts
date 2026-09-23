@@ -217,6 +217,8 @@ interface DocDef {
   step: FailedStep;
   /** 첨부 필수 여부 — order만 필수(발주서 PDF), pi는 있으면 첨부 */
   fileRequired: boolean;
+  /** 첨부로 찾는 order_files.kind — 스냅샷 첨부의 최신성 검사에도 쓴다 */
+  fileKind: "order_pdf" | "pi" | null;
 }
 
 const DOC_DEFS: Record<ApprovalDocType, DocDef> = {
@@ -225,18 +227,21 @@ const DOC_DEFS: Record<ApprovalDocType, DocDef> = {
     target: "APPROVAL_DRAFTED",
     step: "APPROVAL_DRAFT",
     fileRequired: true,
+    fileKind: "order_pdf",
   },
   pi_seal: {
     allowedFrom: ["PI_RECEIVED", "SEAL_DRAFTED"],
     target: "SEAL_DRAFTED",
     step: "SEAL_DRAFT",
     fileRequired: false,
+    fileKind: "pi",
   },
   advance: {
     allowedFrom: ["ADVANCE_SCHEDULED", "ADVANCE_DRAFTED"],
     target: "ADVANCE_DRAFTED",
     step: "ADVANCE_DRAFT",
     fileRequired: false,
+    fileKind: null,
   },
 };
 
@@ -661,6 +666,23 @@ export async function draftApproval(
           return finishReused(latest);
         }
 
+        // 최신 행이 아니어도 살아있는 기안이 있으면 그 결과로 수렴한다 —
+        // 최신 행이 pending인 사이에 이전 소유자의 늦은 응답이 옛 행에
+        // 문서를 연결하는 경우(행 교체·인계 후 늦은 성공)를 커버한다
+        if (!isLiveAttempt(latest)) {
+          const live = await tx
+            .select()
+            .from(schema.approvalAttempts)
+            .where(
+              and(
+                eq(schema.approvalAttempts.orderId, orderId),
+                eq(schema.approvalAttempts.docType, docType),
+              ),
+            )
+            .then((rows) => rows.find((a) => isLiveAttempt(a)));
+          if (live) return finishReused(live);
+        }
+
         if (!def.allowedFrom.includes(order.status)) {
           throw new InvalidTransitionError(order.status, def.target);
         }
@@ -780,10 +802,27 @@ export async function draftApproval(
           : undefined;
         // 필수 첨부가 스냅샷에 없는 행(order 스냅샷 손상)도 재개하지 않는다 —
         // PDF 없이 기안 POST가 나가지 않게 새 attempt가 다시 검증한다
-        const resumable =
+        let resumable =
           resumableRow && snap && (!def.fileRequired || snap.file)
             ? resumableRow
             : undefined;
+        // 스냅샷의 첨부가 최신 파일과 다르면(재생성·삭제) 재개하지 않는다 —
+        // 삭제된 키를 읽다 실패 루프에 갇히거나 바뀐 주문에 옛 PDF가 올라가는
+        // 걸 막는다. 새 시도가 현재 데이터로 다시 빌드·검증한다
+        if (resumable && snap?.file && def.fileKind) {
+          const [curFile] = await tx
+            .select({ s3Key: schema.orderFiles.s3Key })
+            .from(schema.orderFiles)
+            .where(
+              and(
+                eq(schema.orderFiles.orderId, orderId),
+                eq(schema.orderFiles.kind, def.fileKind),
+              ),
+            )
+            .orderBy(desc(schema.orderFiles.createdAt))
+            .limit(1);
+          if (curFile?.s3Key !== snap.file.s3Key) resumable = undefined;
+        }
         // ㉠(실패 마커)만 커밋되고 ㉡(감사 부기)이 롤백된 잔여 시도 —
         // lastError를 지우고 재개하기 전에 유실된 실패 감사를 보충한다
         if (resumable?.lastError) {
@@ -1101,6 +1140,21 @@ export async function draftApproval(
         if (!latest) {
           throw new Error(`approval attempt row vanished: ${claim.attempt.id}`);
         }
+        // 형제가 먼저 채운 기안으로 수렴 — 수렴 전에 지연 부기를 복구한다.
+        // 채택자의 ③b가 롤백됐을 수 있어, 전이·감사 없이 성공만 돌려주면
+        // 주문이 allowedFrom에 멈춘다(③a만 커밋된 반쪽 완료)
+        const converge = async (att: ReusableAttempt) => {
+          const [ord] = await tx
+            .select()
+            .from(schema.purchaseOrders)
+            .where(eq(schema.purchaseOrders.id, orderId))
+            .limit(1);
+          if (ord) await finishReusedAttempt(tx as DbLike, ord, att);
+          return {
+            kind: "result" as const,
+            result: toResult(att, true),
+          };
+        };
 
         if (latest.id !== claim.attempt.id) {
           // 더 새로운 시도가 생겼다 — 우리 문서는 원격에만 남는 고아
@@ -1110,10 +1164,7 @@ export async function draftApproval(
             isSubmittedAttempt(latest)
           ) {
             // 형제의 최신 기안으로 수렴
-            return {
-              kind: "result" as const,
-              result: toResult(latest, true),
-            };
+            return converge(latest);
           }
           if (latest.status === "drafted" && !latest.approvalId) {
             // 더 새 시도가 진행 중 — 그 완료를 기다려 수렴
@@ -1132,10 +1183,7 @@ export async function draftApproval(
             isReusableAttempt(latest, minExpiry()) ||
             isSubmittedAttempt(latest)
           ) {
-            return {
-              kind: "result" as const,
-              result: toResult(latest, true),
-            };
+            return converge(latest);
           }
           return { kind: "stale" as const };
         }

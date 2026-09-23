@@ -111,7 +111,10 @@ const SENSITIVE_KEY_RE = new RegExp(SENSITIVE_WORD, "i");
 // URL에도 토큰이 실릴 수 있어 경로만 남긴다. 자른 뒤에도 공통 스크럽을
 // 적용해 값 안의 Bearer·key=value 비밀을 지운다
 const URL_KEY_RE = /url|uri|link|href|redirect/i;
-const BEARER_RE = /Bearer\s+\S+/gi;
+// HTTP 인증 스킴의 자격증명 — Bearer 외에 Basic·Digest 등도 비밀을 실으므로
+// 스킴 뒤의 토큰 덩어리를 통째로 지운다
+const AUTH_SCHEME_RE =
+  /\b(?:Bearer|Basic|Digest|Negotiate|OAuth|Token)\s+\S+/gi;
 // 평문에 섞인 URL — 쿼리·프래그먼트 제거
 const EMBEDDED_URL_RE = /https?:\/\/[^\s"'<>)\]}]+/gi;
 // 평문에 섞인 민감 key=value·key: value — 에러 메시지·문자열화된 JSON 안의
@@ -166,7 +169,7 @@ export function summarize(out: unknown, depth = 0): unknown {
         String.fromCharCode(parseInt(h, 16)),
       )
       .replace(ESCAPED_SLASH_RE, "/")
-      .replace(BEARER_RE, "Bearer ***")
+      .replace(AUTH_SCHEME_RE, "$1 ***")
       .replace(EMBEDDED_URL_RE, (u) => u.split(/[?#]/)[0])
       .replace(EMBEDDED_REL_URL_RE, (u) => u.split(/[?#]/)[0])
       .replace(USERINFO_RE, "//***@");
