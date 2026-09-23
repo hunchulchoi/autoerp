@@ -105,7 +105,7 @@ function safeExtract<T>(
 }
 
 const SENSITIVE_WORD =
-  "token|secret|password|passwd|session|authorization|credential|api[_-]?key|cert[_-]?key|approval[_-]?key|state|hmac|signature|base64|private[_-]?key";
+  "token|secret|password|passwd|session|authorization|credential|api[_-]?key|access[_-]?key|cert[_-]?key|approval[_-]?key|state|hmac|signature|base64|private[_-]?key";
 const SENSITIVE_KEY_RE = new RegExp(SENSITIVE_WORD, "i");
 // URL 형 값은 쿼리·프래그먼트를 잘라 기록한다 — 상대 경로·프로토콜 상대
 // URL에도 토큰이 실릴 수 있어 경로만 남긴다. 자른 뒤에도 공통 스크럽을
