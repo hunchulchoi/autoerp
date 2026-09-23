@@ -2,7 +2,7 @@ import { randomUUID } from "crypto";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { desc, eq } from "drizzle-orm";
 import { createDb, schema } from "../db";
 import { HiworksAdapter } from "../lib/hiworks";
@@ -11,9 +11,32 @@ import {
   verifyDownloadLink,
 } from "../lib/factory-mail";
 import { createLocalFileStorage } from "../lib/order-pdf";
+import { ingestPiMail } from "../lib/pi-receive";
 import { hasDb } from "./env";
 
+const VALID_PDF = Buffer.concat([
+  Buffer.from("%PDF-1.4 pi"),
+  Buffer.alloc(100, 0x20),
+  Buffer.from("%%EOF"),
+]);
+
 const SECRET = "test-link-secret";
+
+// POST 성공 후 기록 단계의 일시 실패를 재현하기 위한 1회성 감사 실패 플래그
+const flags = vi.hoisted(() => ({ failNextAudit: false }));
+vi.mock("../lib/audit", async (importOriginal) => {
+  const orig = await importOriginal<typeof import("../lib/audit")>();
+  return {
+    ...orig,
+    recordAudit: async (db: unknown, entry: never) => {
+      if (flags.failNextAudit) {
+        flags.failNextAudit = false;
+        throw new Error("audit insert failed (sentinel)");
+      }
+      return orig.recordAudit(db as never, entry);
+    },
+  };
+});
 
 describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
   const db = createDb(process.env.DATABASE_URL!);
@@ -51,6 +74,7 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
   const opts = {
     linkSecret: SECRET,
     publicBaseUrl: "https://app.test",
+    piInbox: "pi@autoerp.test",
     actorId: undefined as string | undefined,
   };
 
@@ -130,13 +154,16 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
     const body = JSON.parse(String(calls[0].init?.body));
     expect(body.to).toBe("factory@test.local");
     expect(body.content).toContain(res.downloadLink);
+    // 본문이 PI 전용 수신 주소를 안내해야 회신이 자동 접수로 이어진다
+    expect(body.content).toContain(opts.piInbox);
     expect(body.attachment).toBeUndefined();
 
     const [o] = await db
       .select()
       .from(schema.purchaseOrders)
       .where(eq(schema.purchaseOrders.id, order.id));
-    expect(o.status).toBe("MAIL_SENT");
+    // 발송 성공은 PI 수신 대기까지 진행한다 — MAIL_SENT는 경유 상태
+    expect(o.status).toBe("PI_WAITING");
     const sends = await db
       .select()
       .from(schema.mailSends)
@@ -187,7 +214,7 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
     ).toBe(false);
   });
 
-  it("MAIL_SENT 건의 재호출은 재발송 없이 기존 발송을 돌려준다", async () => {
+  it("이미 발송된 건의 재호출은 재발송 없이 기존 발송을 돌려준다", async () => {
     const order = await makeOrder("MAIL_PENDING");
     await attachPdf(order.id);
     const calls: FetchCall[] = [];
@@ -352,7 +379,7 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
       .select()
       .from(schema.purchaseOrders)
       .where(eq(schema.purchaseOrders.id, order.id));
-    expect(o.status).toBe("MAIL_SENT");
+    expect(o.status).toBe("PI_WAITING");
     expect(o.failedStep).toBeNull();
     const sends = await db
       .select()
@@ -386,5 +413,84 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
       .from(schema.mailSends)
       .where(eq(schema.mailSends.orderId, order.id));
     expect(sends).toHaveLength(1);
+  });
+
+  it("POST 성공 후 기록 트랜잭션이 실패하면 catch가 성공 이력·전이·링크 만료를 복구한다", async () => {
+    const order = await makeOrder("MAIL_PENDING");
+    const pdf = await attachPdf(order.id);
+    flags.failNextAudit = true; // mail.sent 감사 insert가 1회 실패 → 첫 tx 롤백
+    await expect(
+      sendFactoryMail(db, makeHiworks(() => okMail()), order.id, opts),
+    ).rejects.toThrow();
+    const [o] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, order.id));
+    expect(o.status).toBe("PI_WAITING");
+    expect(o.failedStep).toBeNull();
+    const sends = await db
+      .select()
+      .from(schema.mailSends)
+      .where(eq(schema.mailSends.orderId, order.id));
+    expect(sends).toHaveLength(1);
+    expect(sends[0].result).toBe("success");
+    // 메일에 실린 링크의 만료 시각이 파일 행에도 복구돼야 서빙 검증이 가능하다
+    const [f] = await db
+      .select()
+      .from(schema.orderFiles)
+      .where(eq(schema.orderFiles.id, pdf.id));
+    expect(f.linkExpiresAt).not.toBeNull();
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, order.id));
+    const recovered = audits.find(
+      (a) =>
+        a.action === "mail.sent" &&
+        (a.detail as Record<string, unknown>).recovered === true,
+    );
+    expect(recovered).toBeDefined();
+    // 복구된 건의 재호출은 재발송 없이 수렴한다
+    const calls: FetchCall[] = [];
+    const res = await sendFactoryMail(
+      db,
+      makeHiworks(() => okMail(), calls),
+      order.id,
+      opts,
+    );
+    expect(res.deduped).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("발송 성공 후 전용 수신 주소로 온 공장 PI 회신이 자동 접수된다", async () => {
+    const order = await makeOrder("MAIL_PENDING", {
+      orderNo: `PO-FM-20260220-${Math.floor(Math.random() * 1e6)
+        .toString()
+        .padStart(6, "0")}`,
+    });
+    await attachPdf(order.id);
+    await sendFactoryMail(db, makeHiworks(() => okMail()), order.id, opts);
+    // 발송 직후 건은 PI_WAITING — 전용 주소의 인증된 공장 회신을 받는다
+    const res = await ingestPiMail(
+      db,
+      storage,
+      {
+        to: opts.piInbox,
+        from: "factory@test.local",
+        fromVerified: true,
+        subject: `Re: [발주서] ${order.orderNo} — PI 첨부`,
+        attachments: [
+          { fileName: `PI-${order.orderNo}.pdf`, body: VALID_PDF },
+        ],
+      },
+      { piInbox: opts.piInbox },
+    );
+    expect(res.accepted).toBe(true);
+    if (res.accepted) expect(res.transitioned).toBe(true);
+    const [o] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, order.id));
+    expect(o.status).toBe("PI_RECEIVED");
   });
 });

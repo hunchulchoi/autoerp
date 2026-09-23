@@ -386,6 +386,34 @@ describe.skipIf(!hasDb)("PI 수신·업로드 (실DB)", () => {
     expect((await getOrder(order.id)).status).toBe("PI_RECEIVED");
   });
 
+  it("접수 후 주문 상태가 바뀌면 같은 파일의 재접수도 bad_status다", async () => {
+    const order = await makeOrder("PI_WAITING");
+    const first = await ingestPiMail(db, storage, mailTo(order), {
+      piInbox: INBOX,
+    });
+    expect(first.accepted).toBe(true);
+    // 접수 후 건이 다음 단계로 진행 — 같은 파일 재전송도 더는 받지 않는다
+    await db
+      .update(schema.purchaseOrders)
+      .set({ status: "SEAL_DRAFTED" })
+      .where(eq(schema.purchaseOrders.id, order.id));
+    const res = await ingestPiMail(db, storage, mailTo(order), {
+      piInbox: INBOX,
+    });
+    expect(res.accepted).toBe(false);
+    if (!res.accepted) expect(res.reason).toBe("bad_status");
+    const res2 = await uploadPi(
+      db,
+      storage,
+      order.id,
+      { fileName: "pi.pdf", body: VALID_PDF },
+      { actorId: ids.manager },
+    );
+    expect(res2.accepted).toBe(false);
+    if (!res2.accepted) expect(res2.reason).toBe("bad_status");
+    expect(await files(order.id)).toHaveLength(1);
+  });
+
   it("첨부가 없거나 전부 무효하면 거부한다", async () => {
     const order = await makeOrder("PI_WAITING");
     const res = await ingestPiMail(

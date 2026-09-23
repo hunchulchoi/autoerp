@@ -8,7 +8,7 @@
  * - 실패 시 failedStep=PDF_GENERATE를 보존하고 그 단계부터 재실행.
  */
 import { mkdirSync } from "fs";
-import { readFile, writeFile } from "fs/promises";
+import { readFile, rm, writeFile } from "fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { fileURLToPath } from "url";
 import { randomUUID } from "crypto";
@@ -250,6 +250,8 @@ export interface FileStorage {
   /** 첨부 생성 등 저장된 파일을 다시 읽을 때 사용.
    *  signal을 주면 호출부 타임아웃 시 읽기를 취소할 수 있다 */
   get(key: string, opts?: { signal?: AbortSignal }): Promise<Buffer>;
+  /** 트랜잭션 롤백 등으로 행 없이 남은 객체를 지울 때 사용(없는 키는 무시) */
+  delete?(key: string): Promise<void>;
 }
 
 export function createLocalFileStorage(rootDir: string): FileStorage {
@@ -276,6 +278,9 @@ export function createLocalFileStorage(rootDir: string): FileStorage {
     },
     async get(key, opts) {
       return readFile(safePath(key), { signal: opts?.signal });
+    },
+    async delete(key) {
+      await rm(safePath(key), { force: true });
     },
   };
 }

@@ -1,8 +1,10 @@
 /**
  * 공장 발주 메일 발송 (공고 6: "공장 발주 메일을 보내고 이력을 남긴다").
  *
- * - MAIL_PENDING → MAIL_SENT. 하이웍스 메일 API는 첨부를 받지 않으므로
- *   본문에 만료형 PDF 다운로드 링크를 넣어 보낸다.
+ * - MAIL_PENDING → MAIL_SENT → PI_WAITING. 하이웍스 메일 API는 첨부를
+ *   받지 않으므로 본문에 만료형 PDF 다운로드 링크를 넣어 보내고,
+ *   본문에 PI 전용 수신 주소(piInbox)를 명시해 회신이 자동 접수로 이어지게
+ *   한다.
  * - 링크는 HMAC 서명된 fileId·만료 쌍 — 목록 열거·만료 위조 불가.
  *   검증은 verifyDownloadLink가 한다(파일 서빙 route가 호출).
  * - 발송 이력은 mail_sends에, 업무 이벤트는 audit_logs에 남긴다.
@@ -29,6 +31,8 @@ export interface SendFactoryMailOptions {
   linkSecret: string;
   /** 링크가 가리킬 공개 base URL (예: https://erp.example) */
   publicBaseUrl: string;
+  /** PI 전용 수신 주소 — 본문에 명시해 공장 회신이 여기로 오게 한다 */
+  piInbox: string;
   linkTtlMs?: number;
   actorId?: string | null;
 }
@@ -92,6 +96,7 @@ export async function sendFactoryMail(
         subject: string;
         downloadLink: string;
         linkExpiresAt: Date;
+        fileId: string;
       }
     | undefined;
   // POST가 성공 응답을 받은 뒤(메일이 실제로 나간 뒤) 후속 DB 작업이
@@ -109,7 +114,9 @@ export async function sendFactoryMail(
         .where(eq(schema.purchaseOrders.id, orderId))
         .limit(1);
       if (!order) throw new Error(`order not found: ${orderId}`);
-      if (order.status === "MAIL_SENT") {
+      if (order.status !== "MAIL_PENDING") {
+        // 이미 발송된 건(MAIL_SENT 이후 상태)의 재호출은 발송 이력을
+        // 돌려준다 — 잠금 덕분에 패자가 여기로 수렴한다
         const [sent] = await tx
           .select()
           .from(schema.mailSends)
@@ -121,12 +128,24 @@ export async function sendFactoryMail(
           )
           .orderBy(desc(schema.mailSends.createdAt))
           .limit(1);
+        if (!sent) {
+          throw new Error(
+            `메일 발송은 MAIL_PENDING 상태에서만 가능: ${order.status}`,
+          );
+        }
+        if (order.status === "MAIL_SENT") {
+          // 발송만 기록되고 PI 대기로 넘어가지 못한 잔여 건을 수렴시킨다
+          await tx
+            .update(schema.purchaseOrders)
+            .set({ status: "PI_WAITING", updatedAt: new Date() })
+            .where(
+              and(
+                eq(schema.purchaseOrders.id, orderId),
+                inArray(schema.purchaseOrders.status, ["MAIL_SENT"]),
+              ),
+            );
+        }
         return { kind: "deduped" as const, sent };
-      }
-      if (order.status !== "MAIL_PENDING") {
-        throw new Error(
-          `메일 발송은 MAIL_PENDING 상태에서만 가능: ${order.status}`,
-        );
       }
       const [pdf] = await tx
         .select()
@@ -163,13 +182,17 @@ export async function sendFactoryMail(
         `발주번호 ${order.orderNo}의 발주서를 보내드립니다.`,
         `발주서 PDF: ${downloadLink}`,
         `링크는 ${linkExpiresAt.toISOString()}까지 유효합니다.`,
-        "PI(Proforma Invoice)는 회신 시 본 메일에 첨부해 보내 주십시오.",
+        // 전용 수신 주소로 보내야 ingestPiMail이 접수한다 — 본 메일 회신이
+        // 아니라 piInbox행 메일 + 발주번호 표기가 자동 접수 조건이다
+        `PI(Proforma Invoice)는 발주번호(${order.orderNo})를 표기해 ` +
+          `${opts.piInbox} 주소로 보내 주십시오.`,
       ].join("\n");
       sentContext = {
         to: factory.contactEmail,
         subject,
         downloadLink,
         linkExpiresAt,
+        fileId: pdf.id,
       };
 
       const res = await hiworks.sendMail(
@@ -210,10 +233,21 @@ export async function sendFactoryMail(
           sentAt: new Date(),
         })
         .returning();
+      // 발송 성공 = MAIL_SENT → PI_WAITING까지 원자적으로 진행한다 —
+      // 발송 직후부터 공장 회신 PI를 접수할 수 있어야 한다
+      await tx
+        .update(schema.purchaseOrders)
+        .set({ status: "MAIL_SENT", updatedAt: new Date() })
+        .where(
+          and(
+            eq(schema.purchaseOrders.id, orderId),
+            inArray(schema.purchaseOrders.status, ["MAIL_PENDING"]),
+          ),
+        );
       await tx
         .update(schema.purchaseOrders)
         .set({
-          status: "MAIL_SENT",
+          status: "PI_WAITING",
           failedStep: null,
           lastError: null,
           updatedAt: new Date(),
@@ -221,7 +255,7 @@ export async function sendFactoryMail(
         .where(
           and(
             eq(schema.purchaseOrders.id, orderId),
-            inArray(schema.purchaseOrders.status, ["MAIL_PENDING"]),
+            inArray(schema.purchaseOrders.status, ["MAIL_SENT"]),
           ),
         );
       await recordAudit(tx, {
@@ -274,6 +308,10 @@ export async function sendFactoryMail(
         if (posted) {
           // 메일은 나갔지만 기록 트랜잭션이 실패 — 성공 이력을 복구한다.
           // 재시도 시 deduped로 수렴해 이중 발송을 막는다
+          await tx
+            .update(schema.orderFiles)
+            .set({ linkExpiresAt: ctx.linkExpiresAt })
+            .where(eq(schema.orderFiles.id, ctx.fileId));
           await tx.insert(schema.mailSends).values({
             orderId,
             toAddress: ctx.to,
@@ -286,7 +324,7 @@ export async function sendFactoryMail(
           await tx
             .update(schema.purchaseOrders)
             .set({
-              status: "MAIL_SENT",
+              status: "PI_WAITING",
               failedStep: null,
               lastError: null,
               updatedAt: new Date(),
@@ -294,7 +332,10 @@ export async function sendFactoryMail(
             .where(
               and(
                 eq(schema.purchaseOrders.id, orderId),
-                inArray(schema.purchaseOrders.status, ["MAIL_PENDING"]),
+                inArray(schema.purchaseOrders.status, [
+                  "MAIL_PENDING",
+                  "MAIL_SENT",
+                ]),
               ),
             );
           await recordAudit(tx, {
