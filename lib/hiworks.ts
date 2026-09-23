@@ -153,6 +153,36 @@ export class HiworksAdapter {
     return res;
   }
 
+  /**
+   * 사용자 알림 — POST /notify (Mock 계약: user_list·message·link를
+   * 알림 이력에 기록). 결재 결과 통지 등에 사용한다. 알림 실패는 업무
+   * 결과를 되돌리지 않는다 — 호출부가 삼키되 external_calls 이력은 남는다.
+   */
+  async notify(
+    userIds: string[],
+    message: string,
+    link: string | undefined,
+    meta: CallMeta,
+  ): Promise<void> {
+    await runExternalCall(
+      this.db,
+      {
+        provider: "hiworks",
+        operation: meta.operation,
+        correlationId: meta.correlationId,
+        orderId: meta.orderId ?? null,
+        // user_list 원본 대신 건수만 — 수신자 목록은 외부 이력에 남기지 않는다
+        requestSummary: { userCount: userIds.length, message },
+      },
+      () =>
+        this.rawFetch("/notify", {
+          method: "POST",
+          body: { user_list: userIds, message, link },
+        }),
+      this.cfg.retry,
+    );
+  }
+
   /** 문서 상태 재조회 — 콜백만 믿지 않고 대조할 때 사용 (#12) */
   async getDocument(
     approvalId: string,

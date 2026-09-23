@@ -76,6 +76,32 @@ export function canTransition(from: OrderStatus, to: OrderStatus): boolean {
   return TRANSITIONS[from]?.includes(to) ?? false;
 }
 
+/**
+ * 현재 상태에서 목표 상태까지의 전이 경로(경유 상태 포함)를 반환한다.
+ * 중간 콜백이 유실돼도 원격 문서 상태가 진실이므로, 콜백 처리가
+ * DRAFTED→IN_PROGRESS→MAIL_PENDING 같은 다중 홉을 한 번에 수렴할 때 쓴다.
+ * 경로가 없으면 null.
+ */
+export function transitionPath(
+  from: OrderStatus,
+  to: OrderStatus,
+): OrderStatus[] | null {
+  if (from === to) return [];
+  const queue: [OrderStatus, OrderStatus[]][] = [[from, []]];
+  const seen = new Set<OrderStatus>([from]);
+  while (queue.length) {
+    const [cur, path] = queue.shift()!;
+    for (const next of TRANSITIONS[cur] ?? []) {
+      if (seen.has(next)) continue;
+      const p = [...path, next];
+      if (next === to) return p;
+      seen.add(next);
+      queue.push([next, p]);
+    }
+  }
+  return null;
+}
+
 export function assertTransition(from: OrderStatus, to: OrderStatus): void {
   if (!canTransition(from, to)) throw new InvalidTransitionError(from, to);
 }
