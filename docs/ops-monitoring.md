@@ -14,7 +14,7 @@
 | `failed_step` | critical | `failed_step`이 남은 건 | 해당 단계부터 재실행(등록·재조회·PDF·기안·메일은 모두 멱등 재개). `last_error`로 원인 확인 |
 | `stuck` | warn | 비종결 상태가 `stuckMs`(기본 48h) 정체 | 결재 대기·공장 미회신·프로세스 고착. 담당자 확인 |
 | `auth_error` | critical | 윈도(기본 24h) 내 `result='auth_error'` 호출 | 자격증명 만료·폐기. 재시도해도 통과 못하므로 키 교체 후 재개 |
-| `call_failures` | warn | 윈도(기본 1h) 내 실패 호출 > 임계(기본 5). `auth_error`는 전용 알림이 있어 제외 | 외부 시스템 장애 징후 — 공급자 상태 확인 |
+| `call_failures` | warn | 윈도(기본 1h) 내 `timeout`/`http_4xx`/`http_5xx` 호출 > 임계(기본 5). `auth_error`는 전용 알림, `field_mismatch`는 건별 검증 실패라 제외 | 외부 시스템 장애 징후 — 공급자 상태 확인 |
 | `stale_mail_claim` | warn | `sending` 클레임이 리스(60s)+유예(5m) 초과 | finalize가 멈춘 것 — 다음 발송 호출이 자동 회수 |
 | `advance_counter_drift` | warn | 일자별 카운터 `used_count` < 실제 배정 건수, 행 없음, 또는 배정 건수가 일 4건 초과 | 수동 입력·정합 이탈 — 한도 우회 위험, 카운터 복구. `used_count` > 배정은 비회수 슬롯의 정상 케이스라 알리지 않는다 |
 

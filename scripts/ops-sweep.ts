@@ -22,6 +22,11 @@ if (!url) throw new Error("DATABASE_URL is not set");
 
 const client = postgres(url, { prepare: false });
 const db = drizzle(client, { schema });
+// 알림 sink가 external_calls를 기록할 때 쓸 별도 풀 — 스윕의 advisory
+// 잠금 트랜잭션이 커넥션을 잡은 채 HTTP를 호출하므로, 같은 풀을 쓰면
+// 풀 고갈 시 서로를 기다리는 행이 생길 수 있다
+const sinkClient = postgres(url, { prepare: false });
+const sinkDb = drizzle(sinkClient, { schema });
 
 const hiworksUrl = process.env.HIWORKS_BASE_URL;
 const hiworksToken = process.env.HIWORKS_ACCESS_TOKEN;
@@ -36,7 +41,7 @@ async function main() {
       ? (() => {
           const hiworks = new HiworksAdapter(
             { baseUrl: hiworksUrl, accessToken: hiworksToken },
-            db,
+            sinkDb,
           );
           return async (message: string) => {
             await hiworks.notify(alertUserIds, message, undefined, {
@@ -65,4 +70,5 @@ main()
   })
   .finally(async () => {
     await client.end();
+    await sinkClient.end();
   });

@@ -1,6 +1,6 @@
 import { randomUUID } from "crypto";
 import { beforeAll, describe, expect, it } from "vitest";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import { createDb, schema } from "../db";
 import {
   collectOpsAlerts,
@@ -121,32 +121,44 @@ describe.skipIf(!hasDb)("ops-monitor (실DB)", () => {
     const hit = over.filter((a) => a.kind === "call_failures");
     expect(hit).toHaveLength(1);
     expect(hit[0].severity).toBe("warn");
-    // auth_error는 전용 알림이 있어 스파이크 집계에 섞이지 않는다 —
-    // 임계와 같은 건수에서 auth_error 1건을 추가해도 여전히 임계 이하여야 한다
-    const [countRow] = await db
-      .select({ c: sql<number>`count(*)::int` })
-      .from(schema.externalCalls)
+    // auth_error·field_mismatch는 스파이크 집계에 섞이지 않는다 —
+    // 윈도는 하한만 있으므로 미래 시각으로 옮겨 실제 행과 격리해
+    // 건수를 정확히 단정한다
+    const past = new Date("2030-01-01T12:00:00Z");
+    const backdate = async (result: string) => {
+      const [r] = await db
+        .insert(schema.externalCalls)
+        .values({
+          provider: "hiworks",
+          operation: "op",
+          correlationId: `ops-past-${randomUUID()}`,
+          result: result as (typeof schema.externalCalls.$inferInsert)["result"],
+        })
+        .returning();
+      await db
+        .update(schema.externalCalls)
+        .set({ createdAt: past })
+        .where(eq(schema.externalCalls.id, r.id));
+    };
+    await backdate("http_5xx");
+    await backdate("http_5xx");
+    await backdate("timeout");
+    await backdate("auth_error");
+    await backdate("field_mismatch");
+    const isolated = await collectOpsAlerts(db, {
+      now: new Date("2030-01-02T00:00:00Z"),
+      failureWindowMs: 24 * 60 * 60_000,
+      failureThreshold: 1,
+    });
+    const isolatedHit = isolated.find((a) => a.kind === "call_failures");
+    // 5건 중 스파이크 집계는 http_5xx·timeout 3건만
+    expect(isolatedHit?.detail.count).toBe(3);
+    // 미래 시각 행은 이후 테스트의 윈도에도 잡히므로 정리한다
+    await db
+      .delete(schema.externalCalls)
       .where(
-        and(
-          sql`${schema.externalCalls.result} <> 'success'`,
-          sql`${schema.externalCalls.result} <> 'auth_error'`,
-          gt(
-            schema.externalCalls.createdAt,
-            new Date(Date.now() - 60_000),
-          ),
-        ),
+        sql`${schema.externalCalls.correlationId} like 'ops-past-%'`,
       );
-    await db.insert(schema.externalCalls).values({
-      provider: "hiworks",
-      operation: "notify",
-      correlationId: `ops-auth-${randomUUID()}`,
-      result: "auth_error",
-    });
-    const exact = await collectOpsAlerts(db, {
-      failureWindowMs: 60_000,
-      failureThreshold: countRow.c, // auth_error가 섞이면 초과된다
-    });
-    expect(exact.filter((a) => a.kind === "call_failures")).toHaveLength(0);
     // 임계 이하면 알림 없음 — 성공 호출은 실패 집계에 섞이지 않는다
     await db.insert(schema.externalCalls).values({
       provider: "hiworks",
@@ -159,6 +171,48 @@ describe.skipIf(!hasDb)("ops-monitor (실DB)", () => {
       failureThreshold: 100,
     });
     expect(under.filter((a) => a.kind === "call_failures")).toHaveLength(0);
+  });
+
+  it("실패 건수가 다음 임계 배수로 올라가면 새 fingerprint로 재알림한다", async () => {
+    // 공유 DB에 남은 과거 dedupe 감사와 충돌하지 않도록 실행마다
+    // 고유한 버킷 번호를 쓴다 (버킷 = floor(count/threshold))
+    const bucket = 1000 + Math.floor(Math.random() * 1_000_000);
+    const alertFor = (b: number) => ({
+      kind: "call_failures" as const,
+      severity: "warn" as const,
+      orderId: null,
+      message: "m",
+      detail: { count: b * 10, threshold: 10, windowMs: 60_000 },
+    });
+    const fpOf = (b: number) => `call_failures:-:${b}`;
+    const auditsFor = async (fp: string) =>
+      db
+        .select({ id: schema.auditLogs.id })
+        .from(schema.auditLogs)
+        .where(
+          and(
+            eq(schema.auditLogs.action, "ops.alert"),
+            sql`${schema.auditLogs.detail}->>'fingerprint' = ${fp}`,
+          ),
+        );
+    const sinkCalls: string[] = [];
+    const sink = async (m: string) => {
+      sinkCalls.push(m);
+    };
+    const send = (b: number) =>
+      dispatchOpsAlerts(db, sink, [alertFor(b)]);
+
+    // 첫 발송 → fingerprint 감사
+    await send(bucket);
+    expect(sinkCalls).toHaveLength(1);
+    expect(await auditsFor(fpOf(bucket))).toHaveLength(1);
+    // 같은 버킷 재발송 억제
+    await send(bucket);
+    expect(sinkCalls).toHaveLength(1);
+    // 버킷 승격(급증) → 새 fingerprint로 재알림
+    await send(bucket + 1);
+    expect(sinkCalls).toHaveLength(2);
+    expect(await auditsFor(fpOf(bucket + 1))).toHaveLength(1);
   });
 
   it("리스를 넘긴 sending 발송 클레임은 stale_mail_claim 알림을 낸다", async () => {

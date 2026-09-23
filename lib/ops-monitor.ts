@@ -17,6 +17,7 @@ import {
   and,
   eq,
   gt,
+  inArray,
   lt,
   isNotNull,
   isNull,
@@ -34,7 +35,7 @@ export type OpsAlertKind =
   | "auth_error" // 윈도 내 인증 오류 — 업무 중단·관리자 개입 대상
   | "call_failures" // 윈도 내 실패 호출이 임계 초과 — 외부 시스템 장애 징후
   | "stale_mail_claim" // 리스를 넘긴 발송 클레임 — 다음 호출이 회수 가능
-  | "advance_counter_drift"; // 배정일은 있는데 일별 카운터 행이 없는 건
+  | "advance_counter_drift"; // 카운터 행 없음·과소 카운트·일 4건 초과 배정
 
 export interface OpsAlert {
   kind: OpsAlertKind;
@@ -163,15 +164,19 @@ export async function collectOpsAlerts(
     });
   }
 
-  // 4. 외부 호출 실패 스파이크 — 외부 시스템 장애 징후.
-  //    auth_error는 전용 critical 알림이 있어 여기선 제외한다 (이중 집계 방지)
+  // 4. 외부 호출 실패 스파이크 — 외부 시스템 장애 징후로 전송·HTTP 오류만
+  //    본다. auth_error는 전용 critical 알림, field_mismatch는 검증 실패로
+  //    건별 failed_step이 커버하므로 둘 다 이중 집계를 막기 위해 제외한다.
   const [fails] = await db
     .select({ c: sql<number>`count(*)::int` })
     .from(schema.externalCalls)
     .where(
       and(
-        sql`${schema.externalCalls.result} <> 'success'`,
-        sql`${schema.externalCalls.result} <> 'auth_error'`,
+        inArray(schema.externalCalls.result, [
+          "timeout",
+          "http_4xx",
+          "http_5xx",
+        ]),
         gt(
           schema.externalCalls.createdAt,
           new Date(now.getTime() - failureWindowMs),
@@ -294,6 +299,9 @@ const OPS_SWEEP_LOCK = sql`select pg_advisory_xact_lock(hashtextextended('autoer
  * 중복 발송과 감사 부분 기록을 막는다. 잔여 한계: sink가 성공했는데
  * 트랜잭션이 롤백되면 다음 스윕이 같은 알림을 한 번 더 보낼 수 있다
  * (알림 중복은 허용하고 누락을 막는 쪽을 택했다).
+ * 주의: 잠금을 잡은 채 sink를 호출하므로 sink가 같은 풀의 다른
+ * 커넥션을 쓰는 구현(DB 기록 등)이면 풀 여유가 필요하다 —
+ * scripts/ops-sweep.ts는 sink용 별도 풀을 쓴다.
  */
 export async function dispatchOpsAlerts(
   db: Pick<Db, "transaction">,
