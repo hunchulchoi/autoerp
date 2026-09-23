@@ -114,7 +114,7 @@ const URL_KEY_RE = /url|uri|link|href|redirect/i;
 // HTTP 인증 스킴의 자격증명 — Bearer 외에 Basic·Digest 등도 비밀을 실으므로
 // 스킴 뒤의 토큰 덩어리를 통째로 지운다
 const AUTH_SCHEME_RE =
-  /\b(?:Bearer|Basic|Digest|Negotiate|OAuth|Token)\s+\S+/gi;
+  /\b(Bearer|Basic|Digest|Negotiate|OAuth|Token)\s+\S+/gi;
 // 평문에 섞인 URL — 쿼리·프래그먼트 제거
 const EMBEDDED_URL_RE = /https?:\/\/[^\s"'<>)\]}]+/gi;
 // 평문에 섞인 민감 key=value·key: value — 에러 메시지·문자열화된 JSON 안의
@@ -136,7 +136,8 @@ const EMBEDDED_REL_URL_RE = /\/[^\s"'<>)\]}?#]*[?#][^\s"'<>)\]}]*/g;
 // 키 없이 나타나는 긴 base64 블롭 — 첨부 원문·토큰 덩어리가 에러 본문에
 // 실려도 요약에 남지 않게 한다(정상 식별자·경로가 잘리는 과도 마스킹은
 // 비밀 유출보다 안전하다)
-const BASE64_RUN_RE = /[A-Za-z0-9+/]{40,}={0,2}/g;
+// URL-safe base64(-·_)도 커버한다 — JWT·서명 토큰은 URL-safe로 실리는 경우가 많다
+const BASE64_RUN_RE = /[A-Za-z0-9+/\-_]{40,}={0,2}/g;
 // 따옴표 값 — 여는 따옴표와 같은 종류의 닫는 따옴표까지 치환한다.
 // 값 안의 반대쪽 따옴표(' inside "…")나 이스케이프(\"·\')·줄바꿈은 값의
 // 일부로 소비한다. 이스케이프된 닫는 따옴표(\" )가 진짜 종료인지 값 내부

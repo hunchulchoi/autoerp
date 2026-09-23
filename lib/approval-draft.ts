@@ -351,18 +351,6 @@ function isResumableAttempt(
 }
 
 /**
- * 실패 마킹을 억제하는 "살아있는 기안" — 하이웍스에 문서가 만들어져 있으면
- * 이 호출의 실패 표시로 성공 건을 덮지 않는다. in_progress는 이미 상신돼
- * 결재선이 도는 중이고 approved는 완료라 state 만료와 무관하게 살아있고,
- * drafted는 콜백이 유효할 state 만료 전까지만 살아있는 걸로 본다.
- */
-function isLiveAttempt(a: AttemptRow | undefined): a is ReusableAttempt {
-  if (!a?.approvalId || !a.popupUrl) return false;
-  if (a.status === "approved" || a.status === "in_progress") return true;
-  return a.status === "drafted" && a.stateExpiresAt.getTime() > Date.now();
-}
-
-/**
  * 이미 하이웍스에 상신·완료된 기안 — state 만료와 무관하게 재기안하지 않고
  * 기존 결과를 돌려준다(in_progress는 결재선이 도는 중, approved는 완료).
  */
@@ -424,8 +412,10 @@ function isRecentlyExpiredAttempt(
  * `adoptedId`는 이번에 결과로 채택한 문서 — 채택된 문서를 "취소 대상"으로
  * 잘못 기록하지 않기 위함이다. 채택이 확정되면(adoptedId 있음) 나머지
  * 원격 문서는 전부 폐기되므로 살아있는 문서도 대상에 포함한다.
- * 채택 문서가 아직 없으면(adoptedId 없음) 아직 살아있는 문서는 뒤 호출이
- * 수렴해 채택할 수 있으므로 제외하고, 이미 죽은 문서만 기록한다.
+ * 채택 문서가 아직 없으면(adoptedId 없음) 아직 채택 가능한 문서는 뒤
+ * 호출이 수렴해 채택할 수 있으므로 제외하고, 채택 불가로 확정된
+ * 문서(만료·만료 임박·종결)만 기록한다. `adoptMinExpiryMs`는 채택 가능
+ * 판정의 state 만료 하한 — 재사용 버퍼와 같다.
  * 같은 approvalId의 고아 감사는 중복하지 않는다. 반드시 advisory 잠금을
  * 잡은 트랜잭션 안에서 호출할 것.
  */
@@ -434,6 +424,7 @@ async function orphanAbandonedDocs(
   orderId: string,
   docType: ApprovalDocType,
   adoptedId: string | null | undefined,
+  adoptMinExpiryMs: number,
   actorId?: string,
 ): Promise<void> {
   const rows = await q
@@ -450,9 +441,12 @@ async function orphanAbandonedDocs(
       a.approvalId &&
       a.status === "drafted" &&
       a.approvalId !== adoptedId &&
-      // 채택 전인데 아직 살아있는 문서는 뒤 호출이 채택할 수 있다 — 지금
-      // "수동 취소 대상"으로 남기면 채택된 문서와 모순된다
-      (adoptedId != null || !isLiveAttempt(a)),
+      // 채택 전인데 아직 채택 가능한 문서는 뒤 호출이 채택할 수 있다 —
+      // 지금 "수동 취소 대상"으로 남기면 채택된 문서와 모순된다
+      (adoptedId != null ||
+        !(
+          isReusableAttempt(a, adoptMinExpiryMs) || isSubmittedAttempt(a)
+        )),
   );
   if (abandoned.length === 0) return;
   const logged = await q
@@ -607,9 +601,12 @@ export async function draftApproval(
       .orderBy(desc(schema.approvalAttempts.attemptNo))
       .limit(1)
       .then((r) => r[0]);
-  // 최신 행이 아니어도 살아있는 기안을 찾는다 — 이전 소유자의 늦은 응답이
+  // 최신 행이 아니어도 채택 가능한 기안을 찾는다 — 이전 소유자의 늦은 응답이
   // 옛 행에 문서를 연결한 경우를 최신 행만 보고 놓치지 않기 위함.
-  // attemptNo DESC로 스캔해 live가 여러 개면 가장 새 것으로 수렴한다
+  // "채택 가능"은 재사용 규칙과 같다 — 만료 임박(재사용 버퍼 이내) 문서는
+  // 담당자에게 돌려줘도 상신 시 콜백이 거부되므로 수렴 대상이 아니다.
+  // attemptNo DESC로 스캔해 채택 가능한 문서가 여러 개면 가장 새 것으로
+  // 수렴한다
   const findLiveAttempt = (q: DbLike) =>
     q
       .select()
@@ -621,7 +618,12 @@ export async function draftApproval(
         ),
       )
       .orderBy(desc(schema.approvalAttempts.attemptNo))
-      .then((rows) => rows.find((a) => isLiveAttempt(a)));
+      .then((rows) =>
+        rows.find(
+          (a) =>
+            isReusableAttempt(a, minExpiry()) || isSubmittedAttempt(a),
+        ),
+      );
   const toResult = (
     a: ReusableAttempt,
     reused: boolean,
@@ -697,7 +699,14 @@ export async function draftApproval(
     // 이 문서를 채택하는 순간 다른 시도에 연결된 채 버려지는 문서는
     // 고아로 추적한다 — 대기·재-claim을 거쳐 채택이 확정된 뒤에 기록하므로
     // 나중에 채택될 문서를 "수동 취소 대상"으로 잘못 남기지 않는다
-    await orphanAbandonedDocs(q, orderId, docType, att.approvalId, actorId);
+    await orphanAbandonedDocs(
+      q,
+      orderId,
+      docType,
+      att.approvalId,
+      minExpiry(),
+      actorId,
+    );
   };
   /** 외부 저장소 읽기 상한 — 리스가 커버하는 작업에 무제한 대기를 넣지 않는다 */
   const withTimeout = <T>(p: Promise<T>, ms: number, label: string): Promise<T> => {
@@ -788,14 +797,6 @@ export async function draftApproval(
           return finishReused(latest);
         }
 
-        // 최신 행이 아니어도 살아있는 기안이 있으면 그 결과로 수렴한다 —
-        // 최신 행이 pending인 사이에 이전 소유자의 늦은 응답이 옛 행에
-        // 문서를 연결하는 경우(행 교체·인계 후 늦은 성공)를 커버한다
-        if (!isLiveAttempt(latest)) {
-          const live = await findLiveAttempt(tx as DbLike);
-          if (live) return finishReused(live);
-        }
-
         if (!def.allowedFrom.includes(order.status)) {
           throw new InvalidTransitionError(order.status, def.target);
         }
@@ -807,7 +808,10 @@ export async function draftApproval(
         // 다른 호출이 지금 기안 HTTP를 치는 중(리스 유효)이면 잠금을 풀고
         // 밖에서 완료를 기다린다 — 멱등키를 무시하는 서버의 이중 기안 방지.
         // 리스가 방금 만료됐어도 유예 동안은 소유자의 사후 부기(호출 기록·
-        // 실패 마킹)가 진행 중일 수 있어 기다린다
+        // 실패 마킹)이 진행 중일 수 있어 기다린다. 진행 중 시도가 있을 때
+        // 옛 행의 문서로 성급히 수렴하지 않는다 — 진행 중 시도가 성공하면
+        // 그 새 문서가 채택되고 옛 문서는 고아가 되므로, 채택될 문서를
+        // 담당자에게 돌려주면 안 된다
         if (
           isInflightAttempt(latest) ||
           isRecentlyExpiredAttempt(latest, reclaimGraceMs)
@@ -837,6 +841,17 @@ export async function draftApproval(
             if (prev?.lastError) throw new Error(prev.lastError);
           }
           return { kind: "inflight" as const, attemptId: latest.id };
+        }
+
+        // 최신 행이 아니어도 채택 가능한 기안이 있으면 그 결과로 수렴한다 —
+        // 최신 행이 pending인 사이에 이전 소유자의 늦은 응답이 옛 행에
+        // 문서를 연결하는 경우(행 교체·인계 후 늦은 성공)를 커버한다
+        if (
+          !isReusableAttempt(latest, minExpiry()) &&
+          !isSubmittedAttempt(latest)
+        ) {
+          const live = await findLiveAttempt(tx as DbLike);
+          if (live) return finishReused(live);
         }
 
         // 이 호출이 기다리던 시도가 결과를 못 남겼다 — 형제의 실패가
@@ -1309,21 +1324,30 @@ export async function draftApproval(
             // 미룬다(채택 확정 지점의 orphanAbandonedDocs가 기록한다 —
             // 채택될 문서를 "수동 취소 대상"으로 잘못 남기지 않기 위함)
             if (mine?.approvalId !== res.approvalId) await orphanAudit();
-            if (!isLiveAttempt(mine)) {
+            if (
+              !(
+                isReusableAttempt(mine, minExpiry()) ||
+                isSubmittedAttempt(mine)
+              )
+            ) {
               await orphanAbandonedDocs(
                 tx as DbLike,
                 orderId,
                 docType,
                 null,
+                minExpiry(),
                 actorId,
               );
             }
             return { kind: "inflight" as const, attemptId: latest.id };
           }
           // 더 새 시도가 결과 없이 끝났어도 우리 문서는 연결돼 있다 —
-          // 우리 행이 살아있으면 stale 대신 우리 결과로 수렴한다(연결된
+          // 우리 행이 채택 가능하면 stale 대신 우리 결과로 수렴한다(연결된
           // 원격 문서를 버리고 실패로 던지면 없던 재기안이 나간다)
-          if (isLiveAttempt(mine)) {
+          if (
+            isReusableAttempt(mine, minExpiry()) ||
+            isSubmittedAttempt(mine)
+          ) {
             if (mine.approvalId !== res.approvalId) await orphanAudit();
             return converge(mine);
           }
@@ -1334,6 +1358,7 @@ export async function draftApproval(
             orderId,
             docType,
             null,
+            minExpiry(),
             actorId,
           );
           await orphanAudit();
@@ -1379,12 +1404,13 @@ export async function draftApproval(
               ),
             );
           // 연결만 남고 채택되지 못한 죽은 문서(우리 응답 포함)를 고아로
-          // 추적한다 — 살아있는 다른 문서는 뒤 호출이 채택할 수 있어 제외
+          // 추적한다 — 채택 가능한 다른 문서는 뒤 호출이 채택할 수 있어 제외
           await orphanAbandonedDocs(
             tx as DbLike,
             orderId,
             docType,
             null,
+            minExpiry(),
             actorId,
           );
           return { kind: "stale" as const };
@@ -1453,6 +1479,7 @@ export async function draftApproval(
           orderId,
           docType,
           latest.approvalId,
+          minExpiry(),
           actorId,
         );
         return {
@@ -1502,14 +1529,18 @@ export async function draftApproval(
       sibling = await db.transaction(async (tx) => {
         await tx.execute(lockSql);
         const latest = await latestAttempt(tx as DbLike);
-        // 살아있는 기안이 있으면(다른 흐름이 성공 — in_progress는 이미 상신돼
-        // 결재선이 도는 중이고 approved는 완료) 실패를 찍지 않고 그 기안을
-        // 호출자에게 돌려준다. 이전 실패 표시가 남아 있으면 함께 지운다 —
-        // 성공한 기안이 있는 주문이 실패로 보이지 않게. 최신 행이 pending
-        // 이면 옛 행에 늦게 연결된 live 기안을 놓칠 수 있으므로 전행을 스캔한다
-        const live = isLiveAttempt(latest)
-          ? latest
-          : await findLiveAttempt(tx as DbLike);
+        // 채택 가능한 기안이 있으면(다른 흐름이 성공 — in_progress는 이미
+        // 상신돼 결재선이 도는 중이고 approved는 완료) 실패를 찍지 않고 그
+        // 기안을 호출자에게 돌려준다. 이전 실패 표시가 남아 있으면 함께
+        // 지운다 — 성공한 기안이 있는 주문이 실패로 보이지 않게. 최신 행이
+        // pending이면 옛 행에 늦게 연결된 기안을 놓칠 수 있으므로 전행을
+        // 스캔한다. 만료 임박(재사용 버퍼 이내) 문서는 돌려줘도 상신이
+        // 거부되므로 수렴 대상이 아니다
+        const live =
+          isReusableAttempt(latest, minExpiry()) ||
+          isSubmittedAttempt(latest)
+            ? latest
+            : await findLiveAttempt(tx as DbLike);
         if (live) {
           // 우리 claim 행이 아직 리스를 들고 있으면 해제한다 — 문서 없이
           // 끝난 시도가 리스를 쥐고 있으면 뒤 호출들이 그 행을 inflight로
@@ -1603,12 +1634,14 @@ export async function draftApproval(
         sibling = await db.transaction(async (tx) => {
           await tx.execute(lockSql);
           const latest = await latestAttempt(tx as DbLike);
-          // ㉠과 ㉡ 사이에 형제가 완료했을 수 있다 — 살아있는 기안을 덮지
-          // 않고, 남은 실패 표시도 함께 지운다. ㉠과 마찬가지로 최신 행만
-          // 보지 않고 전행을 스캔해 옛 행의 늦은 연결도 발견한다
-          const live = isLiveAttempt(latest)
-            ? latest
-            : await findLiveAttempt(tx as DbLike);
+          // ㉠과 ㉡ 사이에 형제가 완료했을 수 있다 — 채택 가능한 기안을
+          // 덮지 않고, 남은 실패 표시도 함께 지운다. ㉠과 마찬가지로 최신
+          // 행만 보지 않고 전행을 스캔해 옛 행의 늦은 연결도 발견한다
+          const live =
+            isReusableAttempt(latest, minExpiry()) ||
+            isSubmittedAttempt(latest)
+              ? latest
+              : await findLiveAttempt(tx as DbLike);
           if (live) {
             await tx
               .update(schema.purchaseOrders)

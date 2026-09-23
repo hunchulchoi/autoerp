@@ -2941,11 +2941,83 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     );
   });
 
-  it("만료 임박 재기안의 새 POST가 실패해 옛 문서로 수렴하면 고아 감사를 남기지 않는다", async () => {
+  it("진행 중인 새 시도가 있으면 만료 임박 옛 문서로 성급히 수렴하지 않는다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
     await attachPdf(o.id);
-    // drafted + 1분 뒤 만료 — 재기안 대상이지만 아직 살아있는 문서
+    // 옛 행: 문서는 연결됐지만 1분 뒤 만료 — 재사용 버퍼(5분) 이내라
+    // 채택 불가. 이 문서를 돌려주면 상신 시 콜백이 거부되고, 새 시도
+    // 완료 뒤에는 고아로 마킹된다
+    const [att1] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "n1",
+        stateExpiresAt: new Date(Date.now() + 60_000),
+        approvalId: "AID-EXPIRING",
+        approvalKey: "K1",
+        popupUrl: "http://mock.test/popup-old",
+        status: "drafted",
+      })
+      .returning();
+    // 최신 행: 다른 호출이 지금 기안 HTTP를 치는 중
+    const [att2] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 2,
+        stateNonce: "n2",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        leaseToken: "tok-2",
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const p = draftApproval(
+      db,
+      storage,
+      makeHiworks(okHandler, calls),
+      o.id,
+      "order",
+      opts,
+    );
+    void p.catch(() => {});
+    // 대기 중에 진행 중이던 시도가 완료된다
+    await new Promise((r) => setTimeout(r, 600));
+    await db
+      .update(schema.approvalAttempts)
+      .set({
+        approvalId: "AID-NEW",
+        approvalKey: "K2",
+        popupUrl: "http://mock.test/popup-new",
+        leaseExpiresAt: null,
+      })
+      .where(eq(schema.approvalAttempts.id, att2.id));
+    const res = await p;
+    // 새 문서로 수렴한다 — 만료 임박 옛 문서를 돌려주지 않는다
+    expect(res.approvalId).toBe("AID-NEW");
+    expect(calls).toHaveLength(0);
+    // 채택 확정 뒤 옛 문서는 고아로 추적된다
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const orphan = audits.find((a) => a.action === "approval.draft_orphan");
+    expect(
+      (orphan?.detail as { approvalId?: string } | undefined)?.approvalId,
+    ).toBe("AID-EXPIRING");
+    void att1;
+  });
+
+  it("만료 임박 옛 문서는 수렴 대상이 아니다 — 재시도가 새 문서를 채택한 뒤에 고아로 추적한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // drafted + 1분 뒤 만료 — 재기안 대상이며, 버퍼 이내라 채택 불가
     await db.insert(schema.approvalAttempts).values({
       orderId: o.id,
       docType: "order",
@@ -2958,30 +3030,48 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
       status: "drafted",
     });
     const calls: FetchCall[] = [];
-    // 새 기안 POST가 500으로 실패 — catch가 아직 살아있는 옛 문서로 수렴한다
-    const res = await draftApproval(
-      db,
-      storage,
-      makeHiworks(
-        () =>
-          Promise.resolve(
-            new Response(JSON.stringify({ error: "boom" }), { status: 500 }),
-          ),
-        calls,
-      ),
-      o.id,
-      "order",
-      opts,
+    let fail = true;
+    const hiworks = makeHiworks(
+      () =>
+        Promise.resolve(
+          fail
+            ? new Response(JSON.stringify({ error: "boom" }), { status: 500 })
+            : okHandler(),
+        ),
+      calls,
     );
-    // 수렴 결과로 돌려준 문서를 "수동 취소 대상"으로 기록하면 안 된다
-    expect(res.approvalId).toBe("AID-EXPIRING");
-    const audits = await db
+    // 새 기안 POST가 실패해도 만료 임박 옛 문서로 수렴하지 않는다 —
+    // 돌려줘도 상신 시 콜백이 거부되므로 실패로 끝내는 게 맞다
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", opts),
+    ).rejects.toThrow(/500/);
+    // 아직 아무 문서도 채택되지 않았으므로 고아 감사도 없다
+    let audits = await db
       .select()
       .from(schema.auditLogs)
       .where(eq(schema.auditLogs.orderId, o.id));
     expect(
       audits.filter((a) => a.action === "approval.draft_orphan"),
     ).toHaveLength(0);
+    // 명시적 재시도는 새 문서를 채택하고, 그제야 옛 문서를 고아로 추적한다
+    fail = false;
+    const res = await draftApproval(
+      db,
+      storage,
+      hiworks,
+      o.id,
+      "order",
+      opts,
+    );
+    expect(res.approvalId).not.toBe("AID-EXPIRING");
+    audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const orphan = audits.find((a) => a.action === "approval.draft_orphan");
+    expect(
+      (orphan?.detail as { approvalId?: string } | undefined)?.approvalId,
+    ).toBe("AID-EXPIRING");
   });
 
   it("draftLeaseMs·reclaimGraceMs가 0 이하로 깎이면 설정 오류로 거부한다", async () => {

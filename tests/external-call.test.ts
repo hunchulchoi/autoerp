@@ -383,6 +383,24 @@ describe("runExternalCall (mock)", () => {
     const s = rows[0].responseSummary as { error: string };
     expect(s.error).not.toContain("dXNlcjpTRU5USU5FTF9QQVNT");
     expect(s.error).not.toContain("SENTINEL_DIGEST");
+    // 스킴 명칭은 남는다 — 비캡처 그룹이면 "$1" 리터럴이 새어 나온다
+    // (Authorization 키 값 자체는 민감 단어로 마스킹되므로 Digest로 확인)
+    expect(s.error).toContain("Digest ***");
+    expect(s.error).not.toContain("$1");
+  });
+
+  it("URL-safe base64(-·_ 포함)의 키 없는 긴 블롭도 마스킹한다", async () => {
+    const { db, rows } = fakeDb();
+    const fn = vi
+      .fn()
+      .mockRejectedValue(
+        new Error("token blob eyJzZW5zaXRpdmUtcGF5bG9hZF9kYXRhLXZlcnlfbG9uZw"),
+      );
+    await expect(
+      runExternalCall(db as never, meta, fn, { sleep }),
+    ).rejects.toThrow();
+    const s = rows[0].responseSummary as { error: string };
+    expect(s.error).not.toContain("eyJzZW5zaXRpdmUtcGF5bG9hZF9kYXRhLXZlcnlfbG9uZw");
   });
 
   it("approval_key·키 없는 긴 base64 블롭도 마스킹한다", async () => {
