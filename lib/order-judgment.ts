@@ -218,6 +218,32 @@ export async function requestPromotion(
   });
 }
 
+/** 협의 목록 조회 — 발주 건·품목·상태로 필터한다 (모두 선택) */
+export async function listPromotions(
+  db: Pick<Db, "select">,
+  filter: {
+    orderId?: string;
+    itemId?: string;
+    status?: (typeof schema.promotionRequests.$inferSelect)["status"];
+  } = {},
+) {
+  const conds = [];
+  if (filter.orderId) {
+    conds.push(eq(schema.promotionRequests.orderId, filter.orderId));
+  }
+  if (filter.itemId) {
+    conds.push(eq(schema.promotionRequests.itemId, filter.itemId));
+  }
+  if (filter.status) {
+    conds.push(eq(schema.promotionRequests.status, filter.status));
+  }
+  return db
+    .select()
+    .from(schema.promotionRequests)
+    .where(conds.length ? and(...conds) : undefined)
+    .orderBy(schema.promotionRequests.createdAt);
+}
+
 /**
  * 협의 응답 — 요청 상태인 건만, 그리고 요청자가 아닌 사람만 응답 가능.
  * 상태 조건을 UPDATE에 포함해 동시 응답 경쟁에서 나중 응답이 덮어쓰지 않게 한다.

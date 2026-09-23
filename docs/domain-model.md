@@ -66,9 +66,9 @@ PI_WAITING → PI_RECEIVED → SEAL_DRAFTED → SEAL_IN_PROGRESS
 - **재조회 검증**: 등록 성공 응답만으로 진행 불가. `ERP_VERIFIED`만 `PDF_READY`로 전이
 - **검증 실패**: `ERP_VERIFICATION_FAILED`는 재검증(`ERP_REGISTERING`)만 허용 — 전표가 이미 존재하므로 되돌리기·건너뛰기 불가. 재검증 시 `slipNo`가 있으면 `ERP_REGISTER` 재실행 금지(`ERP_VERIFY`만 허용)
 - **결재 반려**: `*_REJECTED`는 ERP 전표를 되돌리지 않음. 처리 방식은 고객 협의 후 확정 — 코드상 수습 종결 `CANCELED`로만 빠진다
-- **선금 배정**: PI 날인 승인(`pi_seal` complete)으로 `ADVANCE_SCHEDULED`에 진입하는 전이에서 `advanceAmount`(합계×공장 선금비율)·`advanceRequestDate`(승인일+공장 선금일)를 같은 트랜잭션으로 배정. 일 4건 송금 분산은 별도 단계
+- **선금 배정**: PI 날인 승인(`pi_seal` complete)으로 `ADVANCE_SCHEDULED`에 진입하는 전이에서 `advanceAmount`(합계×공장 선금비율)·`advanceRequestDate`를 같은 트랜잭션으로 배정. 요청일은 `advance_request_dates` 일자 카운터로 일 4건 한도 내 가장 빠른 날에 원자 배정
 - **취소**: ERP 등록 전(`DRAFT`/`PENDING_CONFIRM`)과 반려 수습 후에만 가능
-- **구현 범위**: 메일 발송·PI 수신·날인·선금까지 전 구간 구현됨. 요청일 분산(일 4건)·반품 보정은 후속 이슈
+- **구현 범위**: 메일 발송·PI 수신·날인·선금·송금일 분산까지 전 구간 구현됨
 - **명칭**: 스펙 문서 간 `FAILED_VERIFICATION`(main/03)과 `ERP_VERIFICATION_FAILED`(04-mock)가 혼재 — 본 구현은 Mock API 계약서 기준 `ERP_VERIFICATION_FAILED` 사용
 
 ## 실패 단계 보존 (failedStep)

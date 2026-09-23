@@ -28,6 +28,7 @@
 - `reconcileImport(db, importId, {from, to, threshold?})` —
   - 없는 importId는 `not found` 오류. 라인은 품목별로 합산해 대조(중복 라인 방어).
   - `excelQty` vs `derivedQty`(netOutbound), `diff`, `diffPct`, `flagged`(|diffPct| > threshold, 기본 10%), `incomplete`(역산 관측 불완전 표시).
+  - `returnsObserved` — 가용 제외 창고로 들어와 재고로 돌아오지 않은 반품 관측량. 차이가 반품에서 비롯됐는지 구분해 보여준다(품목별 구분).
 - `diffPct` — 엑셀 0이고 역산 있으면 `Infinity` (JSON 직렬화 시 null이 되므로 API 경계에서 처리 필요).
 
 ## 설계 결정

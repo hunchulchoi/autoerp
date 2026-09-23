@@ -7,6 +7,7 @@ import {
   applyAdjustment,
   getOpenOrderQty,
   judge,
+  listPromotions,
   OPEN_ORDER_STATUSES,
   requestPromotion,
   respondPromotion,
@@ -542,5 +543,47 @@ describe.skipIf(!hasDb)("프로모션 협의·기발주량 (실DB)", () => {
     await expect(
       requestPromotion(db, { itemId: ids.item!, requestedBy: ids.user!, qty: 1.5 }),
     ).rejects.toThrow("positive integer");
+  });
+
+  it("listPromotions는 발주·품목·상태로 협의를 조회한다", async () => {
+    const o = await makeOrder("CONFIRMED");
+    const r1 = await requestPromotion(db, {
+      orderId: o.id,
+      itemId: ids.item!,
+      requestedBy: ids.user!,
+      qty: 10,
+    });
+    const r2 = await requestPromotion(db, {
+      orderId: o.id,
+      itemId: ids.item!,
+      requestedBy: ids.user!,
+      qty: 20,
+    });
+    const r3 = await requestPromotion(db, {
+      itemId: ids.item!,
+      requestedBy: ids.user!,
+      qty: 30,
+    });
+    promoIds.push(r1.id, r2.id, r3.id);
+    await respondPromotion(db, r2.id, {
+      respondedBy: ids.user2!,
+      accept: false,
+    });
+
+    const forOrder = await listPromotions(db, { orderId: o.id });
+    expect(forOrder.map((r) => r.id).sort()).toEqual([r1.id, r2.id].sort());
+
+    const pending = await listPromotions(db, { status: "requested" });
+    expect(pending.map((r) => r.id)).toContain(r1.id);
+    expect(pending.map((r) => r.id)).toContain(r3.id);
+    expect(pending.map((r) => r.id)).not.toContain(r2.id);
+
+    // 같은 품목의 다른 테스트 반려 건이 섞일 수 있어 membership으로 본다
+    const forItem = await listPromotions(db, {
+      itemId: ids.item!,
+      status: "rejected",
+    });
+    expect(forItem.map((r) => r.id)).toContain(r2.id);
+    expect(forItem.map((r) => r.id)).not.toContain(r1.id);
   });
 });

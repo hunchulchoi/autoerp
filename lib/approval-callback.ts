@@ -145,6 +145,39 @@ const SEOUL_DATE = new Intl.DateTimeFormat("en-CA", {
   timeZone: "Asia/Seoul",
 });
 
+/** 같은 날 해외 송금 요청 한도 — 공고의 "하루 해외 송금 4건" */
+const MAX_DAILY_REMITTANCE = 4;
+
+/**
+ * 선금 요청일을 배정한다 — baseDate부터 하루씩 미뤄가며
+ * `advance_request_dates`의 일자 카운터를 원자적으로 하나 쓴다.
+ * ON CONFLICT의 조건부 UPDATE(`used_count < 한도`)로 주문 간 동시 승인이
+ * 같은 일자에 4건을 초과해 배정되지 않게 한다.
+ * 반드시 트랜잭션 안에서 호출한다 — 전이 롤백 시 슬롯도 함께 풀린다.
+ */
+async function allocateAdvanceDate(
+  tx: Pick<Db, "execute">,
+  baseDate: string,
+): Promise<{ date: string; bumped: boolean }> {
+  let d = baseDate;
+  for (let i = 0; i < 370; i++) {
+    const rows = await tx.execute(sql`
+      INSERT INTO advance_request_dates (request_date, used_count)
+      VALUES (${d}::date, 1)
+      ON CONFLICT (request_date)
+      DO UPDATE SET used_count = advance_request_dates.used_count + 1
+      WHERE advance_request_dates.used_count < ${MAX_DAILY_REMITTANCE}
+      RETURNING request_date
+    `);
+    if ((rows as unknown as unknown[]).length > 0) {
+      return { date: d, bumped: d !== baseDate };
+    }
+    const [y, m, dd] = d.split("-").map(Number);
+    d = new Date(Date.UTC(y, m - 1, dd + 1)).toISOString().slice(0, 10);
+  }
+  throw new Error(`advance request date allocation exhausted from ${baseDate}`);
+}
+
 const DOC_LABEL: Record<ApprovalDocType, string> = {
   order: "발주 품의",
   pi_seal: "PI 명판 날인",
@@ -540,9 +573,8 @@ export async function handleApprovalCallback(
     } else {
       if (path.length) {
         // PI 날인 승인 → 선금 요청 배정: 공장별 선금 비율·선금일로
-        // 요청액·요청일을 계산한다. 요청일은 날인 승인 처리일 +
-        // 공장 선금일(고객 확인 전 기본 해석). 일 4건 송금 한도
-        // 분산은 별도 단계에서 요청일을 조정한다
+        // 요청액·요청일을 계산하고, 요청일은 일 해외 송금 4건 한도를
+        // 넘지 않는 가장 빠른 날로 분산한다
         let advancePatch: {
           advanceAmount: number | null;
           advanceRequestDate: string;
@@ -559,6 +591,13 @@ export async function handleApprovalCallback(
             // 요청일은 업무 기준일(Asia/Seoul) — 서버 TZ(UTC 컨테이너 등)에
             // 관계없이 "현재+선금일" 시점의 서울 일자로 고정한다
             const ds = SEOUL_DATE.format(req);
+            // 재승인(문서 취소→재기안→승인)이면 이전에 배정된 요청일·
+            // 슬롯을 재사용한다 — 다시 배정하면 옛 슬롯이 새고 새 슬롯을
+            // 하나 더 먹는다
+            const alloc = curOrder.advanceRequestDate
+              ? { date: curOrder.advanceRequestDate, bumped: false }
+              : await allocateAdvanceDate(tx, ds);
+            if (alloc.bumped) detail.advanceRequestBase = ds;
             // 합계가 없는 건은 라인 합계로 폴백한다 — null로 두면
             // advance 기안 가드에 걸려 선금 요청을 만들 수 없다.
             // 라인도 없으면 null이 남아 기안 단계에서 걸러진다
@@ -580,7 +619,7 @@ export async function handleApprovalCallback(
                 base != null
                   ? Math.round(base * factory.advanceRatio * 100) / 100
                   : null,
-              advanceRequestDate: ds,
+              advanceRequestDate: alloc.date,
             };
             detail.advanceAmount = advancePatch.advanceAmount;
             detail.advanceRequestDate = advancePatch.advanceRequestDate;

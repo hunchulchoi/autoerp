@@ -1,7 +1,7 @@
 # PI 명판 날인·선금 지급 요청 흐름
 
-이슈: ORDERAUTO-14 — PI 수신 이후의 결재 2종(PI 명판 날인 → 선금 지급 요청)과
-선금 스케줄 계산. 선금 요청일의 일 4건 송금 한도 분산은 ORDERAUTO-15 범위다.
+이슈: ORDERAUTO-14·15 — PI 수신 이후의 결재 2종(PI 명판 날인 → 선금 지급
+요청), 선금 스케줄 계산, 일 4건 송금 한도 분산.
 
 ## 흐름
 
@@ -34,7 +34,8 @@ pi_seal `complete` 콜백이 재조회 대조를 통과해 주문이 `ADVANCE_SC
   `orderLines.lineAmount` 합계로 폴백한다 — null로 두면 advance 기안 가드에
   걸려 선금 요청을 만들 수 없기 때문이다. 라인도 없으면 null이 남고
   기안 단계에서 걸러진다(빈 합계를 0원으로 배정하면 0원 기안이 생긴다)
-- `advanceRequestDate` = 날인 승인 처리일 + `factories.advanceDays`.
+- `advanceRequestDate` = 날인 승인 처리일 + `factories.advanceDays`를
+  기준으로, **일 해외 송금 4건 한도를 넘지 않는 가장 빠른 날**로 분산한다.
   업무 기준일은 `Asia/Seoul`로 고정 — 서버 TZ(UTC 컨테이너)에 관계없이
   같은 날짜가 나온다. "선금일"의 기준 시점(PI 접수일인지 날인 승인일인지)은
   공고에 명시가 없어 날인 승인일 기준으로 구현 — **고객 확인 필요 항목**
@@ -50,10 +51,28 @@ pi_seal `complete` 콜백이 재조회 대조를 통과해 주문이 `ADVANCE_SC
 - 전이를 건너뛴 경우(stale attempt·stale event·no path)에는 배정하지 않는다
   — 실제로 `ADVANCE_SCHEDULED`에 진입한 전이에만 귀속된다
 
+## 요청일 분산 (일 4건 송금 한도, ORDERAUTO-15)
+
+`allocateAdvanceDate`가 기준일(승인일+선금일)부터 하루씩 미뤄가며
+`advance_request_dates` 일자 카운터를 원자적으로 하나 쓴다:
+
+```sql
+INSERT ... ON CONFLICT (request_date)
+DO UPDATE SET used_count = used_count + 1
+WHERE used_count < 4 RETURNING request_date
+```
+
+- 조건부 UPDATE가 원자적이라 서로 다른 발주 건의 동시 승인이 같은 날에
+  4건을 초과해 배정되지 않는다 (주문 advisory 잠금은 건별이라 카운터가
+  직렬화 지점)
+- 슬롯 소비는 전이와 같은 트랜잭션 — 전이 롤백 시 슬롯도 함께 풀린다
+- 재승인(날인 문서 취소→재기안→승인)은 이미 배정된 요청일을 재사용해
+  슬롯을 추가로 먹지 않는다
+- 분산으로 미뤄지면 콜백 감사 detail에 `advanceRequestBase`(원래 기준일)가
+  남아 기준→배정 이동을 추적할 수 있다
+- 반려·취소로 사용하지 않게 된 슬롯은 반환하지 않는다 — 한도가 과도하게
+  잡히는 방향(안전 쪽)이며 수동 정리 가능
+
 ## 남은 것 (이후 이슈/실연동)
 
-- **요청일 분산(ORDERAUTO-15)**: 같은 날 해외 송금 요청 4건 한도 —
-  `advance_request_dates` 카운터로 초과 일자는 다음 영업일로 밀어 배정한다.
-  현재는 공장 선금일 그대로 배정
-- 반품 보정·영업 협의 반영도 ORDERAUTO-15 범위
 - 잔금 지급 이후 흐름은 공고상 범위 밖

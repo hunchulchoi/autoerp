@@ -290,6 +290,7 @@ describe.skipIf(!hasDb)("판매 엑셀 업로드·대조 (실DB)", () => {
         excelQty: 33,
         derivedQty: 25,
         diff: -8,
+        returnsObserved: 5, // 재고로 돌아오지 않는 반품 관측량
         incomplete: false,
       });
       expect(rec[0].flagged).toBe(true); // |diffPct|≈24% > 10%

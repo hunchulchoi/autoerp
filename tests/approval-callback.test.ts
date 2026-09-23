@@ -631,6 +631,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
   });
 
   it("pi_seal 승인 시 공장 선금비율·선금일로 요청액·요청일을 계산한다", async () => {
+    await clearAdvanceDates(10);
     const pi = await drafted("pi_seal", "complete");
     const hiworks = makeHiworks(remoteHandler("complete"));
     const res = await handleApprovalCallback(
@@ -653,6 +654,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
   });
 
   it("pi_seal 승인 시 선금 비율 0이면 요청액 0으로 배정한다", async () => {
+    await clearAdvanceDates();
     const [f0] = await db
       .insert(schema.factories)
       .values({
@@ -704,6 +706,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
   });
 
   it("합계가 없는 건은 라인 합계로 선금 요청액을 계산한다", async () => {
+    await clearAdvanceDates(10);
     const o = await makeOrder("SEAL_IN_PROGRESS", { totalAmount: null });
     await makeLine(o.id); // lineAmount 50,000
     const [att] = await db
@@ -762,6 +765,157 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     // 빈 라인 합계를 0원으로 배정하면 0원 선금 기안이 만들어진다 — null 유지
     expect(after.advanceAmount).toBeNull();
     expect(after.advanceRequestDate).toBeTruthy();
+  });
+
+  /** SEAL_IN_PROGRESS 주문 + 진행 중 pi_seal 시도를 시드한다 */
+  async function sealInProgress(
+    factoryId: string,
+    extra: Partial<typeof schema.purchaseOrders.$inferInsert> = {},
+  ) {
+    const [o] = await db
+      .insert(schema.purchaseOrders)
+      .values({
+        factoryId,
+        orderDate: "2026-02-20",
+        idempotencyKey: randomUUID(),
+        status: "SEAL_IN_PROGRESS",
+        orderNo: `PO-S-${randomUUID().slice(0, 8)}`,
+        currency: "KRW",
+        totalAmount: 50_000,
+        ...extra,
+      })
+      .returning();
+    orderIds.push(o.id);
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "pi_seal",
+        attemptNo: 1,
+        status: "in_progress",
+        approvalId: `AID-${randomUUID().slice(0, 6)}`,
+        approvalKey: "KEY-S",
+        stateNonce: randomUUID(),
+        stateExpiresAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    return { o, att };
+  }
+
+  async function makeFactory(
+    extra: Partial<typeof schema.factories.$inferInsert> = {},
+  ) {
+    const [f] = await db
+      .insert(schema.factories)
+      .values({
+        code: `D${Date.now() % 100000}-${randomUUID().slice(0, 4)}`,
+        name: "당일공장",
+        contactEmail: "d@test.local",
+        advanceRatio: 0.3,
+        advanceDays: 0,
+        ...extra,
+      })
+      .returning();
+    return f;
+  }
+
+  /** 일자 카운터는 테스트 간 공유되므로 관련 날짜를 먼저 비운다 */
+  async function clearAdvanceDates(daysAhead = 4) {
+    const dates = Array.from(
+      { length: daysAhead },
+      (_, i) => seoulDates(i)[0],
+    );
+    await db
+      .delete(schema.advanceRequestDates)
+      .where(inArray(schema.advanceRequestDates.requestDate, dates));
+  }
+
+  it("같은 날 송금 요청이 4건을 넘으면 다음 날로 배정한다", async () => {
+    await clearAdvanceDates();
+    const today = seoulDates(0)[0];
+    await db
+      .insert(schema.advanceRequestDates)
+      .values({ requestDate: today, usedCount: 4 })
+      .onConflictDoUpdate({
+        target: schema.advanceRequestDates.requestDate,
+        set: { usedCount: 4 },
+      });
+    const f0 = await makeFactory();
+    const { o, att } = await sealInProgress(f0.id);
+
+    const hiworks = makeHiworks(remoteHandler("complete"));
+    await handleApprovalCallback(
+      db,
+      hiworks,
+      cbQuery(o, att, "complete"),
+      { stateSecret: SECRET },
+    );
+
+    const after = await getOrder(o.id);
+    expect(after.status).toBe("ADVANCE_SCHEDULED");
+    expect(seoulDates(1)).toContain(after.advanceRequestDate);
+    // 오늘 카운터는 4를 넘지 않고 내일 슬롯을 1개 쓴다
+    const rows = await db
+      .select()
+      .from(schema.advanceRequestDates)
+      .where(eq(schema.advanceRequestDates.requestDate, after.advanceRequestDate!));
+    expect(rows[0]?.usedCount).toBe(1);
+  });
+
+  it("동시 날인 승인도 같은 날 송금 4건을 넘기지 않는다", async () => {
+    await clearAdvanceDates();
+    const f0 = await makeFactory();
+    const pairs = await Promise.all(
+      Array.from({ length: 6 }, () => sealInProgress(f0.id)),
+    );
+    const hiworks = makeHiworks(remoteHandler("complete"));
+    await Promise.all(
+      pairs.map(({ o, att }) =>
+        handleApprovalCallback(
+          db,
+          hiworks,
+          cbQuery(o, att, "complete"),
+          { stateSecret: SECRET },
+        ),
+      ),
+    );
+
+    for (const { o } of pairs) {
+      expect((await getOrder(o.id)).status).toBe("ADVANCE_SCHEDULED");
+    }
+    const counts = await db.select().from(schema.advanceRequestDates);
+    for (const row of counts) {
+      expect(row.usedCount).toBeLessThanOrEqual(4);
+    }
+    // 6건이 오늘(4)+내일(2)로 나뉘어 배정된다
+    const today = seoulDates(0)[0];
+    const tmr = seoulDates(1)[0];
+    const map = new Map(counts.map((r) => [r.requestDate, r.usedCount]));
+    expect(map.get(today)).toBe(4);
+    expect(map.get(tmr)).toBe(2);
+  });
+
+  it("재승인은 기존 요청일을 유지하고 슬롯을 추가로 소비하지 않는다", async () => {
+    const f0 = await makeFactory();
+    // 취소 후 재기안·재승인된 건 — 이전 배정일이 남아 있다
+    const { o, att } = await sealInProgress(f0.id, {
+      advanceRequestDate: "2020-01-01",
+      advanceAmount: 9999,
+    });
+
+    const hiworks = makeHiworks(remoteHandler("complete"));
+    await handleApprovalCallback(
+      db,
+      hiworks,
+      cbQuery(o, att, "complete"),
+      { stateSecret: SECRET },
+    );
+
+    const after = await getOrder(o.id);
+    expect(after.status).toBe("ADVANCE_SCHEDULED");
+    expect(after.advanceRequestDate).toBe("2020-01-01");
+    const counts = await db.select().from(schema.advanceRequestDates);
+    expect(counts.find((r) => r.requestDate === "2020-01-01")).toBeUndefined();
   });
 
   it("알림 발송이 실패해도 전이·수신 결과는 유지된다", async () => {

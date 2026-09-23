@@ -292,6 +292,9 @@ export interface ReconcileRow {
   derivedQty: number;
   diff: number;
   diffPct: number;
+  /** 가용 제외 창고로 들어와 재고로 돌아오지 않은 반품 관측량 — 차이가
+   *  반품에서 비롯됐는지 구분해 보여준다 */
+  returnsObserved: number;
   flagged: boolean;
   /** 역산 관측 불완전(스냅샷 공백·부족) — 차이 해석 시 주의 표시용 */
   incomplete: boolean;
@@ -348,6 +351,7 @@ export async function reconcileImport(
       derivedQty: d.netOutbound,
       diff: d.netOutbound - qty,
       diffPct: pct,
+      returnsObserved: d.returnsObserved,
       flagged: Math.abs(pct) > threshold,
       incomplete: d.incomplete,
     };
