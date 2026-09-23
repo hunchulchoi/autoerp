@@ -26,6 +26,7 @@ export const AUDIT_ACTIONS = [
   "mail.failed", // 공장 메일 발송 실패 (재시도 가능)
   "step.retried", // 실패 단계 재실행
   "pi.received", // PI 접수 (수신 주소 또는 업로드)
+  "pi.rejected", // PI 수신 거부 — 수신 주소·발신자·파일 형식 불일치
   "advance.scheduled", // 선금 요청일 배정 (일 4건 분산)
 ] as const;
 

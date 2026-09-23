@@ -183,6 +183,64 @@ export class HiworksAdapter {
     );
   }
 
+  /**
+   * 메일 발송 — POST /mail/send. Mock 계약은 attachment 필드를 거부해
+   * 실제 API 제약을 드러낸다 — 본문에 링크를 넣어 보낸다.
+   * 응답의 거부 수신자 목록(invalid/rejected/failed)이 비어 있지 않으면
+   * 실패로 돌려준다 — 호출부는 부분 성공도 재시도 가능 실패로 본다.
+   */
+  async sendMail(
+    input: {
+      to: string;
+      userId?: string;
+      cc?: string[];
+      bcc?: string[];
+      subject: string;
+      content: string;
+      saveSentMail?: boolean;
+    },
+    meta: CallMeta,
+  ): Promise<{ delivered: string[]; rejected: string[] }> {
+    const res = await runExternalCall(
+      this.db,
+      {
+        provider: "hiworks",
+        operation: meta.operation,
+        correlationId: meta.correlationId,
+        idempotencyKey: meta.idempotencyKey,
+        orderId: meta.orderId ?? null,
+        requestSummary: { to: input.to, subject: input.subject },
+      },
+      () =>
+        this.rawFetch("/mail/send", {
+          method: "POST",
+          body: {
+            to: input.to,
+            user_id: input.userId,
+            cc: input.cc,
+            bcc: input.bcc,
+            subject: input.subject,
+            content: input.content,
+            save_sent_mail: input.saveSentMail,
+          },
+        }),
+      this.cfg.retry,
+    );
+    const list = (v: unknown) =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+    const rejected = [
+      ...list(res.invalid),
+      ...list(res.rejected),
+      ...list(res.failed),
+    ];
+    const delivered = [
+      ...list(res.sent),
+      ...list(res.delivered),
+      ...(rejected.length === 0 ? [input.to] : []),
+    ];
+    return { delivered, rejected };
+  }
+
   /** 문서 상태 재조회 — 콜백만 믿지 않고 대조할 때 사용 (#12) */
   async getDocument(
     approvalId: string,
