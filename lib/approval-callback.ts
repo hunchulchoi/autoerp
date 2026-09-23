@@ -534,6 +534,37 @@ export async function handleApprovalCallback(
       detail.to = target;
     } else {
       if (path.length) {
+        // PI 날인 승인 → 선금 요청 배정: 공장별 선금 비율·선금일로
+        // 요청액·요청일을 계산한다. 요청일은 날인 승인 처리일 +
+        // 공장 선금일(고객 확인 전 기본 해석). 일 4건 송금 한도
+        // 분산은 별도 단계에서 요청일을 조정한다
+        let advancePatch: {
+          advanceAmount: number | null;
+          advanceRequestDate: string;
+        } | null = null;
+        if (docType === "pi_seal" && event === "complete") {
+          const [factory] = await tx
+            .select()
+            .from(schema.factories)
+            .where(eq(schema.factories.id, curOrder.factoryId))
+            .limit(1);
+          if (factory) {
+            const req = new Date();
+            req.setDate(req.getDate() + factory.advanceDays);
+            // date 컬럼은 로컬 일자 기준 — toISOString(UTC)과 혼용하면
+            // 자정 경계에서 하루 어긋난다
+            const ds = `${req.getFullYear()}-${String(req.getMonth() + 1).padStart(2, "0")}-${String(req.getDate()).padStart(2, "0")}`;
+            advancePatch = {
+              advanceAmount:
+                curOrder.totalAmount != null
+                  ? curOrder.totalAmount * factory.advanceRatio
+                  : null,
+              advanceRequestDate: ds,
+            };
+            detail.advanceAmount = advancePatch.advanceAmount;
+            detail.advanceRequestDate = advancePatch.advanceRequestDate;
+          }
+        }
         await tx
           .update(schema.purchaseOrders)
           .set({
@@ -547,11 +578,23 @@ export async function handleApprovalCallback(
               curOrder.failedStep === "CALLBACK_VERIFY"
                 ? null
                 : curOrder.lastError,
+            ...(advancePatch ?? {}),
             updatedAt: new Date(),
           })
           .where(eq(schema.purchaseOrders.id, orderId));
         transitioned = true;
         if (path.length > 1) detail.path = [curOrder.status, ...path];
+        if (advancePatch) {
+          await recordAudit(tx, {
+            orderId,
+            action: "advance.scheduled",
+            detail: {
+              attemptId: attempt.id,
+              advanceAmount: advancePatch.advanceAmount,
+              advanceRequestDate: advancePatch.advanceRequestDate,
+            },
+          });
+        }
       } else {
         detail.skipped = "already_at_target";
       }

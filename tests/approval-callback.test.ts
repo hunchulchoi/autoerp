@@ -620,6 +620,88 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     expect((await getOrder(adv.order.id)).status).toBe("CLOSED");
   });
 
+  it("pi_seal 승인 시 공장 선금비율·선금일로 요청액·요청일을 계산한다", async () => {
+    const pi = await drafted("pi_seal", "complete");
+    const hiworks = makeHiworks(remoteHandler("complete"));
+    const res = await handleApprovalCallback(
+      db,
+      hiworks,
+      cbQuery(pi.order, pi.attempt, "complete"),
+      { stateSecret: SECRET },
+    );
+
+    expect(res.accepted).toBe(true);
+    const o = await getOrder(pi.order.id);
+    expect(o.status).toBe("ADVANCE_SCHEDULED");
+    // 공장 advanceRatio=0.3 × totalAmount 50,000
+    expect(o.advanceAmount).toBeCloseTo(15_000);
+    // 요청일 = 승인 처리일 + advanceDays(7일)
+    const expectDates = [0, 1].map((d) => {
+      const t = new Date();
+      t.setDate(t.getDate() + 7 + d);
+      return t.toISOString().slice(0, 10);
+    });
+    expect(expectDates).toContain(o.advanceRequestDate);
+
+    const actions = (await auditActions(pi.order.id)).map((r) => r.action);
+    expect(actions).toContain("advance.scheduled");
+  });
+
+  it("pi_seal 승인 시 선금 비율 0이면 요청액 0으로 배정한다", async () => {
+    const [f0] = await db
+      .insert(schema.factories)
+      .values({
+        code: `Z${Date.now() % 100000}`,
+        name: "선금없음공장",
+        contactEmail: "z@test.local",
+        advanceRatio: 0,
+        advanceDays: 0,
+      })
+      .returning();
+    const [o] = await db
+      .insert(schema.purchaseOrders)
+      .values({
+        factoryId: f0.id,
+        orderDate: "2026-02-20",
+        idempotencyKey: randomUUID(),
+        status: "SEAL_IN_PROGRESS",
+        orderNo: `PO-Z-${randomUUID().slice(0, 8)}`,
+        currency: "KRW",
+        totalAmount: 50_000,
+      })
+      .returning();
+    orderIds.push(o.id);
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "pi_seal",
+        attemptNo: 1,
+        status: "in_progress",
+        approvalId: "AID-Z",
+        approvalKey: "KEY-Z",
+        stateNonce: randomUUID(),
+        stateExpiresAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    const hiworks = makeHiworks(remoteHandler("complete"));
+    await handleApprovalCallback(
+      db,
+      hiworks,
+      cbQuery(o, att, "complete"),
+      { stateSecret: SECRET },
+    );
+
+    const after = await getOrder(o.id);
+    expect(after.status).toBe("ADVANCE_SCHEDULED");
+    expect(after.advanceAmount).toBe(0);
+    const today = new Date().toISOString().slice(0, 10);
+    const tomorrow = new Date(Date.now() + 86400_000)
+      .toISOString()
+      .slice(0, 10);
+    expect([today, tomorrow]).toContain(after.advanceRequestDate);
+  });
+
   it("알림 발송이 실패해도 전이·수신 결과는 유지된다", async () => {
     const { order, attempt } = await drafted("order", "complete");
     const handler = (call: FetchCall) => {
