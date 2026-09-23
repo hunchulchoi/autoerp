@@ -2,12 +2,31 @@ import { randomUUID } from "crypto";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { createDb, schema } from "../db";
 import { ingestPiMail, uploadPi } from "../lib/pi-receive";
-import { createLocalFileStorage } from "../lib/order-pdf";
+import {
+  createLocalFileStorage,
+  type FileStorage,
+} from "../lib/order-pdf";
 import { hasDb } from "./env";
+
+// 보상 삭제 검증용 — 트랜잭션 안의 감사 insert를 카운터만큼 실패시킨다
+const flags = vi.hoisted(() => ({ failAudits: 0 }));
+vi.mock("../lib/audit", async (importOriginal) => {
+  const orig = await importOriginal<typeof import("../lib/audit")>();
+  return {
+    ...orig,
+    recordAudit: async (db: unknown, entry: never) => {
+      if (flags.failAudits > 0) {
+        flags.failAudits--;
+        throw new Error("audit insert failed (sentinel)");
+      }
+      return orig.recordAudit(db as never, entry);
+    },
+  };
+});
 
 const INBOX = "pi@autoerp.test";
 
@@ -438,5 +457,52 @@ describe.skipIf(!hasDb)("PI 수신·업로드 (실DB)", () => {
     );
     expect(res2.accepted).toBe(false);
     if (!res2.accepted) expect(res2.reason).toBe("invalid_file");
+  });
+
+  it("RFC5322 '표시이름 <주소>' 형태의 수신지·발신자도 접수한다", async () => {
+    const order = await makeOrder("PI_WAITING");
+    const res = await ingestPiMail(
+      db,
+      storage,
+      {
+        ...mailTo(order),
+        to: "PI 수신함 <pi@autoerp.test>",
+        from: "PI테스트공장 <factory@test.local>",
+      },
+      { piInbox: INBOX },
+    );
+    expect(res.accepted).toBe(true);
+    if (!res.accepted) return;
+    expect(res.orderId).toBe(order.id);
+    expect((await getOrder(order.id)).status).toBe("PI_RECEIVED");
+  });
+
+  it("트랜잭션이 롤백되면 업로드된 스토리지 객체를 보상 삭제한다", async () => {
+    const order = await makeOrder("PI_WAITING");
+    const deleted: string[] = [];
+    const spyStorage: FileStorage = {
+      ...storage,
+      delete: async (k: string) => {
+        deleted.push(k);
+        await storage.delete(k);
+      },
+    };
+    flags.failAudits = 1; // pi.received 감사 insert 실패 → tx 롤백
+    await expect(
+      uploadPi(
+        db,
+        spyStorage,
+        order.id,
+        { fileName: "pi.pdf", body: VALID_PDF },
+        { actorId: ids.manager },
+      ),
+    ).rejects.toThrow();
+    // put된 객체가 delete로 보상 삭제됐고 파일 행도 남지 않는다
+    expect(deleted.some((k) => k.includes(`orders/${order.id}/pi-`))).toBe(
+      true,
+    );
+    expect((await files(order.id)).filter((f) => f.kind === "pi")).toHaveLength(
+      0,
+    );
   });
 });

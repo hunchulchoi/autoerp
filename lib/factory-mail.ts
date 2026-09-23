@@ -34,6 +34,12 @@ export interface SendFactoryMailOptions {
   /** PI 전용 수신 주소 — 본문에 명시해 공장 회신이 여기로 오게 한다 */
   piInbox: string;
   linkTtlMs?: number;
+  /**
+   * 발송 클레임(mail_sends result="sending")의 리스 — 이 시간이 지나면
+   * 다른 호출이 회수해 같은 멱등키로 재POST한다. hiworks fetchTimeoutMs
+   * + 여유보다 길어야 한다(기본 60초).
+   */
+  claimLeaseMs?: number;
   actorId?: string | null;
 }
 
@@ -82,6 +88,29 @@ export function verifyDownloadLink(
   return { ok: true };
 }
 
+type MailSendRow = typeof schema.mailSends.$inferSelect;
+
+type MailClaim =
+  | {
+      kind: "claimed";
+      row: MailSendRow;
+      to: string;
+      subject: string;
+      content: string;
+      fileId: string;
+      linkExpiresAt: Date;
+    }
+  | { kind: "deduped"; sent: MailSendRow }
+  | { kind: "in_flight" };
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * 발송은 두 단계다 — claim(커밋된 mail_sends result="sending" 행) → POST →
+ * finalize. POST가 트랜잭션 밖에 있어야 claim이 커밋돼 남으므로, 첫
+ * 트랜잭션 롤백~복구 사이의 잠금 공백에 동시 호출이 재POST하는 일이 없다.
+ * 호출자가 POST 중 죽으면 claim은 리스 만료 후 다른 호출이 회수한다.
+ */
 export async function sendFactoryMail(
   db: DbLike,
   hiworks: HiworksAdapter,
@@ -89,24 +118,12 @@ export async function sendFactoryMail(
   opts: SendFactoryMailOptions,
 ): Promise<SendFactoryMailResult> {
   const lockSql = sql`select pg_advisory_xact_lock(hashtextextended(${`${orderId}:order`}, 0))`;
+  const claimLeaseMs = opts.claimLeaseMs ?? 60_000;
+  const pollMs = 100;
 
-  let sentContext:
-    | {
-        to: string;
-        subject: string;
-        downloadLink: string;
-        linkExpiresAt: Date;
-        fileId: string;
-      }
-    | undefined;
-  // POST가 성공 응답을 받은 뒤(메일이 실제로 나간 뒤) 후속 DB 작업이
-  // 실패한 것인지 구분 — sentContext만으로는 호출 실패와 구분이 안 된다
-  let posted = false;
-
-  try {
-    const out = await db.transaction(async (tx) => {
-      // 발주 결재 콜백과 같은 잠금 — 취소 콜백·동시 발송과 겹치지 않는다.
-      // 잠금 안에서 POST까지 끝내야 패자가 MAIL_SENT를 보고 수렴한다.
+  const tryClaim = async (): Promise<MailClaim> =>
+    db.transaction(async (tx) => {
+      // 발주 결재 콜백과 같은 잠금 — 취소 콜백·동시 발송과 겹치지 않는다
       await tx.execute(lockSql);
       const [order] = await tx
         .select()
@@ -114,25 +131,13 @@ export async function sendFactoryMail(
         .where(eq(schema.purchaseOrders.id, orderId))
         .limit(1);
       if (!order) throw new Error(`order not found: ${orderId}`);
-      if (order.status !== "MAIL_PENDING") {
-        // 이미 발송된 건(MAIL_SENT 이후 상태)의 재호출은 발송 이력을
-        // 돌려준다 — 잠금 덕분에 패자가 여기로 수렴한다
-        const [sent] = await tx
-          .select()
-          .from(schema.mailSends)
-          .where(
-            and(
-              eq(schema.mailSends.orderId, orderId),
-              eq(schema.mailSends.result, "success"),
-            ),
-          )
-          .orderBy(desc(schema.mailSends.createdAt))
-          .limit(1);
-        if (!sent) {
-          throw new Error(
-            `메일 발송은 MAIL_PENDING 상태에서만 가능: ${order.status}`,
-          );
-        }
+      const [latest] = await tx
+        .select()
+        .from(schema.mailSends)
+        .where(eq(schema.mailSends.orderId, orderId))
+        .orderBy(desc(schema.mailSends.createdAt))
+        .limit(1);
+      if (latest?.result === "success") {
         if (order.status === "MAIL_SENT") {
           // 발송만 기록되고 PI 대기로 넘어가지 못한 잔여 건을 수렴시킨다
           await tx
@@ -145,7 +150,12 @@ export async function sendFactoryMail(
               ),
             );
         }
-        return { kind: "deduped" as const, sent };
+        return { kind: "deduped", sent: latest };
+      }
+      if (order.status !== "MAIL_PENDING") {
+        throw new Error(
+          `메일 발송은 MAIL_PENDING 상태에서만 가능: ${order.status}`,
+        );
       }
       const [pdf] = await tx
         .select()
@@ -187,204 +197,235 @@ export async function sendFactoryMail(
         `PI(Proforma Invoice)는 발주번호(${order.orderNo})를 표기해 ` +
           `${opts.piInbox} 주소로 보내 주십시오.`,
       ].join("\n");
-      sentContext = {
+
+      if (latest?.result === "sending") {
+        if (Date.now() - latest.createdAt.getTime() < claimLeaseMs) {
+          return { kind: "in_flight" };
+        }
+        // 리스가 만료된 클레임 — 소유자가 POST 중 죽었거나 결과 기록에
+        // 실패한 것이다. 같은 행을 새 클레임으로 회수한다. 원래 호출이
+        // 실제로 발송을 마쳤을 수 있으므로 같은 멱등키로 재POST한다.
+        const [row] = await tx
+          .update(schema.mailSends)
+          .set({
+            toAddress: factory.contactEmail,
+            subject,
+            downloadLink,
+            linkExpiresAt,
+            error: null,
+            createdAt: new Date(),
+          })
+          .where(
+            and(
+              eq(schema.mailSends.id, latest.id),
+              eq(schema.mailSends.result, "sending"),
+            ),
+          )
+          .returning();
+        if (!row) return { kind: "in_flight" }; // 다른 호출이 먼저 회수했다
+        return {
+          kind: "claimed",
+          row,
+          to: factory.contactEmail,
+          subject,
+          content,
+          fileId: pdf.id,
+          linkExpiresAt,
+        };
+      }
+
+      const [row] = await tx
+        .insert(schema.mailSends)
+        .values({
+          orderId,
+          toAddress: factory.contactEmail,
+          subject,
+          downloadLink,
+          linkExpiresAt,
+          result: "sending",
+        })
+        .returning();
+      return {
+        kind: "claimed",
+        row,
         to: factory.contactEmail,
         subject,
-        downloadLink,
-        linkExpiresAt,
+        content,
         fileId: pdf.id,
+        linkExpiresAt,
       };
+    });
 
+  for (;;) {
+    const claim = await tryClaim();
+    if (claim.kind === "deduped") {
+      return {
+        mailSendId: claim.sent.id,
+        to: claim.sent.toAddress,
+        subject: claim.sent.subject,
+        downloadLink: claim.sent.downloadLink ?? "",
+        linkExpiresAt: claim.sent.linkExpiresAt ?? new Date(0),
+        deduped: true,
+      };
+    }
+    if (claim.kind === "in_flight") {
+      // 진행 중인 발송이 끝나거나 클레임이 리스 만료되길 기다린다 —
+      // 만료되면 다음 스핀의 tryClaim이 회수한다
+      await sleep(pollMs);
+      continue;
+    }
+
+    // claim 행은 이미 커밋됐다 — POST는 트랜잭션 밖에서 한다
+    let posted = false;
+    let postErr: unknown;
+    try {
       const res = await hiworks.sendMail(
-        { to: factory.contactEmail, subject, content, saveSentMail: true },
+        {
+          to: claim.to,
+          subject: claim.subject,
+          content: claim.content,
+          saveSentMail: true,
+        },
         {
           operation: "mail.send",
           correlationId: randomUUID(),
           orderId,
-          idempotencyKey: `mail:${orderId}:${pdf.id}`,
+          idempotencyKey: `mail:${orderId}:${claim.fileId}`,
         },
       );
       if (res.rejected.length > 0) {
         throw new Error(`수신자 거부: ${res.rejected.join(", ")}`);
       }
       posted = true;
-      if (order.failedStep === "MAIL_SEND") {
-        await recordAudit(tx, {
-          orderId,
-          actorId: opts.actorId,
-          action: "step.retried",
-          detail: { step: "MAIL_SEND" },
-        });
-      }
-      // 발급한 만료 시각을 파일 행에 남긴다 — 서빙 route의 2차 확인용
-      await tx
-        .update(schema.orderFiles)
-        .set({ linkExpiresAt })
-        .where(eq(schema.orderFiles.id, pdf.id));
-      const [row] = await tx
-        .insert(schema.mailSends)
-        .values({
-          orderId,
-          toAddress: sentContext.to,
-          subject,
-          downloadLink,
-          linkExpiresAt,
-          result: "success",
-          sentAt: new Date(),
-        })
-        .returning();
-      // 발송 성공 = MAIL_SENT → PI_WAITING까지 원자적으로 진행한다 —
-      // 발송 직후부터 공장 회신 PI를 접수할 수 있어야 한다
-      await tx
-        .update(schema.purchaseOrders)
-        .set({ status: "MAIL_SENT", updatedAt: new Date() })
-        .where(
-          and(
-            eq(schema.purchaseOrders.id, orderId),
-            inArray(schema.purchaseOrders.status, ["MAIL_PENDING"]),
-          ),
-        );
-      await tx
-        .update(schema.purchaseOrders)
-        .set({
-          status: "PI_WAITING",
-          failedStep: null,
-          lastError: null,
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(schema.purchaseOrders.id, orderId),
-            inArray(schema.purchaseOrders.status, ["MAIL_SENT"]),
-          ),
-        );
-      await recordAudit(tx, {
-        orderId,
-        actorId: opts.actorId,
-        action: "mail.sent",
-        detail: {
-          to: sentContext.to,
-          subject,
-          fileId: pdf.id,
-          linkExpiresAt: linkExpiresAt.toISOString(),
-        },
-      });
-      return { kind: "sent" as const, row };
-    });
-
-    if (out.kind === "deduped") {
-      if (!out.sent) {
-        throw new Error("MAIL_SENT인데 발송 이력이 없다 — 데이터를 확인하라");
-      }
-      return {
-        mailSendId: out.sent.id,
-        to: out.sent.toAddress,
-        subject: out.sent.subject,
-        downloadLink: out.sent.downloadLink ?? "",
-        linkExpiresAt: out.sent.linkExpiresAt ?? new Date(0),
-        deduped: true,
-      };
+    } catch (e) {
+      postErr = e;
     }
-    return {
-      mailSendId: out.row.id,
-      to: out.row.toAddress,
-      subject: out.row.subject,
-      downloadLink: out.row.downloadLink ?? "",
-      linkExpiresAt: out.row.linkExpiresAt ?? sentContext!.linkExpiresAt,
-    };
-  } catch (e) {
-    // 발송 호출 자체가 실패한 경우만 실패를 기록한다 — 그 이후 단계(이력
-    // insert·전이·감사)의 실패는 메일이 실제로 나간 것이므로 실패 마커를
-    // 찍으면 재시도가 이중 발송한다. sentContext 유무로 구분한다.
-    if (!sentContext) throw e;
-    const ctx = sentContext;
-    // posted=false(POST 실패·수신자 거부)는 결과 불명일 수 있다 — 서버가
-    // 처리 후 응답이 끊겼을 수 있다. 실패로 기록하고 재시도하되 멱등키
-    // mail:{orderId}:{fileId}가 붙어 서버 측 중복 흡수를 돕는다.
-    const message = String(summarize(e instanceof Error ? e.message : e));
-    await db
-      .transaction(async (tx) => {
-        await tx.execute(lockSql);
-        if (posted) {
-          // 메일은 나갔지만 기록 트랜잭션이 실패 — 성공 이력을 복구한다.
-          // 재시도 시 deduped로 수렴해 이중 발송을 막는다
-          await tx
-            .update(schema.orderFiles)
-            .set({ linkExpiresAt: ctx.linkExpiresAt })
-            .where(eq(schema.orderFiles.id, ctx.fileId));
-          await tx.insert(schema.mailSends).values({
-            orderId,
-            toAddress: ctx.to,
-            subject: ctx.subject,
-            downloadLink: ctx.downloadLink,
-            linkExpiresAt: ctx.linkExpiresAt,
-            result: "success",
-            sentAt: new Date(),
-          });
-          await tx
-            .update(schema.purchaseOrders)
-            .set({
-              status: "PI_WAITING",
-              failedStep: null,
-              lastError: null,
-              updatedAt: new Date(),
-            })
-            .where(
-              and(
-                eq(schema.purchaseOrders.id, orderId),
-                inArray(schema.purchaseOrders.status, [
-                  "MAIL_PENDING",
-                  "MAIL_SENT",
-                ]),
-              ),
-            );
-          await recordAudit(tx, {
-            orderId,
-            actorId: opts.actorId,
-            action: "mail.sent",
-            detail: {
-              to: ctx.to,
-              subject: ctx.subject,
-              recovered: true,
-            },
-          });
-        } else {
-          await tx.insert(schema.mailSends).values({
-            orderId,
-            toAddress: ctx.to,
-            subject: ctx.subject,
-            downloadLink: ctx.downloadLink,
-            linkExpiresAt: ctx.linkExpiresAt,
-            result: "failed",
-            error: message,
-          });
-          const marked = await tx
-            .update(schema.purchaseOrders)
-            .set({
-              failedStep: "MAIL_SEND",
-              lastError: message,
-              updatedAt: new Date(),
-            })
-            .where(
-              and(
-                eq(schema.purchaseOrders.id, orderId),
-                inArray(schema.purchaseOrders.status, ["MAIL_PENDING"]),
-              ),
-            )
-            .returning({ id: schema.purchaseOrders.id });
-          if (marked.length > 0) {
+    // POST 실패(타임아웃·5xx)는 결과 불명일 수 있다 — 서버가 보냈을 수
+    // 있다. 실패로 기록하고 재시도하되 같은 멱등키로 재전송한다.
+    const message = postErr
+      ? String(summarize(postErr instanceof Error ? postErr.message : postErr))
+      : null;
+
+    // finalize — claim 행을 결과로 확정하고 상태를 진행한다. 실패하면
+    // claim이 sending으로 남아 리스 만료 후 다른 호출이 회수한다.
+    let finErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await db.transaction(async (tx) => {
+          await tx.execute(lockSql);
+          const [cur] = await tx
+            .select({ result: schema.mailSends.result })
+            .from(schema.mailSends)
+            .where(eq(schema.mailSends.id, claim.row.id))
+            .limit(1);
+          if (posted) {
+            if (cur?.result === "success") return; // 이미 마무리됐다
+            await tx
+              .update(schema.mailSends)
+              .set({ result: "success", sentAt: new Date(), error: null })
+              .where(eq(schema.mailSends.id, claim.row.id));
+            // 발급한 만료 시각을 파일 행에 남긴다 — 서빙 route의 2차 확인용
+            await tx
+              .update(schema.orderFiles)
+              .set({ linkExpiresAt: claim.linkExpiresAt })
+              .where(eq(schema.orderFiles.id, claim.fileId));
+            const [o] = await tx
+              .select({ failedStep: schema.purchaseOrders.failedStep })
+              .from(schema.purchaseOrders)
+              .where(eq(schema.purchaseOrders.id, orderId))
+              .limit(1);
+            if (o?.failedStep === "MAIL_SEND") {
+              await recordAudit(tx, {
+                orderId,
+                actorId: opts.actorId,
+                action: "step.retried",
+                detail: { step: "MAIL_SEND" },
+              });
+            }
+            // 발송 성공 = MAIL_SENT → PI_WAITING까지 원자적으로 진행한다 —
+            // 발송 직후부터 공장 회신 PI를 접수할 수 있어야 한다
+            await tx
+              .update(schema.purchaseOrders)
+              .set({ status: "MAIL_SENT", updatedAt: new Date() })
+              .where(
+                and(
+                  eq(schema.purchaseOrders.id, orderId),
+                  inArray(schema.purchaseOrders.status, ["MAIL_PENDING"]),
+                ),
+              );
+            await tx
+              .update(schema.purchaseOrders)
+              .set({
+                status: "PI_WAITING",
+                failedStep: null,
+                lastError: null,
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(schema.purchaseOrders.id, orderId),
+                  inArray(schema.purchaseOrders.status, ["MAIL_SENT"]),
+                ),
+              );
             await recordAudit(tx, {
               orderId,
               actorId: opts.actorId,
-              action: "mail.failed",
-              detail: { step: "MAIL_SEND", error: message },
+              action: "mail.sent",
+              detail: {
+                to: claim.to,
+                subject: claim.subject,
+                fileId: claim.fileId,
+                linkExpiresAt: claim.linkExpiresAt.toISOString(),
+              },
             });
+          } else {
+            await tx
+              .update(schema.mailSends)
+              .set({ result: "failed", error: message })
+              .where(eq(schema.mailSends.id, claim.row.id));
+            const marked = await tx
+              .update(schema.purchaseOrders)
+              .set({
+                failedStep: "MAIL_SEND",
+                lastError: message,
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(schema.purchaseOrders.id, orderId),
+                  inArray(schema.purchaseOrders.status, ["MAIL_PENDING"]),
+                ),
+              )
+              .returning({ id: schema.purchaseOrders.id });
+            if (marked.length > 0) {
+              await recordAudit(tx, {
+                orderId,
+                actorId: opts.actorId,
+                action: "mail.failed",
+                detail: { step: "MAIL_SEND", error: message },
+              });
+            }
           }
-        }
-      })
-      .catch((recordErr) =>
-        console.warn("MAIL_SEND 결과 기록 실패", orderId, recordErr),
-      );
-    throw e;
+        });
+        finErr = undefined;
+        break;
+      } catch (e) {
+        finErr = e;
+        await sleep(pollMs);
+      }
+    }
+    if (finErr) {
+      console.warn("MAIL_SEND 결과 기록 실패", orderId, finErr);
+    }
+    if (posted) {
+      return {
+        mailSendId: claim.row.id,
+        to: claim.to,
+        subject: claim.subject,
+        downloadLink: claim.row.downloadLink ?? "",
+        linkExpiresAt: claim.linkExpiresAt,
+      };
+    }
+    throw postErr;
   }
 }

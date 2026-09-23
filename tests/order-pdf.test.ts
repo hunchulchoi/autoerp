@@ -529,6 +529,7 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
       get: async () => {
         throw new Error("no get");
       },
+      delete: async () => {},
     };
     await expect(
       generateOrderPdf(db, badStorage, o.id),
@@ -582,6 +583,7 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
         return inner.put(key, body);
       },
       get: async (key: string) => inner.get(key),
+      delete: async () => {},
     };
     const results = await Promise.allSettled([
       generateOrderPdf(db, slow, o.id),
@@ -693,6 +695,7 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
       get: async () => {
         throw new Error("no get");
       },
+      delete: async () => {},
     };
     const loser = generateOrderPdf(db, loserStorage, o.id).catch((e) => e);
     await new Promise((r) => setTimeout(r, 20)); // 패자가 put 대기에 진입하도록
@@ -801,6 +804,7 @@ describe.skipIf(!hasDb)("generateOrderPdf (실DB)", () => {
       get: async () => {
         throw new Error("no get");
       },
+      delete: async () => {},
     };
     await expect(
       generateOrderPdf(db, partialStorage, o.id),

@@ -16,11 +16,19 @@
   발급한 만료 시각은 `order_files.link_expires_at`에도 남긴다.
 - **본문에 전용 수신 주소**: "PI는 발주번호를 표기해 {piInbox}로" —
   본 메일 회신이 아니라 전용 주소행 메일만 `ingestPiMail`이 접수한다.
-- **직렬화**: `(orderId, "order")` advisory 잠금 — 결재 콜백과 같은 키라
-  승인 후 문서 취소(MAIL_PENDING→APPROVAL_DRAFTED)와 발송이 겹치지
-  않는다. 상태 확인부터 POST·이력·전이까지 한 트랜잭션에서 끝내므로
-  동시 발송 요청은 한 번만 나간다(패자는 발송 이력을 보고 deduped 수렴).
-  잠금 점유 상한은 `fetchTimeoutMs`(기본 15초).
+- **claim → POST → finalize 2단계**: 발송은 커밋된 클레임 행으로
+  직렬화한다. ① advisory 잠금(`(orderId, "order")` — 결재 콜백과 같은
+  키) 아래 상태를 보고 `mail_sends result="sending"` 행을 커밋.
+  ② 트랜잭션 밖에서 메일 POST. ③ 잠금 아래 finalize가 클레임을
+  success/failed로 확정하고 전이·감사를 커밋. 클레임이 POST 전에
+  커밋되므로 동시 호출은 `sending`을 보고 기다렸다가 결과로 수렴한다 —
+  트랜잭션 롤백으로 잠금이 풀리는 공백에 재POST할 창이 없다.
+- **클레임 회수**: finalize가 계속 실패하거나 호출자가 POST 중 죽으면
+  `sending` 행이 남는다. `claimLeaseMs`(기본 60초 — hiworks
+  fetchTimeoutMs+여유보다 길어야 함)가 지나면 다음 호출이 같은 행을
+  회수해 **같은 멱등키**로 재POST한다 — 원래 호출이 실제로 발송을
+  마쳤을 수 있기 때문이다. finalize는 최대 3회 재시도하고, 진행 중엔
+  다른 호출이 100ms 폴링으로 기다린다.
 - **응답 판정**: Mock 계약은 수신자 목록을 돌려준다 —
   `sent`/`delivered`에 수신지가 있어야 성공. `invalid`/`rejected`/
   `failed`에 들어있거나 목록에 없으면 미발송 실패. 목록 필드가 하나도
@@ -28,15 +36,16 @@
 - **자동 재시도 없음**: 비멱등 발송 POST — 5xx·타임아웃은 서버가 보냈을
   수 있어 어댑터가 재전송하지 않는다(429만 재시도). 멱등키
   `mail:{orderId}:{fileId}`는 본문 `idempotency_key`에 실어 보낸다.
-- **실패**: `failedStep=MAIL_SEND` + `lastError`(마스킹) + `mail_sends`
-  result=failed + `mail.failed` 감사. 재시도는 새 링크로 다시 보낸다.
+- **실패**: finalize가 클레임을 result=failed로 확정하고
+  `failedStep=MAIL_SEND` + `lastError`(마스킹) + `mail.failed` 감사를
+  남긴다. 재시도는 새 클레임 행·새 링크로 다시 보낸다.
 - **결과 불명**: POST가 실패했어도 서버가 처리했을 수 있다 — 실패로
-  기록·재시도하되 POST 성공 후 기록 단계가 실패하면 catch가 성공
-  이력·전이·파일 행의 링크 만료까지 복구해 이중 발송을 막는다.
-  단, 결과 불명 실패의 재시도가 완전히 안전하려면 메일 서버가
+  기록하고 다음 호출이 새 클레임으로 재시도한다. finalize 실패로
+  sending이 남은 경우도 리스 만료 후 회수·재POST로 수렴한다.
+  단, 결과 불명 실패의 재시도·회수가 완전히 안전하려면 메일 서버가
   `idempotency_key`로 중복을 흡수해야 한다 — 키를 무시하는 서버에서는
-  "서버가 보낸 뒤 5xx" + 재시도 조합이 공장에 두 통을 보낼 수 있다
-  (비멱등 POST의 근본 한계, 결재 기안과 동일).
+  "서버가 보낸 뒤 5xx" + 재시도/회수 조합이 공장에 두 통을 보낼 수
+  있다(비멱등 POST의 근본 한계, 결재 기안과 동일).
 
 ## PI 수신 — `lib/pi-receive.ts`
 
@@ -52,12 +61,21 @@
 1. `to`가 전용 수신 주소와 다르면 `wrong_inbox` — 일반 메일함 유입 차단.
 2. 제목→첨부 파일명 순으로 발주번호(`PO-코드-날짜-순번`) 추출. 없으면
    `no_order_no`(고아 감사), DB에 없으면 `unknown_order`(고아 감사).
-3. 건 상태가 `PI_WAITING`/`PI_RECEIVED`가 아니면 `bad_status`.
-4. `mail.fromVerified`(inbound 서비스의 SPF/DKIM 등 인증 결과)가
+3. `mail.fromVerified`(inbound 서비스의 SPF/DKIM 등 인증 결과)가
    true이고 `from`이 **그 건의 공장 `contactEmail`**과 일치해야 한다 —
    From 헤더 문자열은 위조 가능하므로 인증 없는 메일은 `untrusted_sender`.
-5. `.pdf` 첨부만 대상. 없으면 `no_attachment`, 내용 검증 실패면
+   수신지·발신자 비교는 RFC5322 `표시이름 <주소>` 형태도 처리한다 —
+   `addrOf`가 angle-addr에서 주소만 꺼내 소문자 정규화 뒤 비교한다.
+4. `.pdf` 첨부만 대상. 없으면 `no_attachment`, 내용 검증 실패면
    `invalid_file`.
+5. 건 상태는 접수 트랜잭션의 잠금 안에서 판정한다 — `PI_WAITING`/
+   `PI_RECEIVED`가 아니면 `bad_status`. 발송 POST는 트랜잭션 밖이라
+   advisory 잠금만으로는 POST 도중 도착을 막지 못한다 — 대신
+   `MAIL_PENDING`/`MAIL_SENT`에서 리스가 살아 있는 `sending` 클레임이
+   보이면 발송 진행 중으로 보고 최대 25초(150ms 폴링) 기다렸다가
+   finalize의 `PI_WAITING` 커밋을 보고 접수한다. 클레임이 없거나
+   stale이면 `bad_status` — 발송이 실패해 `MAIL_PENDING`에 머문 건의
+   PI는 거부된다.
 
 ### 파일 판정 (`validatePiFile`)
 
@@ -79,7 +97,8 @@
   요청도 안전). deduped 응답은 첫 접수 때 감사에 기록된 fileId를
   돌려준다.
 - 트랜잭션이 롤백되면 `storage.put`한 객체를 `storage.delete`로 보상
-  삭제한다 — 행 없는 고아 파일이 남지 않는다.
+  삭제한다 — `FileStorage.delete`는 필수 계약이라 삭제를 지원하지 않는
+  어댑터는 타입 단계에서 걸러진다(행 없는 고아 파일이 남지 않는다).
 
 ## 반환
 

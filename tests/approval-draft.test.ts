@@ -1981,6 +1981,7 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
             rej(new Error("read aborted"));
           });
         }),
+      delete: async () => {},
     };
     await expect(
       draftApproval(db, hanging, hiworks, o.id, "order", {

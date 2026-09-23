@@ -250,8 +250,9 @@ export interface FileStorage {
   /** 첨부 생성 등 저장된 파일을 다시 읽을 때 사용.
    *  signal을 주면 호출부 타임아웃 시 읽기를 취소할 수 있다 */
   get(key: string, opts?: { signal?: AbortSignal }): Promise<Buffer>;
-  /** 트랜잭션 롤백 등으로 행 없이 남은 객체를 지울 때 사용(없는 키는 무시) */
-  delete?(key: string): Promise<void>;
+  /** 트랜잭션 롤백 등으로 행 없이 남은 객체를 지울 때 사용(없는 키는 무시).
+   *  필수 — 없으면 롤백 보상이 no-op이 되어 고아 객체가 남는다 */
+  delete(key: string): Promise<void>;
 }
 
 export function createLocalFileStorage(rootDir: string): FileStorage {

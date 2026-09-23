@@ -22,15 +22,15 @@ const VALID_PDF = Buffer.concat([
 
 const SECRET = "test-link-secret";
 
-// POST 성공 후 기록 단계의 일시 실패를 재현하기 위한 1회성 감사 실패 플래그
-const flags = vi.hoisted(() => ({ failNextAudit: false }));
+// POST 성공 후 기록 단계의 일시 실패를 재현하기 위한 감사 실패 카운터
+const flags = vi.hoisted(() => ({ failAudits: 0 }));
 vi.mock("../lib/audit", async (importOriginal) => {
   const orig = await importOriginal<typeof import("../lib/audit")>();
   return {
     ...orig,
     recordAudit: async (db: unknown, entry: never) => {
-      if (flags.failNextAudit) {
-        flags.failNextAudit = false;
+      if (flags.failAudits > 0) {
+        flags.failAudits--;
         throw new Error("audit insert failed (sentinel)");
       }
       return orig.recordAudit(db as never, entry);
@@ -415,13 +415,20 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
     expect(sends).toHaveLength(1);
   });
 
-  it("POST 성공 후 기록 트랜잭션이 실패하면 catch가 성공 이력·전이·링크 만료를 복구한다", async () => {
+  it("POST 성공 후 기록 트랜잭션이 실패해도 finalize 재시도가 성공 이력·전이·링크 만료를 확정한다", async () => {
     const order = await makeOrder("MAIL_PENDING");
     const pdf = await attachPdf(order.id);
-    flags.failNextAudit = true; // mail.sent 감사 insert가 1회 실패 → 첫 tx 롤백
-    await expect(
-      sendFactoryMail(db, makeHiworks(() => okMail()), order.id, opts),
-    ).rejects.toThrow();
+    flags.failAudits = 1; // mail.sent 감사 insert가 1회 실패 → finalize 롤백
+    const calls: FetchCall[] = [];
+    const res = await sendFactoryMail(
+      db,
+      makeHiworks(() => okMail(), calls),
+      order.id,
+      opts,
+    );
+    // POST가 나갔으므로 finalize 재시도가 성공을 확정해 반환한다
+    expect(res.mailSendId).toBeTruthy();
+    expect(calls).toHaveLength(1);
     const [o] = await db
       .select()
       .from(schema.purchaseOrders)
@@ -434,7 +441,7 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
       .where(eq(schema.mailSends.orderId, order.id));
     expect(sends).toHaveLength(1);
     expect(sends[0].result).toBe("success");
-    // 메일에 실린 링크의 만료 시각이 파일 행에도 복구돼야 서빙 검증이 가능하다
+    // 메일에 실린 링크의 만료 시각이 파일 행에도 확정돼야 서빙 검증이 가능하다
     const [f] = await db
       .select()
       .from(schema.orderFiles)
@@ -444,22 +451,65 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
       .select()
       .from(schema.auditLogs)
       .where(eq(schema.auditLogs.orderId, order.id));
-    const recovered = audits.find(
-      (a) =>
-        a.action === "mail.sent" &&
-        (a.detail as Record<string, unknown>).recovered === true,
+    expect(audits.map((a) => a.action)).toContain("mail.sent");
+    // 확정된 건의 재호출은 재발송 없이 수렴한다
+    const calls2: FetchCall[] = [];
+    const res2 = await sendFactoryMail(
+      db,
+      makeHiworks(() => okMail(), calls2),
+      order.id,
+      opts,
     );
-    expect(recovered).toBeDefined();
-    // 복구된 건의 재호출은 재발송 없이 수렴한다
+    expect(res2.deduped).toBe(true);
+    expect(calls2).toHaveLength(0);
+  });
+
+  it("finalize가 계속 실패해 claim이 남으면, 리스 만료 후 다음 호출이 회수해 같은 멱등키로 재POST한다", async () => {
+    const order = await makeOrder("MAIL_PENDING");
+    await attachPdf(order.id);
+    flags.failAudits = 3; // finalize 재시도 3회 모두 실패 → claim이 sending으로 남는다
     const calls: FetchCall[] = [];
     const res = await sendFactoryMail(
       db,
       makeHiworks(() => okMail(), calls),
       order.id,
-      opts,
+      { ...opts, claimLeaseMs: 150 },
     );
-    expect(res.deduped).toBe(true);
-    expect(calls).toHaveLength(0);
+    // POST는 성공했으므로 결과는 돌려준다 — claim은 sending으로 잔류
+    expect(res.mailSendId).toBeTruthy();
+    let sends = await db
+      .select()
+      .from(schema.mailSends)
+      .where(eq(schema.mailSends.orderId, order.id));
+    expect(sends).toHaveLength(1);
+    expect(sends[0].result).toBe("sending");
+    // 리스 만료 후 재호출 — 같은 claim을 회수해 같은 멱등키로 재POST
+    const res2 = await sendFactoryMail(
+      db,
+      makeHiworks((c) => {
+        const body = JSON.parse(String(c.init?.body));
+        // 회수한 클레임의 재POST도 같은 멱등키를 실어 보낸다
+        expect(body.idempotency_key).toBe(
+          JSON.parse(String(calls[0].init?.body)).idempotency_key,
+        );
+        return okMail();
+      }, calls),
+      order.id,
+      { ...opts, claimLeaseMs: 150 },
+    );
+    expect(res2.mailSendId).toBe(res.mailSendId); // 같은 claim 행을 회수
+    expect(calls).toHaveLength(2);
+    sends = await db
+      .select()
+      .from(schema.mailSends)
+      .where(eq(schema.mailSends.orderId, order.id));
+    expect(sends).toHaveLength(1); // 같은 행이 success로 확정된다
+    expect(sends[0].result).toBe("success");
+    const [o] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, order.id));
+    expect(o.status).toBe("PI_WAITING");
   });
 
   it("발송 성공 후 전용 수신 주소로 온 공장 PI 회신이 자동 접수된다", async () => {
@@ -485,6 +535,57 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
       },
       { piInbox: opts.piInbox },
     );
+    expect(res.accepted).toBe(true);
+    if (res.accepted) expect(res.transitioned).toBe(true);
+    const [o] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, order.id));
+    expect(o.status).toBe("PI_RECEIVED");
+  });
+
+  it("발송 POST 진행 중 도착한 PI는 커밋을 기다렸다가 접수된다", async () => {
+    const order = await makeOrder("MAIL_PENDING", {
+      orderNo: `PO-FM-20260220-${Math.floor(Math.random() * 1e6)
+        .toString()
+        .padStart(6, "0")}`,
+    });
+    await attachPdf(order.id);
+    // POST를 게이트로 붙잡는다 — PI는 sending 클레임만 보인 상태로 도착
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let postStarted!: () => void;
+    const started = new Promise<void>((r) => (postStarted = r));
+    const send = sendFactoryMail(
+      db,
+      makeHiworks(async () => {
+        postStarted();
+        await gate;
+        return okMail();
+      }),
+      order.id,
+      opts,
+    );
+    await started; // claim 커밋 + POST 진입까지 대기
+    const ing = ingestPiMail(
+      db,
+      storage,
+      {
+        to: opts.piInbox,
+        from: "factory@test.local",
+        fromVerified: true,
+        subject: `Re: [발주서] ${order.orderNo} — PI 첨부`,
+        attachments: [
+          { fileName: `PI-${order.orderNo}.pdf`, body: VALID_PDF },
+        ],
+      },
+      { piInbox: opts.piInbox },
+    );
+    await new Promise((r) => setTimeout(r, 400)); // PI가 대기 중임을 확인할 시간
+    release();
+    const res = await ing;
+    await send;
+    // finalize가 PI_WAITING을 커밋한 뒤 PI가 접수된다 — bad_status로 튀지 않는다
     expect(res.accepted).toBe(true);
     if (res.accepted) expect(res.transitioned).toBe(true);
     const [o] = await db

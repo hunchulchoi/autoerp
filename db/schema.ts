@@ -422,7 +422,8 @@ export const auditLogs = pgTable(
 );
 
 /** 공장 발주 메일 발송 이력 — 비즈니스 엔티티 (external_calls는 원시 호출 로그) */
-export const MAIL_SEND_RESULTS = ["success", "failed"] as const;
+/** sending = POST 전 커밋된 발송 클레임 — finalize가 success/failed로 확정 */
+export const MAIL_SEND_RESULTS = ["sending", "success", "failed"] as const;
 
 export const mailSends = pgTable(
   "mail_sends",

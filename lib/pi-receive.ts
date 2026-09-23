@@ -74,6 +74,10 @@ export interface PiIngestMail {
 /** 발주번호 추출 — PO-{공장코드}-{yyyyMMdd}-{순번} 형식 */
 const ORDER_NO_RE = /PO-[A-Za-z0-9]+-\d{8}-\d+/;
 
+/** RFC5322 mailbox에서 주소만 꺼낸다 — "Name <a@b>"와 bare "a@b" 모두 처리 */
+const addrOf = (s: string) =>
+  (s.match(/<([^<>\s]+)>/)?.[1] ?? s).trim().toLowerCase();
+
 /** 저장·표시용 안전 파일명 — 경로 요소와 제어문자를 제거한다 */
 export function sanitizePiFileName(name: string): string {
   const base = name.split(/[\\/]/).pop() ?? "pi.pdf";
@@ -117,10 +121,22 @@ type AcceptOutcome =
   | { kind: "dup"; fileId: string; fileName: string }
   | { kind: "bad_status" };
 
+// 발송 클레임 대기 상수 — factory-mail의 기본 claimLeaseMs(60s)와 POST
+// 상한(fetchTimeout 15s)에 맞춘다. fresh claim이 보이면 발송이 진행 중인
+// 것이므로 짧게 기다렸다가 상태를 다시 본다.
+const MAIL_CLAIM_FRESH_MS = 60_000;
+const SEND_WAIT_POLL_MS = 150;
+const SEND_WAIT_MAX_MS = 25_000;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 /**
  * 공통 접수 — 주문 행 잠금(FOR UPDATE)으로 접수를 직렬화하고, 잠금 안에서
  * 상태 재확인·중복 검사·파일 행·전이·감사를 한 트랜잭션으로 처리한다.
  * 호출부가 발신자·권한 검증을 끝낸 뒤 부른다.
+ * 발송 POST는 트랜잭션 밖에서 진행되므로 advisory 잠금만으로는 POST 도중
+ * 도착을 막지 못한다 — MAIL_PENDING/MAIL_SENT에서 fresh sending 클레임이
+ * 보이면 발송 완료를 기다렸다가(PI_WAITING 커밋) 재판정한다.
  */
 async function acceptPiFile(
   db: DbLike,
@@ -146,69 +162,96 @@ async function acceptPiFile(
 
   const fileName = sanitizePiFileName(file.fileName);
   const s3Key = `orders/${orderId}/pi-${randomUUID()}-${fileName}`;
+  const deadline = Date.now() + SEND_WAIT_MAX_MS;
 
   try {
-    return await db.transaction(async (tx) => {
-    // 주문 행 잠금 — 동시 접수를 직렬화하고 그 사이의 상태 변경을 본다
-    const [cur] = await tx
-      .select({ status: schema.purchaseOrders.status })
-      .from(schema.purchaseOrders)
-      .where(eq(schema.purchaseOrders.id, orderId))
-      .for("update")
-      .limit(1);
-    if (!cur || !["PI_WAITING", "PI_RECEIVED"].includes(cur.status)) {
-      return { kind: "bad_status" as const };
+    for (;;) {
+      const out = await db.transaction(async (tx) => {
+        // 발송(sendFactoryMail)의 claim/finalize와 같은 advisory 잠금
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended(${`${orderId}:order`}, 0))`,
+        );
+        // 주문 행 잠금 — 동시 접수를 직렬화하고 그 사이의 상태 변경을 본다
+        const [cur] = await tx
+          .select({ status: schema.purchaseOrders.status })
+          .from(schema.purchaseOrders)
+          .where(eq(schema.purchaseOrders.id, orderId))
+          .for("update")
+          .limit(1);
+        if (!cur) return { kind: "bad_status" as const };
+        if (!["PI_WAITING", "PI_RECEIVED"].includes(cur.status)) {
+          if (["MAIL_PENDING", "MAIL_SENT"].includes(cur.status)) {
+            // 발송 클레임이 커밋돼 있고 리스가 살아 있으면 POST가 진행
+            // 중이다 — finalize의 PI_WAITING 커밋을 기다렸다가 다시 본다
+            const [claim] = await tx
+              .select({ id: schema.mailSends.id })
+              .from(schema.mailSends)
+              .where(
+                and(
+                  eq(schema.mailSends.orderId, orderId),
+                  eq(schema.mailSends.result, "sending"),
+                  sql`${schema.mailSends.createdAt} > now() - interval '${sql.raw(String(Math.ceil(MAIL_CLAIM_FRESH_MS / 1000)))} seconds'`,
+                ),
+              )
+              .limit(1);
+            if (claim) return { kind: "wait" as const };
+          }
+          return { kind: "bad_status" as const };
+        }
+        // 권위적 중복 검사 — 앞선 접수가 커밋한 뒤에야 잠금이 풀리므로
+        // 동시 재접수의 패자는 여기서 같은 sha256 감사를 본다
+        const dup = await dupCheck(tx);
+        if (dup) {
+          const d = (dup.detail ?? {}) as Record<string, unknown>;
+          return {
+            kind: "dup" as const,
+            fileId: String(d.fileId ?? ""),
+            fileName: String(d.fileName ?? fileName),
+          };
+        }
+        await storage.put(s3Key, file.body);
+        const [row] = await tx
+          .insert(schema.orderFiles)
+          .values({ orderId, kind: "pi", s3Key, fileName })
+          .returning();
+        // 전이는 PI_WAITING일 때만 — PI_RECEIVED의 추가 접수는 파일만 쌓는다
+        const upd = await tx
+          .update(schema.purchaseOrders)
+          .set({ status: "PI_RECEIVED", updatedAt: new Date() })
+          .where(
+            and(
+              eq(schema.purchaseOrders.id, orderId),
+              inArray(schema.purchaseOrders.status, ["PI_WAITING"]),
+            ),
+          )
+          .returning({ id: schema.purchaseOrders.id });
+        await recordAudit(tx, {
+          orderId,
+          actorId: (detail.actorId as string | undefined) ?? null,
+          action: "pi.received",
+          detail: {
+            fileId: row.id,
+            s3Key,
+            fileName,
+            sha256: digest,
+            ...detail,
+          },
+        });
+        return {
+          kind: "saved" as const,
+          fileId: row.id,
+          fileName,
+          transitioned: upd.length > 0,
+        };
+      });
+      if (out.kind !== "wait") return out;
+      if (Date.now() > deadline) return { kind: "bad_status" };
+      await sleep(SEND_WAIT_POLL_MS);
     }
-    // 권위적 중복 검사 — 앞선 접수가 커밋한 뒤에야 잠금이 풀리므로
-    // 동시 재접수의 패자는 여기서 같은 sha256 감사를 본다
-    const dup = await dupCheck(tx);
-    if (dup) {
-      const d = (dup.detail ?? {}) as Record<string, unknown>;
-      return {
-        kind: "dup" as const,
-        fileId: String(d.fileId ?? ""),
-        fileName: String(d.fileName ?? fileName),
-      };
-    }
-    await storage.put(s3Key, file.body);
-    const [row] = await tx
-      .insert(schema.orderFiles)
-      .values({ orderId, kind: "pi", s3Key, fileName })
-      .returning();
-    // 전이는 PI_WAITING일 때만 — PI_RECEIVED의 추가 접수는 파일만 쌓는다
-    const upd = await tx
-      .update(schema.purchaseOrders)
-      .set({ status: "PI_RECEIVED", updatedAt: new Date() })
-      .where(
-        and(
-          eq(schema.purchaseOrders.id, orderId),
-          inArray(schema.purchaseOrders.status, ["PI_WAITING"]),
-        ),
-      )
-      .returning({ id: schema.purchaseOrders.id });
-    await recordAudit(tx, {
-      orderId,
-      actorId: (detail.actorId as string | undefined) ?? null,
-      action: "pi.received",
-      detail: {
-        fileId: row.id,
-        s3Key,
-        fileName,
-        sha256: digest,
-        ...detail,
-      },
-    });
-    return {
-      kind: "saved" as const,
-      fileId: row.id,
-      fileName,
-      transitioned: upd.length > 0,
-    };
-    });
   } catch (e) {
     // 트랜잭션 롤백 시 storage.put은 이미 실행됐을 수 있다 — 행 없는
-    // 고아 객체가 남지 않게 최선 노력으로 지운다(S3/로컬 모두 delete 제공)
-    await storage.delete?.(s3Key).catch(() => undefined);
+    // 고아 객체가 남지 않게 최선 노력으로 지운다(delete는 필수 계약)
+    await storage.delete(s3Key).catch(() => undefined);
     throw e;
   }
 }
@@ -290,7 +333,7 @@ export async function ingestPiMail(
   opts: { piInbox: string; maxBytes?: number },
 ): Promise<PiReceiveResult> {
   // 전용 주소 확인 — 다른 수신지로 온 메일은 PI로 취급하지 않는다
-  if (mail.to.trim().toLowerCase() !== opts.piInbox.trim().toLowerCase()) {
+  if (addrOf(mail.to) !== addrOf(opts.piInbox)) {
     return { accepted: false, reason: "wrong_inbox" };
   }
 
@@ -330,9 +373,8 @@ export async function ingestPiMail(
     return { accepted: false as const, reason, orderId: order.id };
   };
 
-  if (!["PI_WAITING", "PI_RECEIVED"].includes(order.status)) {
-    return reject("bad_status", { status: order.status });
-  }
+  // 상태 판정은 acceptPiFile의 잠금 안에서 한다 — 여기서 읽은 status는
+  // 잠금 없는 스냅샷이라 발송 커밋 직전을 보면 오판할 수 있다
 
   // 발신자는 inbound 인증(fromVerified)을 통과했고 그 건의 공장 연락처와
   // 일치해야 한다 — 인증 없는 From 문자열은 누구나 위조할 수 있다
@@ -344,7 +386,7 @@ export async function ingestPiMail(
   if (
     !mail.fromVerified ||
     !factory ||
-    factory.contactEmail.trim().toLowerCase() !== mail.from.trim().toLowerCase()
+    addrOf(factory.contactEmail) !== addrOf(mail.from)
   ) {
     return reject("untrusted_sender", {
       senderVerified: mail.fromVerified === true,
