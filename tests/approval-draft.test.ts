@@ -2329,6 +2329,38 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(order.failedStep).toBe("ADVANCE_DRAFT");
   });
 
+  it("시도 소유자의 실패 마커가 있으면 검증 실패 호출의 늦은 오류가 덮지 않는다", async () => {
+    const o = await makeOrder("ADVANCE_SCHEDULED"); // 금액·요청일 없음
+    await makeLine(o.id);
+    // 다른 호출이 만든 시도가 이미 실패로 끝났고 주문에도 최신 오류가 표시됨
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "advance",
+      attemptNo: 1,
+      status: "drafted",
+      stateNonce: "n",
+      stateExpiresAt: new Date(Date.now() + 60_000),
+      leaseExpiresAt: null,
+      lastError: "SENTINEL_LATEST_ERR",
+    });
+    await db
+      .update(schema.purchaseOrders)
+      .set({ failedStep: "ADVANCE_DRAFT", lastError: "SENTINEL_LATEST_ERR" })
+      .where(eq(schema.purchaseOrders.id, o.id));
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "advance", opts),
+    ).rejects.toThrow(/선금/);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    // 이 호출은 시도 행을 만들지 못했다 — 소유권 없는 오래된 오류가
+    // 시도 소유자가 단 최신 실패 표시를 덮어서는 안 된다
+    expect(order.lastError).toBe("SENTINEL_LATEST_ERR");
+  });
+
   it("advance: ADVANCE_SCHEDULED → ADVANCE_DRAFTED", async () => {
     const o = await makeOrder("ADVANCE_SCHEDULED", {
       advanceAmount: 15_000,
@@ -3072,6 +3104,101 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     expect(
       (orphan?.detail as { approvalId?: string } | undefined)?.approvalId,
     ).toBe("AID-EXPIRING");
+  });
+
+  it("만료 임박 문서는 새 시도 진행 중에도 미리 고아로 찍지 않는다 — 상신 가능성이 남아 있다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // 옛 행: 문서 연결 + 1분 뒤 만료 — 채택 불가이지만 팝업을 연 사용자가
+    // 상신하면 in_progress로 전이돼 채택될 수 있으므로 아직 dead가 아니다
+    await db.insert(schema.approvalAttempts).values({
+      orderId: o.id,
+      docType: "order",
+      attemptNo: 1,
+      stateNonce: "n1",
+      stateExpiresAt: new Date(Date.now() + 60_000),
+      approvalId: "AID-EXPIRING",
+      approvalKey: "K1",
+      popupUrl: "http://mock.test/popup-old",
+      status: "drafted",
+    });
+    let releaseC1: ((r: Response) => void) | undefined;
+    const gate = new Promise<Response>((r) => (releaseC1 = r));
+    const hiworks = makeHiworks(() => gate);
+    const c1 = draftApproval(db, storage, hiworks, o.id, "order", opts);
+    void c1.catch(() => {});
+    // C1의 claim(att2) 커밋을 기다린다 — POST는 게이트에 잡혀 있다
+    let att2: typeof schema.approvalAttempts.$inferSelect | undefined;
+    for (let i = 0; i < 40 && !att2; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      const rows = await db
+        .select()
+        .from(schema.approvalAttempts)
+        .where(
+          and(
+            eq(schema.approvalAttempts.orderId, o.id),
+            eq(schema.approvalAttempts.attemptNo, 2),
+          ),
+        );
+      att2 = rows[0];
+    }
+    if (!att2) throw new Error("C1의 claim이 시도 행을 만들지 않았다");
+    // att2의 state를 만료 임박으로 뒤집는다 — 응답이 연결돼도 우리 행이
+    // 채택 불가라 ③b가 전행 고아 스캔(adoptedId=null 경로)을 타게 된다
+    await db
+      .update(schema.approvalAttempts)
+      .set({ stateExpiresAt: new Date(Date.now() + 10_000) })
+      .where(eq(schema.approvalAttempts.id, att2.id));
+    const [att3] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 3,
+        stateNonce: "n3",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        leaseToken: "tok-3",
+        status: "drafted",
+      })
+      .returning();
+    // C1의 늦은 응답 → ③b는 att3 inflight를 보고 전행 고아 스캔을 돌린다
+    releaseC1!(okHandler());
+    await new Promise((r) => setTimeout(r, 700));
+    // 아직 아무 문서도 채택되지 않았고 AID-EXPIRING은 완전 만료가 아니므로
+    // 고아 감사가 없어야 한다 — 사용자 상신으로 채택될 문서에 "수동 취소
+    // 대상"을 미리 남기면 안 된다
+    let audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(
+      audits.filter((a) => a.action === "approval.draft_orphan"),
+    ).toHaveLength(0);
+    // att3이 완료되면 C1은 새 문서로 수렴하고, 채택 확정 뒤에야 옛 문서가
+    // 고아로 추적된다
+    await db
+      .update(schema.approvalAttempts)
+      .set({
+        approvalId: "AID-NEW",
+        approvalKey: "K3",
+        popupUrl: "http://mock.test/popup-new",
+        leaseExpiresAt: null,
+      })
+      .where(eq(schema.approvalAttempts.id, att3.id));
+    const res = await c1;
+    expect(res.approvalId).toBe("AID-NEW");
+    audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const orphan = audits.find(
+      (a) =>
+        a.action === "approval.draft_orphan" &&
+        (a.detail as { approvalId?: string })?.approvalId === "AID-EXPIRING",
+    );
+    expect(orphan).toBeTruthy();
   });
 
   it("draftLeaseMs·reclaimGraceMs가 0 이하로 깎이면 설정 오류로 거부한다", async () => {

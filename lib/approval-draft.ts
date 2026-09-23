@@ -412,10 +412,13 @@ function isRecentlyExpiredAttempt(
  * `adoptedId`는 이번에 결과로 채택한 문서 — 채택된 문서를 "취소 대상"으로
  * 잘못 기록하지 않기 위함이다. 채택이 확정되면(adoptedId 있음) 나머지
  * 원격 문서는 전부 폐기되므로 살아있는 문서도 대상에 포함한다.
- * 채택 문서가 아직 없으면(adoptedId 없음) 아직 채택 가능한 문서는 뒤
- * 호출이 수렴해 채택할 수 있으므로 제외하고, 채택 불가로 확정된
- * 문서(만료·만료 임박·종결)만 기록한다. `adoptMinExpiryMs`는 채택 가능
- * 판정의 state 만료 하한 — 재사용 버퍼와 같다.
+ * 채택 문서가 아직 없으면(adoptedId 없음) 채택 가능성이 남은 문서는 뒤
+ * 호출이 수렴해 채택할 수 있으므로 제외하고, 채택이 확정 불가능한
+ * 문서만 기록한다 — state가 완전히 만료된 drafted는 사용자 상신 시에도
+ * 콜백이 expired로 거절해 채택될 수 없다. 만료 "임박"은 여기서 dead가
+ * 아니다 — 팝업을 연 사용자가 버퍼 안에 상신하면 in_progress로 전이돼
+ * 정상 채택될 수 있으므로, 미리 고아로 찍으면 채택된 문서에 "수동 취소
+ * 대상" 감사가 남는 모순이 생긴다
  * 같은 approvalId의 고아 감사는 중복하지 않는다. 반드시 advisory 잠금을
  * 잡은 트랜잭션 안에서 호출할 것.
  */
@@ -424,7 +427,6 @@ async function orphanAbandonedDocs(
   orderId: string,
   docType: ApprovalDocType,
   adoptedId: string | null | undefined,
-  adoptMinExpiryMs: number,
   actorId?: string,
 ): Promise<void> {
   const rows = await q
@@ -442,11 +444,11 @@ async function orphanAbandonedDocs(
       a.status === "drafted" &&
       a.approvalId !== adoptedId &&
       // 채택 전인데 아직 채택 가능한 문서는 뒤 호출이 채택할 수 있다 —
-      // 지금 "수동 취소 대상"으로 남기면 채택된 문서와 모순된다
+      // 지금 "수동 취소 대상"으로 남기면 채택된 문서와 모순된다.
+      // 임박이 아니라 완전 만료(stateExpiresAt <= now)만 dead다 — 임박
+      // 문서는 사용자 상신으로 in_progress가 돼 채택될 수 있다
       (adoptedId != null ||
-        !(
-          isReusableAttempt(a, adoptMinExpiryMs) || isSubmittedAttempt(a)
-        )),
+        !(isReusableAttempt(a, Date.now()) || isSubmittedAttempt(a))),
   );
   if (abandoned.length === 0) return;
   const logged = await q
@@ -704,7 +706,6 @@ export async function draftApproval(
       orderId,
       docType,
       att.approvalId,
-      minExpiry(),
       actorId,
     );
   };
@@ -1335,7 +1336,6 @@ export async function draftApproval(
                 orderId,
                 docType,
                 null,
-                minExpiry(),
                 actorId,
               );
             }
@@ -1358,7 +1358,6 @@ export async function draftApproval(
             orderId,
             docType,
             null,
-            minExpiry(),
             actorId,
           );
           await orphanAudit();
@@ -1410,7 +1409,6 @@ export async function draftApproval(
             orderId,
             docType,
             null,
-            minExpiry(),
             actorId,
           );
           return { kind: "stale" as const };
@@ -1479,7 +1477,6 @@ export async function draftApproval(
           orderId,
           docType,
           latest.approvalId,
-          minExpiry(),
           actorId,
         );
         return {
@@ -1588,6 +1585,13 @@ export async function draftApproval(
           (latest.id !== claimAttemptId ||
             latest.leaseToken !== claimLeaseToken)
         ) {
+          return undefined;
+        }
+        // 시도 행을 만들지 못한 채 끝난 실패(입력·첨부 검증 단계)는 소유권
+        // 증거가 없어 최신성을 증명할 수 없다 — 최신 시도에 이미 확정된
+        // 실패 마커가 있으면 그쪽이 최신 결과이므로, 늦게 기록되는 이
+        // 오래된 오류로 주문 표시를 덮지 않는다(감사는 ㉡이 별도로 남긴다)
+        if (!claimAttemptId && latest?.lastError) {
           return undefined;
         }
         // 내 시도에 오류를 남기고 리스를 해제한다 — 기다리던 형제는

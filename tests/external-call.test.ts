@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { runExternalCall } from "@/lib/external-call";
+import { runExternalCall, summarize } from "@/lib/external-call";
 import { ExternalHttpError, TimeoutError } from "@/lib/retry";
 import { hasDb } from "./env";
 
@@ -348,6 +348,39 @@ describe("runExternalCall (mock)", () => {
     expect(s.error).not.toContain("SENTINEL_UESC");
     expect(s.error).not.toContain("SENTINEL_ESC_URL");
     expect(s.error).toContain("https://h.test/cb");
+  });
+
+  it("이중 이스케이프된 민감 키도 풀어서 스크럽한다", async () => {
+    // `to\u005cu006ben` → 1차 디코딩 `to\u006ben` → 2차 `token`
+    const raw = String.raw`to\u005cu006ben=SENTINEL_2ESC`;
+    expect(String(summarize(raw))).not.toContain("SENTINEL_2ESC");
+    const { db, rows } = fakeDb();
+    const fn = vi
+      .fn()
+      .mockRejectedValue(new Error(String.raw`fail to\u005cu006ben=SENTINEL_2ESC_B`));
+    await expect(
+      runExternalCall(db as never, meta, fn, { sleep }),
+    ).rejects.toThrow();
+    expect((rows[0].responseSummary as { error: string }).error).not.toContain(
+      "SENTINEL_2ESC_B",
+    );
+  });
+
+  it("민감 키의 중첩 객체·XML 태그 안의 비밀도 마스킹한다", async () => {
+    // `token: {"value": "..."}` — ASSIGN이 {까지만 먹으면 안쪽이 새고,
+    // <token>…</token>는 =·: 구분자가 없어 일반 패턴이 못 잡는다
+    const fn = vi.fn().mockRejectedValue(
+      new Error(
+        'API failed: token: {"value": "SENTINEL_NESTED"} <api_key>SENTINEL_XML</api_key>',
+      ),
+    );
+    const { db, rows } = fakeDb();
+    await expect(
+      runExternalCall(db as never, meta, fn, { sleep }),
+    ).rejects.toThrow();
+    const err = (rows[0].responseSummary as { error: string }).error;
+    expect(err).not.toContain("SENTINEL_NESTED");
+    expect(err).not.toContain("SENTINEL_XML");
   });
 
   it("URL 인증정보(user:pass@)·평문 상대 URL 쿼리도 남기지 않는다", async () => {

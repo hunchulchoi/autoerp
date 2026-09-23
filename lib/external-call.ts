@@ -152,6 +152,56 @@ const SENSITIVE_ASSIGN_RE = new RegExp(
   `(${SENSITIVE_KEY_CHARS})(\\\\?["']?\\s*[=:]\\s*\\\\?["']?)[^\\s;,)\\]}'"\\\\]*`,
   "gi",
 );
+// 민감 키 뒤에 중첩 객체·배열이 오는 형태 — `token: {"value":"secret"}`는
+// 구분자 뒤가 따옴표가 아니라 {이므로 위 정규식들이 {까지만 지우고 안쪽
+// 일반 키의 비밀을 남긴다. 브래킷 균형을 맞춰 값 전체를 잘라낸다
+const SENSITIVE_BRACKET_RE = new RegExp(
+  `(${SENSITIVE_KEY_CHARS})\\s*[:=]\\s*[\\[{]`,
+  "gi",
+);
+// XML·SOAP 게이트웨이 응답의 <token>…</token> — =·: 구분자가 없어 위
+// 패턴들이 못 잡는다
+const SENSITIVE_XML_RE = new RegExp(
+  `<\\s*(${SENSITIVE_KEY_CHARS})\\s*>[^<]*<\\/\\s*\\1\\s*>`,
+  "gi",
+);
+
+/** 민감 키 뒤의 `{…}`·`[…]` 값을 균형 맞춰 통째로 마스킹한다 */
+function maskBracketed(s: string): string {
+  let out = "";
+  let pos = 0;
+  let m: RegExpExecArray | null;
+  SENSITIVE_BRACKET_RE.lastIndex = 0;
+  while ((m = SENSITIVE_BRACKET_RE.exec(s))) {
+    const openIdx = SENSITIVE_BRACKET_RE.lastIndex - 1;
+    let depth = 0;
+    let inStr: string | null = null;
+    let esc = false;
+    let end = s.length;
+    for (let i = openIdx; i < s.length; i++) {
+      const c = s[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === "\\") esc = true;
+        else if (c === inStr) inStr = null;
+        continue;
+      }
+      if (c === '"' || c === "'") inStr = c;
+      else if (c === "{" || c === "[") depth++;
+      else if (c === "}" || c === "]") {
+        depth--;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    out += `${s.slice(pos, openIdx)}***`;
+    pos = end;
+    SENSITIVE_BRACKET_RE.lastIndex = end;
+  }
+  return out + s.slice(pos);
+}
 const MAX_STRING = 500;
 const MAX_DEPTH = 3;
 const MAX_KEYS = 20;
@@ -165,11 +215,24 @@ const MAX_KEYS = 20;
 export function summarize(out: unknown, depth = 0): unknown {
   if (out === null || out === undefined) return out;
   if (typeof out === "string") {
-    let masked = out
-      .replace(UNICODE_ESC_RE, (_, h: string) =>
-        String.fromCharCode(parseInt(h, 16)),
-      )
-      .replace(ESCAPED_SLASH_RE, "/")
+    // 이스케이프는 겹쳐 숨길 수 있다(`to\u005cu006ben` → `to\u006ben` →
+    // `token`) — 한 번만 풀면 민감 키가 살아남으므로 고정점까지 반복한다.
+    // 각 패스는 문자열 안의 `\uXXXX`·`\/` 시퀀스를 단조롭게 줄이므로
+    // 종료한다 — 상한은 디코딩이 새 이스케이프를 만들어내는 깊은 중첩 대비
+    let masked = out;
+    for (let i = 0; i < 10; i++) {
+      const next = masked
+        .replace(UNICODE_ESC_RE, (_, h: string) =>
+          String.fromCharCode(parseInt(h, 16)),
+        )
+        .replace(ESCAPED_SLASH_RE, "/");
+      if (next === masked) break;
+      masked = next;
+    }
+    // 민감 키의 중첩 객체·배열은 ASSIGN보다 먼저 잘라야 한다 — ASSIGN이
+    // `token: {`의 {까지만 먹으면 안쪽 일반 키의 비밀이 그대로 남는다
+    masked = maskBracketed(masked);
+    masked = masked
       .replace(AUTH_SCHEME_RE, "$1 ***")
       .replace(EMBEDDED_URL_RE, (u) => u.split(/[?#]/)[0])
       .replace(EMBEDDED_REL_URL_RE, (u) => u.split(/[?#]/)[0])
@@ -177,6 +240,7 @@ export function summarize(out: unknown, depth = 0): unknown {
     masked = masked
       .replace(SENSITIVE_QUOTED_RE, '$1$2"***"')
       .replace(SENSITIVE_ASSIGN_RE, "$1$2***")
+      .replace(SENSITIVE_XML_RE, "<$1>***</$1>")
       .replace(BASE64_RUN_RE, "***");
     return masked.length > MAX_STRING
       ? `${masked.slice(0, MAX_STRING)}…`
