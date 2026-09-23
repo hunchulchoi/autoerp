@@ -406,6 +406,8 @@ export const auditLogs = pgTable(
   (t) => [
     // 건별 타임라인 조회: WHERE order_id = ? ORDER BY created_at
     index("audit_logs_order_created_idx").on(t.orderId, t.createdAt),
+    // 감사 중복 검사·고아 추적: WHERE order_id = ? AND action = ?
+    index("audit_logs_order_action_idx").on(t.orderId, t.action),
     check(
       "audit_logs_action_chk",
       sql.raw(

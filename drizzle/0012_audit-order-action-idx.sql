@@ -1,0 +1,1 @@
+CREATE INDEX "audit_logs_order_action_idx" ON "audit_logs" USING btree ("order_id","action");

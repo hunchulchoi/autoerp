@@ -346,7 +346,10 @@ function isResumableAttempt(
     !!a &&
     !a.approvalId &&
     a.status === "drafted" &&
-    a.stateExpiresAt.getTime() > minExpiryMs
+    a.stateExpiresAt.getTime() > minExpiryMs &&
+    // 리스가 살아있는 행은 재개 대상이 아니다 — inflight 판정과 의미가
+    // 겹치지 않게 여기서도 잘라 둔다(호출부 가드 순서에 의존하지 않게)
+    (!a.leaseExpiresAt || a.leaseExpiresAt.getTime() <= Date.now())
   );
 }
 

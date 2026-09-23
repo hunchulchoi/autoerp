@@ -138,8 +138,10 @@
    실패 단계를 남긴다. 파일 **읽기는 하지 않는다**(트랜잭션 안에서 I/O를
    하지 않는다).
 6. 시도 행 확보 → **커밋**. 커밋됐지만 기안 결과(`approvalId`)가 없는
-   미만료·리스 만료 시도가 있으면(이전 호출이 claim 후 죽은 경우) 새 행을
-   만들지 않고 그 행에 새 리스를 잡아 재개한다 — 멱등키도 그 `attemptNo`
+   미만료·리스 없음/만료 시도가 있으면(이전 호출이 claim 후 죽은 경우)
+   새 행을 만들지 않고 그 행에 새 리스를 잡아 재개한다 — 리스가
+   살아있는 행은 재개 대상이 아니다(inflight 판정과 의미가 겹치지 않게
+   재개 조건 자체에도 `leaseExpiresAt` 없음·만료 조건을 둔다) — 멱등키도 그 `attemptNo`
    기반이라 동일하다. 새 시도는 `attemptId`(멱등키 해시 UUID)·`stateNonce`
    (멱등키 HMAC)·`stateExpiresAt`·`leaseExpiresAt`/`leaseToken`
    (기본 180초, `draftLeaseMs`)을 결정론적으로 만들어 커밋한다.
