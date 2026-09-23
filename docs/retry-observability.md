@@ -22,7 +22,7 @@
 - `runExternalCall(db, meta, fn, retry)` — 외부 호출을 감싸 `external_calls` 테이블에 **각 시도를 별도 행**으로 기록.
   - 기록 항목: `orderId`, `provider`("ecount"|"hiworks"), `operation`, `correlationId`, `idempotencyKey`, `requestSummary`, `responseSummary`, `attempt`, `result`, `externalId`.
   - `meta.extractExternalId`로 성공 응답의 외부 식별자(slipNo·approvalId 등)를 `external_id`에 기록할 수 있다.
-  - 성공 응답은 `summarize`로 축소 저장 — 민감 키(token·secret·password·session·authorization·credential·api_key) 마스킹(`***`), 문자열 500자, 깊이 3, 키 20개, 배열 길이 표기로 제한. 중첩 원시값은 그대로 보존. 실패 기록의 `error` 메시지도 동일하게 축소한다.
+  - 성공 응답은 `summarize`로 축소 저장 — 민감 키(token·secret·password·session·authorization·credential·api_key·cert_key·approval_key·state·hmac·signature·base64·private_key 계열) 마스킹(`***`), 문자열 500자, 깊이 3, 키 20개, 배열 길이 표기로 제한. 중첩 원시값은 그대로 보존. 실패 기록의 `error` 메시지도 동일하게 축소한다. 문자열 안의 비밀도 스크럽한다 — `\uXXXX`·`\/` 이스케이프 정규화 후 Bearer·민감 `key=value`·URL(절대·상대·프로토콜 상대) 쿼리·userinfo·40자+ base64 블롭을 지운다.
   - **이력 기록 실패는 삼킨다**: 성공 기록이 재시도 범위 밖에서 실행되므로 DB 기록 실패가 외부 호출 재실행(비멱등 API 이중 실행)으로 이어지지 않는다. 실패 시 `console.warn`으로 남기며 기록 누락은 운영 감시(이슈 #16)에서 추적.
   - 최종 실패도 기록 후 호출부로 오류를 다시 던진다. 멈춘 단계 보존(`purchase_orders.failed_step`)과 해당 단계부터 재실행은 호출부 책임이다.
 - 인증 오류(`auth_error`)는 재시도 없이 1행 기록 후 즉시 throw — 상위에서 작업 중단·알림 처리.

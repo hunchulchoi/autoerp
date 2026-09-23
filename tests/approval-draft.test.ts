@@ -936,6 +936,192 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     ).toContain("err-B");
   });
 
+  it("③a 성공 후 ③b가 일시 실패해도 같은 호출이 전이·감사를 복구해 반환한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    // claim·③a까지는 정상, ③b(세 번째 트랜잭션)만 일시 실패하게 만든다 —
+    // catch의 live 수렴이 전이·감사 복구 없이 성공을 돌려주면 상태머신이
+    // 멈춘다(P0 회귀)
+    let txCount = 0;
+    const flakyDb = {
+      select: db.select.bind(db),
+      update: db.update.bind(db),
+      insert: db.insert.bind(db),
+      transaction: (fn: Parameters<typeof db.transaction>[0]) =>
+        ++txCount === 3
+          ? Promise.reject(new Error("injected ③b failure"))
+          : db.transaction(fn),
+    } as unknown as typeof db;
+    const res = await draftApproval(
+      flakyDb,
+      storage,
+      makeHiworks(okHandler),
+      o.id,
+      "order",
+      opts,
+      ids.user,
+    );
+    expect(res.approvalId).toMatch(/^AID-/);
+    const [order] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, o.id));
+    expect(order.status).toBe("APPROVAL_DRAFTED");
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(
+      audits.filter((a) => a.action === "approval.drafted"),
+    ).toHaveLength(1);
+  });
+
+  it("빈 문자열 필드의 스냅샷(formId·s3Key)은 재개하지 않고 새 attempt를 만든다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const [att] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 1,
+        stateNonce: "seed-nonce",
+        stateExpiresAt: new Date(Date.now() + 3_600_000),
+        leaseExpiresAt: null,
+        requestSnapshot: {
+          subject: "발주 품의",
+          contents: "snapshot-body",
+          formId: "", // 손상 — 빈 양식 ID
+          callbackUrl: "http://app.test/api/approval/callback",
+          file: { s3Key: "", fileName: "po.pdf" }, // 손상 — 빈 저장 키
+        },
+        status: "drafted",
+      })
+      .returning();
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(okHandler, calls);
+    const res = await draftApproval(db, storage, hiworks, o.id, "order", opts);
+    // 빈 필드의 스냅샷을 재개하면 빈 form_id·빈 키로 POST가 나간다 —
+    // 새 attempt가 현재 데이터로 다시 검증·빌드한다
+    expect(res.attemptId).not.toBe(att.id);
+    expect(calls).toHaveLength(1);
+    const body = JSON.parse(String(calls[0].init?.body));
+    expect(body.form_id).toBe("FORM_ORDER");
+    expect(body.files?.length).toBeGreaterThan(0);
+  });
+
+  it("같은 오류 문자열의 이전 소유자 늦은 실패도 감사를 남기지 않는다 — 토큰으로 구분", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    let releaseA: ((r: Response) => void) | undefined;
+    const gate = new Promise<Response>((r) => (releaseA = r));
+    let n = 0;
+    const err500 = () =>
+      new Response(JSON.stringify({ error: "same-err" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    const hiworks = makeHiworks(() => {
+      const i = ++n;
+      if (i === 1) return gate; // A의 응답은 잡아둔다
+      if (i === 2) return err500(); // B(인계)는 같은 오류로 실패
+      return okHandler();
+    });
+    const leaseOpts = { ...opts, draftLeaseMs: 100, reclaimGraceMs: 50 };
+    const pending = draftApproval(
+      db,
+      storage,
+      hiworks,
+      o.id,
+      "order",
+      leaseOpts,
+      ids.user, // A는 유효한 actor — 게이트가 없으면 감사가 기록된다
+    );
+    void pending.catch(() => {});
+    // A의 claim 커밋 + 리스·유예 만료를 기다린다
+    let att1: typeof schema.approvalAttempts.$inferSelect | undefined;
+    for (let i = 0; i < 8 && !att1; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      [att1] = await db
+        .select()
+        .from(schema.approvalAttempts)
+        .where(eq(schema.approvalAttempts.orderId, o.id));
+    }
+    if (!att1) throw new Error("claim이 시도 행을 만들지 않았다");
+    await new Promise((r) => setTimeout(r, 250));
+    // B가 같은 행을 인계해 같은 오류로 실패 — ㉡(감사)는 없는 actor로 롤백
+    await expect(
+      draftApproval(
+        db,
+        storage,
+        hiworks,
+        o.id,
+        "order",
+        leaseOpts,
+        randomUUID(),
+      ),
+    ).rejects.toThrow("same-err");
+    // A의 늦은 실패 — 오류 문자열이 B와 같아도 토큰이 달라 감사를 못 남긴다
+    releaseA!(err500());
+    await expect(pending).rejects.toThrow("same-err");
+    let audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    expect(
+      audits.filter((a) => a.action === "approval.draft_failed"),
+    ).toHaveLength(0);
+    // 다음 호출이 B의 유실 감사를 복구한다 — A의 감사가 자리를 차지하지
+    // 않았으므로 복구가 막히지 않는다
+    await draftApproval(db, storage, hiworks, o.id, "order", leaseOpts, ids.user);
+    audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const failed = audits.filter(
+      (a) => a.action === "approval.draft_failed",
+    );
+    expect(failed).toHaveLength(1);
+    const fd = failed[0].detail as { error?: string; recovered?: boolean };
+    expect(fd.error).toContain("same-err");
+    expect(fd.recovered).toBe(true);
+  });
+
+  it("같은 시도의 연속 실패는 오류별로 감사가 남는다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    let n = 0;
+    const hiworks = makeHiworks(() => {
+      const e = ++n === 1 ? "err-first" : "err-second";
+      return new Response(JSON.stringify({ error: e }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", opts, ids.user),
+    ).rejects.toThrow("err-first");
+    // 명시적 재시도는 같은 attempt를 재개해 다른 오류로 다시 실패한다
+    await expect(
+      draftApproval(db, storage, hiworks, o.id, "order", opts, ids.user),
+    ).rejects.toThrow("err-second");
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const failed = audits
+      .filter((a) => a.action === "approval.draft_failed")
+      .map((a) => (a.detail as { error?: string }).error);
+    // attemptId만으로 중복을 걸러내면 두 번째 오류의 감사가 영구 누락된다
+    expect(failed).toHaveLength(2);
+    expect(failed.some((e) => e?.includes("err-first"))).toBe(true);
+    expect(failed.some((e) => e?.includes("err-second"))).toBe(true);
+  });
+
   it("연결 후 시도가 종결됐으면 잔존 실패 표시를 지우고 재기안 오류를 던진다", async () => {
     const o = await makeOrder("PDF_READY", {
       failedStep: "APPROVAL_DRAFT", // 이전 시도의 잔존 실패 표시

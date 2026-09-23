@@ -257,11 +257,15 @@ interface DraftRequestSnapshot {
 function asRequestSnapshot(v: unknown): DraftRequestSnapshot | undefined {
   if (!v || typeof v !== "object") return undefined;
   const s = v as Record<string, unknown>;
+  // 빈 문자열도 거부한다 — 빈 form_id·빈 저장 키의 스냅샷을 재개하면 같은
+  // 멱등키에 무의미한 요청이 나가고 명시적 재시도도 같은 실패를 반복한다
+  const filled = (x: unknown): x is string =>
+    typeof x === "string" && x.trim().length > 0;
   if (
-    typeof s.subject !== "string" ||
-    typeof s.contents !== "string" ||
-    typeof s.formId !== "string" ||
-    typeof s.callbackUrl !== "string"
+    !filled(s.subject) ||
+    !filled(s.contents) ||
+    !filled(s.formId) ||
+    !filled(s.callbackUrl)
   ) {
     return undefined;
   }
@@ -276,7 +280,7 @@ function asRequestSnapshot(v: unknown): DraftRequestSnapshot | undefined {
     formId: s.formId,
     callbackUrl: s.callbackUrl,
     file:
-      file && typeof file.s3Key === "string" && typeof file.fileName === "string"
+      file && filled(file.s3Key) && filled(file.fileName)
         ? { s3Key: file.s3Key, fileName: file.fileName }
         : null,
   };
@@ -509,6 +513,69 @@ export async function draftApproval(
     popupUrl: a.popupUrl,
     reused,
   });
+  /**
+   * 완료된 기안의 지연 부기 — 잔존 실패 표시 정리·allowedFrom 전이·누락된
+   * approval.drafted 감사 보충. claim의 재사용 경로와 catch의 live 수렴이
+   * 같이 쓴다 — ③a(연결)만 커밋되고 ③b가 롤백된 건을 여기서 회복한다.
+   * advisory 잠금 아래에서 확인·기록하므로 완료자의 ③b와 직렬화돼 중복되지
+   * 않는다
+   */
+  const finishReusedAttempt = async (
+    q: DbLike,
+    ord: typeof schema.purchaseOrders.$inferSelect,
+    att: ReusableAttempt,
+  ) => {
+    // 기안이 남아 있는데 이전 실패 표시만 남은 건은 정리한다
+    if (ord.failedStep === def.step) {
+      await q
+        .update(schema.purchaseOrders)
+        .set({ failedStep: null, lastError: null, updatedAt: new Date() })
+        .where(eq(schema.purchaseOrders.id, orderId));
+    }
+    // finalize 전이가 실패해 allowedFrom에 머문 건은 여기서 복구한다
+    // (이미 진행된 상태는 가드가 막는다)
+    const moved = await q
+      .update(schema.purchaseOrders)
+      .set({ status: def.target, updatedAt: new Date() })
+      .where(
+        and(
+          eq(schema.purchaseOrders.id, orderId),
+          inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
+        ),
+      )
+      .returning({ id: schema.purchaseOrders.id });
+    // 누락된 approval.drafted 감사는 전이 성공 여부와 무관하게 보충한다 —
+    // ③b 롤백으로 연결만 남은 건이 CANCELED 등으로 이동했어도 기안 이력은
+    // 남아야 한다
+    const draftedLogs = await q
+      .select({ detail: schema.auditLogs.detail })
+      .from(schema.auditLogs)
+      .where(
+        and(
+          eq(schema.auditLogs.orderId, orderId),
+          eq(schema.auditLogs.action, "approval.drafted"),
+        ),
+      );
+    const logged = draftedLogs.some(
+      (a) =>
+        (a.detail as { attemptId?: string } | null)?.attemptId === att.id,
+    );
+    if (!logged) {
+      await recordAudit(q, {
+        orderId,
+        actorId,
+        action: "approval.drafted",
+        detail: {
+          docType,
+          attemptId: att.id,
+          attemptNo: att.attemptNo,
+          approvalId: att.approvalId,
+          recovered: true,
+          statusSkipped: moved.length === 0 || undefined,
+        },
+      });
+    }
+  };
   /** 외부 저장소 읽기 상한 — 리스가 커버하는 작업에 무제한 대기를 넣지 않는다 */
   const withTimeout = <T>(p: Promise<T>, ms: number, label: string): Promise<T> => {
     let timer: ReturnType<typeof setTimeout>;
@@ -579,58 +646,7 @@ export async function draftApproval(
         // 복구·누락 감사 보충까지 여기서 한다(완료자의 ③b와 잠금 아래에서
         // 직렬화되므로 감사가 중복되지 않는다)
         const finishReused = async (att: ReusableAttempt) => {
-          // 기안이 남아 있는데 이전 실패 표시만 남은 건은 정리한다
-          if (order.failedStep === def.step) {
-            await tx
-              .update(schema.purchaseOrders)
-              .set({ failedStep: null, lastError: null, updatedAt: new Date() })
-              .where(eq(schema.purchaseOrders.id, orderId));
-          }
-          // finalize 전이가 실패해 allowedFrom에 머문 건은 여기서 복구한다
-          // (이미 진행된 상태는 가드가 막는다)
-          const moved = await tx
-            .update(schema.purchaseOrders)
-            .set({ status: def.target, updatedAt: new Date() })
-            .where(
-              and(
-                eq(schema.purchaseOrders.id, orderId),
-                inArray(schema.purchaseOrders.status, [...def.allowedFrom]),
-              ),
-            )
-            .returning({ id: schema.purchaseOrders.id });
-          // 누락된 approval.drafted 감사는 전이 성공 여부와 무관하게 보충한다 —
-          // ③b 롤백으로 연결만 남은 건이 CANCELED 등으로 이동했어도 기안 이력은
-          // 남아야 한다. advisory 잠금 아래에서 확인·기록하므로 완료자의 ③b와
-          // 직렬화돼 중복되지 않는다
-          const draftedLogs = await tx
-            .select({ detail: schema.auditLogs.detail })
-            .from(schema.auditLogs)
-            .where(
-              and(
-                eq(schema.auditLogs.orderId, orderId),
-                eq(schema.auditLogs.action, "approval.drafted"),
-              ),
-            );
-          const logged = draftedLogs.some(
-            (a) =>
-              (a.detail as { attemptId?: string } | null)?.attemptId ===
-              att.id,
-          );
-          if (!logged) {
-            await recordAudit(tx as DbLike, {
-              orderId,
-              actorId,
-              action: "approval.drafted",
-              detail: {
-                docType,
-                attemptId: att.id,
-                attemptNo: att.attemptNo,
-                approvalId: att.approvalId,
-                recovered: true,
-                statusSkipped: moved.length === 0 || undefined,
-              },
-            });
-          }
+          await finishReusedAttempt(tx as DbLike, order, att);
           return { kind: "reused" as const, attempt: att };
         };
 
@@ -780,11 +796,13 @@ export async function draftApproval(
                 eq(schema.auditLogs.action, "approval.draft_failed"),
               ),
             );
-          const logged = failedLogs.some(
-            (a) =>
-              (a.detail as { attemptId?: string } | null)?.attemptId ===
-              resumable.id,
-          );
+          const curErr = resumable.lastError.slice(0, 500);
+          const logged = failedLogs.some((a) => {
+            const d = a.detail as
+              | { attemptId?: string; error?: string }
+              | null;
+            return d?.attemptId === resumable.id && d?.error === curErr;
+          });
           if (!logged) {
             await recordAudit(tx as DbLike, {
               orderId,
@@ -794,7 +812,7 @@ export async function draftApproval(
                 docType,
                 step: def.step,
                 attemptId: resumable.id,
-                error: resumable.lastError.slice(0, 500),
+                error: curErr,
                 recovered: true,
               },
             });
@@ -1286,13 +1304,15 @@ export async function draftApproval(
         // 내 시도에 오류를 남기고 리스를 해제한다 — 기다리던 형제는
         // lastError로 같은 실패를 받아 자동 재전송하지 않고, 다음 명시적
         // 호출이 같은 멱등키로 재개한다. 토큰 조건으로 인계된 리스는 건드리지
-        // 않는다.
+        // 않는다. leaseToken은 지우지 않는다 — leaseExpiresAt=null이 리스
+        // 종료를 표시하고, 남은 토큰은 ㉡이 우리가 단 마커인지 구별하는
+        // 소유권 증거로 쓴다(토큰까지 지우면 같은 오류 문자열의 이전
+        // 소유자와 구분할 수 없다)
         if (claimAttemptId) {
           await tx
             .update(schema.approvalAttempts)
             .set({
               leaseExpiresAt: null,
-              leaseToken: null,
               lastError: message.slice(0, 500),
             })
             .where(
@@ -1348,21 +1368,23 @@ export async function draftApproval(
           }
           // ㉠과 같은 소유권 게이트 — 인계·교체된 시도에 이전 소유자의 늦은
           // 실패 감사를 남기면 같은 attemptId의 중복 검사 때문에 최신
-          // 소유자의 유실 감사 복구까지 막힌다. 우리가 ㉠에서 남긴 마커
-          // (같은 오류)이거나 리스가 아직 우리 것인 경우만 기록한다 — ㉠이
-          // 리스를 해제한 뒤라 토큰만으로는 자기 마커를 구분할 수 없다
+          // 소유자의 유실 감사 복구까지 막힌다. ㉠은 leaseToken을 지우지
+          // 않으므로 토큰+마커 둘 다 우리 것이어야 우리가 단 실패다 —
+          // 같은 오류 문자열로는 소유자를 구분할 수 없다(이전 소유자의
+          // 늦은 실패가 동일 오류로 오면 문자열이 같아진다)
           const msg = message.slice(0, 500);
           if (
             claimAttemptId &&
             (!latest ||
               latest.id !== claimAttemptId ||
-              (latest.leaseToken !== claimLeaseToken &&
-                latest.lastError !== msg))
+              latest.leaseToken !== claimLeaseToken ||
+              latest.lastError !== msg)
           ) {
             return undefined;
           }
-          // 같은 실패의 감사는 한 번만 — 시도 연결 실패는 attemptId로,
-          // 시도 행 이전(검증) 실패는 step+error로 중복을 걸러낸다
+          // 같은 실패의 감사는 한 번만 — 시도 연결 실패는 attemptId+error로,
+          // 시도 행 이전(검증) 실패는 step+error로 중복을 걸러낸다. 같은
+          // attempt의 다른 오류(재시도 후 새 실패)는 별도 감사로 남는다
           const failedLogs = await tx
             .select({ detail: schema.auditLogs.detail })
             .from(schema.auditLogs)
@@ -1377,7 +1399,7 @@ export async function draftApproval(
               | { attemptId?: string; step?: string; error?: string }
               | null;
             return claimAttemptId
-              ? d?.attemptId === claimAttemptId
+              ? d?.attemptId === claimAttemptId && d?.error === msg
               : d?.step === def.step && d?.error === msg;
           });
           if (!dup) {
@@ -1404,6 +1426,33 @@ export async function draftApproval(
       );
     }
     if (sibling?.approvalId && sibling.popupUrl) {
+      // ③a로 문서는 연결됐지만 ③b가 롤백됐을 수 있다 — 전이·감사 복구 없이
+      // 성공을 돌려주면 주문이 allowedFrom에 멈추고 뒤따르는 콜백 전이도
+      // 가드에 막힌다. claim의 재사용 경로와 같은 복구를 잠금 아래에서
+      // 실행한다(복구 자체가 실패해도 결과는 돌려준다 — 다음 호출이 다시
+      // 복구한다)
+      try {
+        await db.transaction(async (tx) => {
+          await tx.execute(lockSql);
+          const [ord] = await tx
+            .select()
+            .from(schema.purchaseOrders)
+            .where(eq(schema.purchaseOrders.id, orderId))
+            .limit(1);
+          if (ord) {
+            await finishReusedAttempt(
+              tx as DbLike,
+              ord,
+              sibling as ReusableAttempt,
+            );
+          }
+        });
+      } catch (recErr) {
+        console.error(
+          `approval draft finalize recovery failed (order=${orderId}, ${docType}):`,
+          recErr,
+        );
+      }
       return toResult(sibling as ReusableAttempt, true);
     }
     throw e;

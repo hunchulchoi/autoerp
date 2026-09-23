@@ -105,7 +105,7 @@ function safeExtract<T>(
 }
 
 const SENSITIVE_WORD =
-  "token|secret|password|passwd|session|authorization|credential|api[_-]?key|cert[_-]?key|state|hmac|signature|base64|private[_-]?key";
+  "token|secret|password|passwd|session|authorization|credential|api[_-]?key|cert[_-]?key|approval[_-]?key|state|hmac|signature|base64|private[_-]?key";
 const SENSITIVE_KEY_RE = new RegExp(SENSITIVE_WORD, "i");
 // URL 형 값은 쿼리·프래그먼트를 잘라 기록한다 — 상대 경로·프로토콜 상대
 // URL에도 토큰이 실릴 수 있어 경로만 남긴다. 자른 뒤에도 공통 스크럽을
@@ -121,6 +121,19 @@ const EMBEDDED_URL_RE = /https?:\/\/[^\s"'<>)\]}]+/gi;
 // 구분자까지 통째로 치환해 base64 패딩(=)·공백 포함 비밀·이스케이프
 // 따옴표(\")가 있어도 새지 않게 한다
 const SENSITIVE_KEY_CHARS = `[A-Za-z0-9_-]*(?:${SENSITIVE_WORD})[A-Za-z0-9_-]*`;
+// JSON 이스케이프 정규화 — `to\u006ben`·`https:\/\/` 처럼 이스케이프로
+// 감춘 민감 키·URL이 아래 패턴을 우회하지 못하게 먼저 푼다
+const UNICODE_ESC_RE = /\\u([0-9a-fA-F]{4})/gi;
+const ESCAPED_SLASH_RE = /\\\//g;
+// URL 인증정보(user:pass@) — 호스트만 남긴다
+const USERINFO_RE = /\/\/[^/@\s"'<>)\]}]*@/g;
+// 평문에 섞인 상대·프로토콜 상대 URL — 절대 URL과 마찬가지로 쿼리·
+// 프래그먼트를 잘라 경로만 남긴다
+const EMBEDDED_REL_URL_RE = /\/[^\s"'<>)\]}?#]*[?#][^\s"'<>)\]}]*/g;
+// 키 없이 나타나는 긴 base64 블롭 — 첨부 원문·토큰 덩어리가 에러 본문에
+// 실려도 요약에 남지 않게 한다(정상 식별자·경로가 잘리는 과도 마스킹은
+// 비밀 유출보다 안전하다)
+const BASE64_RUN_RE = /[A-Za-z0-9+/]{40,}={0,2}/g;
 // 따옴표 값 — 여는 따옴표와 같은 종류의 닫는 따옴표까지 치환한다.
 // 값 안의 반대쪽 따옴표(' inside "…")나 이스케이프(\"·\')·줄바꿈은 값의
 // 일부로 소비한다. 이스케이프된 닫는 따옴표(\" )가 진짜 종료인지 값 내부
@@ -149,11 +162,18 @@ export function summarize(out: unknown, depth = 0): unknown {
   if (out === null || out === undefined) return out;
   if (typeof out === "string") {
     let masked = out
+      .replace(UNICODE_ESC_RE, (_, h: string) =>
+        String.fromCharCode(parseInt(h, 16)),
+      )
+      .replace(ESCAPED_SLASH_RE, "/")
       .replace(BEARER_RE, "Bearer ***")
-      .replace(EMBEDDED_URL_RE, (u) => u.split(/[?#]/)[0]);
+      .replace(EMBEDDED_URL_RE, (u) => u.split(/[?#]/)[0])
+      .replace(EMBEDDED_REL_URL_RE, (u) => u.split(/[?#]/)[0])
+      .replace(USERINFO_RE, "//***@");
     masked = masked
       .replace(SENSITIVE_QUOTED_RE, '$1$2"***"')
-      .replace(SENSITIVE_ASSIGN_RE, "$1$2***");
+      .replace(SENSITIVE_ASSIGN_RE, "$1$2***")
+      .replace(BASE64_RUN_RE, "***");
     return masked.length > MAX_STRING
       ? `${masked.slice(0, MAX_STRING)}…`
       : masked;

@@ -333,6 +333,58 @@ describe("runExternalCall (mock)", () => {
     expect(s["x-api-key"]).toBe("***");
     expect(String(rows[0].responseSummary)).not.toContain("SENTINEL_KEY");
   });
+
+  it("이스케이프된 민감 키(\\u)·이스케이프 슬래시 URL도 스크럽한다", async () => {
+    const { db, rows } = fakeDb();
+    const fn = vi.fn().mockRejectedValue(
+      new Error(
+        'bad {"to\\u006ben":"SENTINEL_UESC"} see https:\\/\\/h.test\\/cb?code=SENTINEL_ESC_URL',
+      ),
+    );
+    await expect(
+      runExternalCall(db as never, meta, fn, { sleep }),
+    ).rejects.toThrow();
+    const s = rows[0].responseSummary as { error: string };
+    expect(s.error).not.toContain("SENTINEL_UESC");
+    expect(s.error).not.toContain("SENTINEL_ESC_URL");
+    expect(s.error).toContain("https://h.test/cb");
+  });
+
+  it("URL 인증정보(user:pass@)·평문 상대 URL 쿼리도 남기지 않는다", async () => {
+    const { db, rows } = fakeDb();
+    const fn = vi
+      .fn()
+      .mockRejectedValue(
+        new Error(
+          "auth https://user:SENTINEL_PW@h.test/cb rel /cb?code=SENTINEL_REL",
+        ),
+      );
+    await expect(
+      runExternalCall(db as never, meta, fn, { sleep }),
+    ).rejects.toThrow();
+    const s = rows[0].responseSummary as { error: string };
+    expect(s.error).not.toContain("SENTINEL_PW");
+    expect(s.error).not.toContain("SENTINEL_REL");
+    expect(s.error).toContain("https://***@h.test/cb");
+  });
+
+  it("approval_key·키 없는 긴 base64 블롭도 마스킹한다", async () => {
+    const { db, rows } = fakeDb();
+    await runExternalCall(
+      db as never,
+      meta,
+      async () => ({
+        approvalKey: "SENTINEL_AK",
+        approvalId: "AID-9", // 식별자는 남긴다
+        data: "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkwMTIzNDU2Nzg5",
+      }),
+      { sleep },
+    );
+    const s = rows[0].responseSummary as Record<string, unknown>;
+    expect(s.approvalKey).toBe("***");
+    expect(s.approvalId).toBe("AID-9");
+    expect(String(s.data)).not.toContain("QUJDREVGR0hJ");
+  });
 });
 
 describe.skipIf(!hasDb)("runExternalCall (실DB)", () => {
