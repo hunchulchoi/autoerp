@@ -594,4 +594,48 @@ describe.skipIf(!hasDb)("sendFactoryMail (실DB)", () => {
       .where(eq(schema.purchaseOrders.id, order.id));
     expect(o.status).toBe("PI_RECEIVED");
   });
+
+  it("클레임을 회수당한 이전 소유자의 늦은 실패가 새 소유자의 성공을 덮지 않는다", async () => {
+    const order = await makeOrder("MAIL_PENDING");
+    await attachPdf(order.id);
+    // A의 POST를 붙잡아 리스(150ms)를 넘긴다 — B가 회수해 성공한 뒤에야
+    // A의 POST가 실패로 끝나도록 게이트를 둔다
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let first = true;
+    const hw = makeHiworks(async () => {
+      if (first) {
+        first = false;
+        await gate;
+        return new Response(JSON.stringify({ error: "late" }), {
+          status: 500,
+        });
+      }
+      return okMail();
+    });
+    const a = sendFactoryMail(db, hw, order.id, {
+      ...opts,
+      claimLeaseMs: 150,
+    }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 50)); // A claim 커밋 + POST 진입
+    const b = await sendFactoryMail(db, hw, order.id, {
+      ...opts,
+      claimLeaseMs: 150,
+    }); // 리스 만료 후 회수 → 재POST → 성공 확정
+    expect(b.mailSendId).toBeTruthy();
+    release(); // 이제 A의 POST가 500으로 끝난다
+    await a;
+    const sends = await db
+      .select()
+      .from(schema.mailSends)
+      .where(eq(schema.mailSends.orderId, order.id));
+    expect(sends).toHaveLength(1);
+    expect(sends[0].result).toBe("success"); // 늦은 실패가 덮지 않는다
+    const [o] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, order.id));
+    expect(o.status).toBe("PI_WAITING");
+    expect(o.failedStep).toBeNull();
+  });
 });

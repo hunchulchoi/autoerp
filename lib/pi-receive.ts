@@ -22,6 +22,7 @@ import { createHash, randomUUID } from "crypto";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import { recordAudit, recordOrphanAudit } from "./audit";
+import { DEFAULT_CLAIM_LEASE_MS } from "./factory-mail";
 import type { FileStorage } from "./order-pdf";
 
 type DbLike = Pick<Db, "select" | "insert" | "update" | "transaction">;
@@ -74,9 +75,22 @@ export interface PiIngestMail {
 /** 발주번호 추출 — PO-{공장코드}-{yyyyMMdd}-{순번} 형식 */
 const ORDER_NO_RE = /PO-[A-Za-z0-9]+-\d{8}-\d+/;
 
-/** RFC5322 mailbox에서 주소만 꺼낸다 — "Name <a@b>"와 bare "a@b" 모두 처리 */
-const addrOf = (s: string) =>
-  (s.match(/<([^<>\s]+)>/)?.[1] ?? s).trim().toLowerCase();
+/** RFC5322 mailbox 목록에서 주소들을 꺼낸다 — 인용 표시이름·주석 안의
+ *  <...>는 스푸핑에 쓸 수 있으므로 먼저 제거한다. "Name <a@b>", bare
+ *  "a@b", 쉼표로 나열된 다중 주소 모두 처리한다 */
+const addrList = (s: string): string[] => {
+  const stripped = s.replace(/"[^"]*"/g, " ").replace(/\([^)]*\)/g, " ");
+  const angled = [...stripped.matchAll(/<([^<>\s]*)>/g)]
+    .map((m) => m[1].trim().toLowerCase())
+    .filter(Boolean);
+  if (angled.length > 0) return angled;
+  return stripped
+    .split(",")
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+};
+const hasAddr = (s: string, addr: string) =>
+  addrList(s).includes(addr.trim().toLowerCase());
 
 /** 저장·표시용 안전 파일명 — 경로 요소와 제어문자를 제거한다 */
 export function sanitizePiFileName(name: string): string {
@@ -121,12 +135,10 @@ type AcceptOutcome =
   | { kind: "dup"; fileId: string; fileName: string }
   | { kind: "bad_status" };
 
-// 발송 클레임 대기 상수 — factory-mail의 기본 claimLeaseMs(60s)와 POST
-// 상한(fetchTimeout 15s)에 맞춘다. fresh claim이 보이면 발송이 진행 중인
-// 것이므로 짧게 기다렸다가 상태를 다시 본다.
-const MAIL_CLAIM_FRESH_MS = 60_000;
+// 발송 클레임 대기 — fresh claim(createdAt + sendClaimLeaseMs 이내)이
+// 보이면 발송이 진행 중인 것이므로 그 리스 만료까지 기다렸다가 상태를
+// 다시 본다. lease 기본값은 factory-mail의 DEFAULT_CLAIM_LEASE_MS와 같다.
 const SEND_WAIT_POLL_MS = 150;
-const SEND_WAIT_MAX_MS = 25_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -136,7 +148,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * 호출부가 발신자·권한 검증을 끝낸 뒤 부른다.
  * 발송 POST는 트랜잭션 밖에서 진행되므로 advisory 잠금만으로는 POST 도중
  * 도착을 막지 못한다 — MAIL_PENDING/MAIL_SENT에서 fresh sending 클레임이
- * 보이면 발송 완료를 기다렸다가(PI_WAITING 커밋) 재판정한다.
+ * 보이면 그 클레임의 리스가 끝날 때까지 기다렸다가(PI_WAITING 커밋 또는
+ * 실패 확정) 재판정한다.
  */
 async function acceptPiFile(
   db: DbLike,
@@ -144,6 +157,7 @@ async function acceptPiFile(
   orderId: string,
   file: PiFileInput,
   detail: Record<string, unknown>,
+  sendClaimLeaseMs: number,
 ): Promise<AcceptOutcome> {
   const digest = sha256(file.body);
   const dupCheck = (q: DbLike) =>
@@ -162,7 +176,8 @@ async function acceptPiFile(
 
   const fileName = sanitizePiFileName(file.fileName);
   const s3Key = `orders/${orderId}/pi-${randomUUID()}-${fileName}`;
-  const deadline = Date.now() + SEND_WAIT_MAX_MS;
+  // 무한 대기 방지 — 회수·재클레임이 연달아 일어나도 lease+여유를 넘지 않는다
+  const deadline = Date.now() + sendClaimLeaseMs + 10_000;
 
   try {
     for (;;) {
@@ -179,24 +194,66 @@ async function acceptPiFile(
           .for("update")
           .limit(1);
         if (!cur) return { kind: "bad_status" as const };
+        let converged = false;
         if (!["PI_WAITING", "PI_RECEIVED"].includes(cur.status)) {
           if (["MAIL_PENDING", "MAIL_SENT"].includes(cur.status)) {
             // 발송 클레임이 커밋돼 있고 리스가 살아 있으면 POST가 진행
             // 중이다 — finalize의 PI_WAITING 커밋을 기다렸다가 다시 본다
             const [claim] = await tx
-              .select({ id: schema.mailSends.id })
+              .select({
+                id: schema.mailSends.id,
+                createdAt: schema.mailSends.createdAt,
+              })
               .from(schema.mailSends)
               .where(
                 and(
                   eq(schema.mailSends.orderId, orderId),
                   eq(schema.mailSends.result, "sending"),
-                  sql`${schema.mailSends.createdAt} > now() - interval '${sql.raw(String(Math.ceil(MAIL_CLAIM_FRESH_MS / 1000)))} seconds'`,
                 ),
               )
+              .orderBy(desc(schema.mailSends.createdAt))
               .limit(1);
-            if (claim) return { kind: "wait" as const };
+            if (claim) {
+              const freshUntil =
+                claim.createdAt.getTime() + sendClaimLeaseMs;
+              if (Date.now() < freshUntil) {
+                return { kind: "wait" as const, until: freshUntil };
+              }
+              // stale 클레임 — 발송 측 finalize를 잃은 채 남았다. PI가
+              // 도착했다는 것 자체가 발주 메일이 공장에 닿은 증거이므로
+              // 여기서 발송을 확정하고 접수를 진행한다(영구 거부 방지)
+              await tx
+                .update(schema.mailSends)
+                .set({
+                  result: "success",
+                  sentAt: claim.createdAt,
+                  error: "converged: PI 수신으로 발송 확정",
+                })
+                .where(
+                  and(
+                    eq(schema.mailSends.id, claim.id),
+                    eq(schema.mailSends.result, "sending"),
+                  ),
+                );
+              await tx
+                .update(schema.purchaseOrders)
+                .set({ status: "PI_WAITING", updatedAt: new Date() })
+                .where(
+                  and(
+                    eq(schema.purchaseOrders.id, orderId),
+                    inArray(schema.purchaseOrders.status, [
+                      "MAIL_PENDING",
+                      "MAIL_SENT",
+                    ]),
+                  ),
+                );
+              converged = true;
+            } else {
+              return { kind: "bad_status" as const };
+            }
+          } else {
+            return { kind: "bad_status" as const };
           }
-          return { kind: "bad_status" as const };
         }
         // 권위적 중복 검사 — 앞선 접수가 커밋한 뒤에야 잠금이 풀리므로
         // 동시 재접수의 패자는 여기서 같은 sha256 감사를 본다
@@ -234,6 +291,7 @@ async function acceptPiFile(
             s3Key,
             fileName,
             sha256: digest,
+            ...(converged ? { sendConverged: true } : {}),
             ...detail,
           },
         });
@@ -245,13 +303,19 @@ async function acceptPiFile(
         };
       });
       if (out.kind !== "wait") return out;
-      if (Date.now() > deadline) return { kind: "bad_status" };
-      await sleep(SEND_WAIT_POLL_MS);
+      const now = Date.now();
+      if (now >= out.until || now > deadline) return { kind: "bad_status" };
+      await sleep(Math.min(SEND_WAIT_POLL_MS, out.until - now));
     }
   } catch (e) {
     // 트랜잭션 롤백 시 storage.put은 이미 실행됐을 수 있다 — 행 없는
-    // 고아 객체가 남지 않게 최선 노력으로 지운다(delete는 필수 계약)
-    await storage.delete(s3Key).catch(() => undefined);
+    // 고아 객체가 남지 않게 지운다(delete는 필수 계약). 삭제 실패는 삼키되
+    // 로그로 남겨 고아를 추적할 수 있게 한다
+    await storage
+      .delete(s3Key)
+      .catch((de) =>
+        console.warn("PI 고아 객체 보상 삭제 실패", s3Key, de),
+      );
     throw e;
   }
 }
@@ -265,7 +329,12 @@ export async function uploadPi(
   storage: FileStorage,
   orderId: string,
   file: PiFileInput,
-  opts: { actorId?: string | null; maxBytes?: number },
+  opts: {
+    actorId?: string | null;
+    maxBytes?: number;
+    /** 발송 클레임 리스 — sendFactoryMail의 claimLeaseMs와 맞춰야 한다 */
+    claimLeaseMs?: number;
+  },
 ): Promise<PiReceiveResult> {
   const [order] = await db
     .select()
@@ -305,10 +374,14 @@ export async function uploadPi(
     });
     return { accepted: false, reason: "invalid_file", orderId };
   }
-  const out = await acceptPiFile(db, storage, orderId, file, {
-    via: "upload",
-    actorId: opts.actorId,
-  });
+  const out = await acceptPiFile(
+    db,
+    storage,
+    orderId,
+    file,
+    { via: "upload", actorId: opts.actorId },
+    opts.claimLeaseMs ?? DEFAULT_CLAIM_LEASE_MS,
+  );
   if (out.kind === "bad_status") {
     return { accepted: false, reason: "bad_status", orderId };
   }
@@ -330,10 +403,15 @@ export async function ingestPiMail(
   db: DbLike,
   storage: FileStorage,
   mail: PiIngestMail,
-  opts: { piInbox: string; maxBytes?: number },
+  opts: {
+    piInbox: string;
+    maxBytes?: number;
+    /** 발송 클레임 리스 — sendFactoryMail의 claimLeaseMs와 맞춰야 한다 */
+    claimLeaseMs?: number;
+  },
 ): Promise<PiReceiveResult> {
   // 전용 주소 확인 — 다른 수신지로 온 메일은 PI로 취급하지 않는다
-  if (addrOf(mail.to) !== addrOf(opts.piInbox)) {
+  if (!hasAddr(mail.to, opts.piInbox)) {
     return { accepted: false, reason: "wrong_inbox" };
   }
 
@@ -386,7 +464,7 @@ export async function ingestPiMail(
   if (
     !mail.fromVerified ||
     !factory ||
-    addrOf(factory.contactEmail) !== addrOf(mail.from)
+    !hasAddr(mail.from, factory.contactEmail)
   ) {
     return reject("untrusted_sender", {
       senderVerified: mail.fromVerified === true,
@@ -405,11 +483,14 @@ export async function ingestPiMail(
   for (const att of pdfs) {
     const check = validatePiFile(att, opts.maxBytes ?? PI_MAX_BYTES);
     if (check.ok) {
-      const out = await acceptPiFile(db, storage, order.id, att, {
-        via: "mail",
-        from: mail.from,
-        subject: mail.subject,
-      });
+      const out = await acceptPiFile(
+        db,
+        storage,
+        order.id,
+        att,
+        { via: "mail", from: mail.from, subject: mail.subject },
+        opts.claimLeaseMs ?? DEFAULT_CLAIM_LEASE_MS,
+      );
       if (out.kind === "bad_status") {
         return reject("bad_status");
       }

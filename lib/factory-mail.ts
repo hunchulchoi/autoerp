@@ -88,6 +88,9 @@ export function verifyDownloadLink(
   return { ok: true };
 }
 
+/** 발송 클레임 기본 리스 — pi-receive도 같은 값으로 클레임 freshness를 판정한다 */
+export const DEFAULT_CLAIM_LEASE_MS = 60_000;
+
 type MailSendRow = typeof schema.mailSends.$inferSelect;
 
 type MailClaim =
@@ -118,7 +121,7 @@ export async function sendFactoryMail(
   opts: SendFactoryMailOptions,
 ): Promise<SendFactoryMailResult> {
   const lockSql = sql`select pg_advisory_xact_lock(hashtextextended(${`${orderId}:order`}, 0))`;
-  const claimLeaseMs = opts.claimLeaseMs ?? 60_000;
+  const claimLeaseMs = opts.claimLeaseMs ?? DEFAULT_CLAIM_LEASE_MS;
   const pollMs = 100;
 
   const tryClaim = async (): Promise<MailClaim> =>
@@ -308,18 +311,27 @@ export async function sendFactoryMail(
 
     // finalize — claim 행을 결과로 확정하고 상태를 진행한다. 실패하면
     // claim이 sending으로 남아 리스 만료 후 다른 호출이 회수한다.
+    // createdAt이 클레임 시각과 다르면 이미 회수된 행 — 늦게 끝난 이전
+    // 소유자가 새 소유자의 결과를 덮지 않는다.
+    const claimAt = claim.row.createdAt?.getTime();
     let finErr: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         await db.transaction(async (tx) => {
           await tx.execute(lockSql);
           const [cur] = await tx
-            .select({ result: schema.mailSends.result })
+            .select({
+              result: schema.mailSends.result,
+              createdAt: schema.mailSends.createdAt,
+            })
             .from(schema.mailSends)
             .where(eq(schema.mailSends.id, claim.row.id))
             .limit(1);
+          if (!cur || cur.createdAt.getTime() !== claimAt) {
+            return; // 회수된 행 — 우리 결과를 기록하지 않는다
+          }
           if (posted) {
-            if (cur?.result === "success") return; // 이미 마무리됐다
+            if (cur.result === "success") return; // 이미 마무리됐다
             await tx
               .update(schema.mailSends)
               .set({ result: "success", sentAt: new Date(), error: null })

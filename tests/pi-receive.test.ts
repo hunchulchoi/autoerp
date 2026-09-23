@@ -477,6 +477,67 @@ describe.skipIf(!hasDb)("PI 수신·업로드 (실DB)", () => {
     expect((await getOrder(order.id)).status).toBe("PI_RECEIVED");
   });
 
+  it("인용 표시이름 안의 주소로 발신자를 속일 수 없다", async () => {
+    const order = await makeOrder("PI_WAITING");
+    const res = await ingestPiMail(
+      db,
+      storage,
+      {
+        ...mailTo(order),
+        // 표시이름에 공장 주소를 넣고 실제 발신자는 공격자 — 거부돼야 한다
+        from: '"공장 <factory@test.local>" <attacker@evil.test>',
+      },
+      { piInbox: INBOX },
+    );
+    expect(res.accepted).toBe(false);
+    if (!res.accepted) expect(res.reason).toBe("untrusted_sender");
+    // 다중 수신지에 전용 주소가 섞여 있으면 접수한다
+    const order2 = await makeOrder("PI_WAITING");
+    const res2 = await ingestPiMail(
+      db,
+      storage,
+      {
+        ...mailTo(order2),
+        to: 'ops@autoerp.test, "PI 수신" <pi@autoerp.test>',
+      },
+      { piInbox: INBOX },
+    );
+    expect(res2.accepted).toBe(true);
+  });
+
+  it("발송 클레임이 stale로 남아 있어도 도착한 PI가 발송을 수렴시키고 접수된다", async () => {
+    const order = await makeOrder("MAIL_PENDING");
+    // finalize를 잃은 발송 클레임 — POST 후 호출자가 죽은 상태를 재현
+    await db.insert(schema.mailSends).values({
+      orderId: order.id,
+      toAddress: "factory@test.local",
+      subject: `[발주서] ${order.orderNo}`,
+      result: "sending",
+      createdAt: new Date(Date.now() - 120_000),
+    });
+    const res = await ingestPiMail(db, storage, mailTo(order), {
+      piInbox: INBOX,
+      claimLeaseMs: 60_000,
+    });
+    expect(res.accepted).toBe(true);
+    if (!res.accepted) return;
+    expect(res.transitioned).toBe(true);
+    const [o] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, order.id));
+    expect(o.status).toBe("PI_RECEIVED");
+    // 클레임이 성공으로 수렴하고 감사에 수렴 표시가 남는다
+    const [send] = await db
+      .select()
+      .from(schema.mailSends)
+      .where(eq(schema.mailSends.orderId, order.id));
+    expect(send.result).toBe("success");
+    const acts = await audits(order.id);
+    const recv = acts.find((a) => a.action === "pi.received");
+    expect((recv?.detail as Record<string, unknown>).sendConverged).toBe(true);
+  });
+
   it("트랜잭션이 롤백되면 업로드된 스토리지 객체를 보상 삭제한다", async () => {
     const order = await makeOrder("PI_WAITING");
     const deleted: string[] = [];
