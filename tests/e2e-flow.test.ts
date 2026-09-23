@@ -20,19 +20,35 @@ import {
 import { sendFactoryMail } from "../lib/factory-mail";
 import { ingestPiMail } from "../lib/pi-receive";
 import { HiworksAdapter } from "../lib/hiworks";
-import type { EcountAdapter } from "../lib/ecount";
+import { EcountAdapter } from "../lib/ecount";
 import { hasDb } from "./env";
 
 const SECRET = "test-state-secret";
 const PI_INBOX = "pi@autoerp.test";
 
+const SEOUL_DATE = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul" });
+/** 서버 TZ와 무관하게 서울 달력 일자를 더한다 — lib/approval-callback과 같은 방식 */
+const addDaysStr = (d: string, n: number) => {
+  const [y, m, dd] = d.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, dd + n)).toISOString().slice(0, 10);
+};
+
+const jsonRes = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
 /**
  * E2E — 한 발주 건이 확인→ERP 등록·재조회→PDF→품의→공장 메일→PI 수신→
  * 명판 날인→선금 요청→CLOSED까지 전 파이프라인을 통과하는지 검증한다.
- * 수용 기준의 통합 확인 지점 (외부 시스템은 Mock 계약):
- *   2. 확인 전 전표 등록 불가 + 중복 발주번호 없음
- *   5. 콜백 위변조·재전송 견딤
- *   6. 실패 단계 보존 없이 끝까지 수렴
+ * 외부 시스템은 fetch 수준 Mock + 실제 어댑터(Ecount·Hiworks) 조합 —
+ * 인증·external_calls 기록·응답 파싱까지 실제 계약 경로를 탄다.
+ * 수용 기준의 통합 확인 지점:
+ *   2. 확인 전 전표 등록 불가 (중복 발주번호는 order-register 단위 테스트)
+ *   3. 재조회 필드 불일치 → ERP_VERIFICATION_FAILED 표시
+ *   5. 콜백 위변조 거부 후 정당 콜백 수렴
+ *   6. 실패 단계 보존 후 중단 단계부터 재실행·부작용(전표) 중복 없음
  */
 describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
   const db = createDb(process.env.DATABASE_URL!);
@@ -47,61 +63,104 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     stateTtlMs: 24 * 60 * 60_000,
   };
 
-  type FetchCall = { url: string; init?: RequestInit };
-  /** 원격 문서 상태 — 콜백 전에 이 값을 바꿔 승인·반려를 흉내낸다 */
-  let remoteStatus = "progress";
-  const hiworksCalls: FetchCall[] = [];
+  /**
+   * 하이웍스 Mock — 문서별 상태를 추적한다. 콜백 전에 테스트가
+   * setRemote(attempt, "complete")로 해당 문서만 승인 처리한다.
+   */
+  const docStatus = new Map<string, string>();
+  let docSeq = 0;
   const hiworks = new HiworksAdapter(
     {
       baseUrl: "http://mock.test/mock/hiworks",
       accessToken: "hw-token",
       fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
         const call = { url: String(url), init };
-        hiworksCalls.push(call);
-        if (call.url.includes("/mail/send")) {
+        const path = call.url.split("?")[0];
+        if (path.includes("/mail/send")) {
           const to = JSON.parse(String(init?.body ?? "{}")).to as string;
-          return new Response(JSON.stringify({ sent: [to], invalid: [] }), {
-            status: 200,
-            headers: { "content-type": "application/json" },
+          return jsonRes({ delivered: [to], rejected: [] });
+        }
+        if (path.includes("/notify")) return jsonRes({ ok: true });
+        if (init?.method === "GET" && path.includes("/approval/documents/")) {
+          const id = decodeURIComponent(path.split("/approval/documents/")[1]);
+          return jsonRes({
+            approval_id: id,
+            status: docStatus.get(id) ?? "progress",
           });
         }
-        if (call.url.includes("/notify")) {
-          return new Response(JSON.stringify({ ok: true }), { status: 200 });
-        }
-        if (call.init?.method === "GET" || !call.init?.method) {
-          return new Response(
-            JSON.stringify({ approval_id: "AID-1", status: remoteStatus }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        return new Response(
-          JSON.stringify({
-            approval_key: "KEY-X",
-            approval_id: `AID-${randomUUID().slice(0, 6)}`,
+        if (init?.method === "POST" && path.endsWith("/approval/documents")) {
+          const approvalId = `AID-E2E-${++docSeq}`;
+          docStatus.set(approvalId, "progress");
+          return jsonRes({
+            approval_key: `KEY-E2E-${docSeq}`,
+            approval_id: approvalId,
             login_url: "http://mock.test/popup",
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
+          });
+        }
+        return jsonRes({ error: "unexpected" }, 404);
       }) as typeof fetch,
       retry: { maxAttempts: 1 },
     },
     db,
   );
 
-  /** 등록 요청 DTO를 그대로 저장값으로 돌려주는 이카운트 mock — 필드 대조 통과 */
-  const postedBodies: unknown[] = [];
-  const ecount = {
-    post: async (_p: string, body: unknown) => {
-      postedBodies.push(body);
-      return { Data: { SLIP_NO: `SLIP-E2E-${postedBodies.length}` } };
+  /**
+   * 이카운트 Mock — 실제 EcountAdapter 위에서 zone/login 세션·
+   * external_calls 기록·응답 파싱을 전부 타고, 저장소만 메모리다.
+   * - POST /purchase-orders: 발주번호 기준으로 중복을 흡수한다 — 결과 불명
+   *   후 재전송돼도 같은 slipNo로 수렴해 이중 전표가 생기지 않는다.
+   * - GET /purchase-orders/{slipNo}: POST 시점에 저장된 복사본을 돌려준다 —
+   *   요청 객체를 재사용하지 않아 필드 대조가 실제 비교를 한다.
+   */
+  const slipStore = new Map<string, Record<string, unknown>>();
+  const slipByOrderNo = new Map<string, string>();
+  let slipSeq = 0;
+  /** true면 다음 전표 POST는 저장 후에도 500을 돌린다 — 등록 결과 불명 재현 */
+  let failNextSlipPost = false;
+  const ecount = new EcountAdapter(
+    {
+      baseUrl: "http://mock.test/mock/ecount",
+      companyId: "E2ECO",
+      userId: "tester",
+      apiKey: "mock-key",
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const call = { url: String(url), init };
+        const path = call.url.split("?")[0];
+        if (path.endsWith("/auth/zone")) return jsonRes({ Data: { ZONE: "AA" } });
+        if (path.endsWith("/auth/login"))
+          return jsonRes({ Data: { SESSION_ID: "SES-E2E" } });
+        if (init?.method === "POST" && path.endsWith("/purchase-orders")) {
+          const dto = JSON.parse(String(init.body)) as Record<string, unknown>;
+          const orderNo = String(dto.orderNo);
+          const existing = slipByOrderNo.get(orderNo);
+          if (existing) return jsonRes({ Data: { SLIP_NO: existing } });
+          const slipNo = `SLIP-E2E-${++slipSeq}`;
+          slipStore.set(
+            slipNo,
+            JSON.parse(JSON.stringify(dto)) as Record<string, unknown>,
+          );
+          slipByOrderNo.set(orderNo, slipNo);
+          if (failNextSlipPost) {
+            failNextSlipPost = false;
+            return jsonRes({ error: "stored but respond 500" }, 500);
+          }
+          return jsonRes({ Data: { SLIP_NO: slipNo } });
+        }
+        if (init?.method === "GET" && path.includes("/purchase-orders/")) {
+          const slipNo = decodeURIComponent(
+            path.split("/purchase-orders/")[1],
+          );
+          const stored = slipStore.get(slipNo);
+          if (!stored) return jsonRes({ error: "not found" }, 404);
+          return jsonRes({ Data: { ...stored, slipNo } });
+        }
+        return jsonRes({ error: "unexpected" }, 404);
+      }) as typeof fetch,
+      sessionTtlMs: 60_000,
+      retry: { maxAttempts: 1 },
     },
-    get: async () => ({
-      Data: {
-        ...(postedBodies[postedBodies.length - 1] as object),
-        slipNo: `SLIP-E2E-${postedBodies.length}`,
-      },
-    }),
-  } as unknown as EcountAdapter;
+    db,
+  );
 
   const fcode = `E2E${Date.now() % 1000}`;
   beforeAll(async () => {
@@ -265,8 +324,8 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     // 5. 발주 품의 기안 → 6. 콜백 승인 (progress 없이 complete도 수렴)
     await draftApproval(db, storage, hiworks, o.id, "order", draftOpts, ids.user);
     expect((await getOrder(o.id)).status).toBe("APPROVAL_DRAFTED");
-    remoteStatus = "complete";
     const att1 = await latestAttempt(o.id, "order");
+    docStatus.set(att1.approvalId!, "complete");
     const cb1 = await handleApprovalCallback(
       db,
       hiworks,
@@ -318,8 +377,8 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
       ids.user,
     );
     expect((await getOrder(o.id)).status).toBe("SEAL_DRAFTED");
-    remoteStatus = "complete";
     const att2 = await latestAttempt(o.id, "pi_seal");
+    docStatus.set(att2.approvalId!, "complete");
     const cb2 = await handleApprovalCallback(
       db,
       hiworks,
@@ -329,9 +388,23 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     expect(cb2.accepted).toBe(true);
     const scheduled = await getOrder(o.id);
     expect(scheduled.status).toBe("ADVANCE_SCHEDULED");
-    // 50,000 × 0.3 = 15,000 / 요청일 = 승인일 + 7일 (분산으로 밀릴 수 있음)
+    // 선금액 = 50,000 × 0.3 = 15,000
     expect(scheduled.advanceAmount).toBeCloseTo(15_000);
-    expect(scheduled.advanceRequestDate).toBeTruthy();
+    // 요청일 = 승인일(서울)+7일부터, 4건/일 한도가 찬 날은 뒤로 밀린다 —
+    // 다른 테스트 파일이 같은 일자 카운터를 채울 수 있어 범위로 검증한다
+    const base = addDaysStr(SEOUL_DATE.format(new Date()), 7);
+    expect(scheduled.advanceRequestDate! >= base).toBe(true);
+    expect(scheduled.advanceRequestDate! <= addDaysStr(base, 370)).toBe(true);
+    const [slot] = await db
+      .select({ used: schema.advanceRequestDates.usedCount })
+      .from(schema.advanceRequestDates)
+      .where(
+        eq(
+          schema.advanceRequestDates.requestDate,
+          scheduled.advanceRequestDate!,
+        ),
+      );
+    expect(slot.used).toBeGreaterThanOrEqual(1);
 
     // 10. 선금 지급 요청 기안 → 승인 → CLOSED
     await draftApproval(
@@ -344,8 +417,8 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
       ids.user,
     );
     expect((await getOrder(o.id)).status).toBe("ADVANCE_DRAFTED");
-    remoteStatus = "complete";
     const att3 = await latestAttempt(o.id, "advance");
+    docStatus.set(att3.approvalId!, "complete");
     const cb3 = await handleApprovalCallback(
       db,
       hiworks,
@@ -398,20 +471,25 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     const forged = JSON.parse(q.state as string) as Record<string, unknown>;
     forged.nonce = randomUUID();
     const tampered = { ...q, state: JSON.stringify(forged) };
+    const rejectedBefore = await db
+      .select({ id: schema.auditLogs.id })
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.action, "callback.rejected"));
     const res = await handleApprovalCallback(db, hiworks, tampered, {
       stateSecret: SECRET,
     });
     expect(res.accepted).toBe(false);
     if (!res.accepted) expect(res.reason).toBe("hmac_mismatch");
     expect((await getOrder(o.id)).status).toBe("APPROVAL_DRAFTED");
-    const orphan = await db
-      .select({ action: schema.auditLogs.action })
+    // payload를 믿을 수 없어 orphan으로 기록된다 — 이 콜백이 정확히 1건 추가
+    const rejectedAfter = await db
+      .select({ id: schema.auditLogs.id })
       .from(schema.auditLogs)
       .where(eq(schema.auditLogs.action, "callback.rejected"));
-    expect(orphan.length).toBeGreaterThan(0);
+    expect(rejectedAfter.length).toBe(rejectedBefore.length + 1);
 
     // 정당한 콜백은 이어서 처리된다 — 위변조 시도가 흐름을 깨지 않는다
-    remoteStatus = "complete";
+    docStatus.set(att.approvalId!, "complete");
     const ok = await handleApprovalCallback(
       db,
       hiworks,
@@ -420,5 +498,65 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     );
     expect(ok.accepted).toBe(true);
     expect((await getOrder(o.id)).status).toBe("MAIL_PENDING");
+  });
+
+  it("ERP 등록 결과가 불명하면 실패 단계를 보존하고 재실행은 같은 전표로 수렴한다 (수용 기준 6)", async () => {
+    const o = await makeOrder("PENDING_CONFIRM");
+    const { orderNo } = await confirmOrder(db, o.id, ids.user!);
+
+    // 서버는 전표를 저장했지만 응답이 500 — 클라이언트는 결과를 모른다
+    failNextSlipPost = true;
+    await expect(registerSlip(ecount, db, o.id, ids.user!)).rejects.toThrow();
+    const mid = await getOrder(o.id);
+    expect(mid.status).toBe("ERP_REGISTERING");
+    expect(mid.failedStep).toBe("ERP_REGISTER");
+    expect(mid.slipNo).toBeNull();
+
+    // 중단 단계(ERP_REGISTER)부터 재실행 — 같은 발주번호라 서버가 기존 전표로 수렴
+    const { slipNo } = await registerSlip(ecount, db, o.id, ids.user!);
+    const done = await getOrder(o.id);
+    expect(done.slipNo).toBe(slipNo);
+    expect(done.failedStep).toBeNull();
+    // 부작용 중복 없음 — 두 번의 POST가 도달해도 전표는 하나다
+    expect(slipByOrderNo.get(orderNo)).toBe(slipNo);
+    expect(
+      [...slipByOrderNo.entries()].filter(([no]) => no === orderNo),
+    ).toHaveLength(1);
+    // 재시도가 step.retried 감사를 남겼다
+    expect(await auditActions(o.id)).toContain("step.retried");
+    // 어댑터를 통해 external_calls에 실제 호출 이력이 기록됐다
+    const ext = await db
+      .select({ op: schema.externalCalls.operation })
+      .from(schema.externalCalls)
+      .where(eq(schema.externalCalls.orderId, o.id));
+    expect(ext.filter((e) => e.op === "erp.registerSlip").length).toBe(2);
+  });
+
+  it("재조회한 전표 필드가 요청과 다르면 검증 실패로 멈춘다 (수용 기준 3)", async () => {
+    const o = await makeOrder("PENDING_CONFIRM");
+    const { orderNo } = await confirmOrder(db, o.id, ids.user!);
+    const { slipNo } = await registerSlip(ecount, db, o.id, ids.user!);
+
+    // ERP 저장값이 요청과 다르다 — 총액이 1 증가한 것으로 흉내낸다
+    const stored = slipStore.get(slipByOrderNo.get(orderNo)!)!;
+    stored.totalAmount = Number(stored.totalAmount) + 1;
+
+    const ver = await verifySlip(ecount, db, o.id, ids.user!);
+    expect(ver.verified).toBe(false);
+    expect(ver.mismatches?.some((m) => m.startsWith("totalAmount"))).toBe(true);
+    const done = await getOrder(o.id);
+    expect(done.status).toBe("ERP_VERIFICATION_FAILED");
+    // 불일치 상세(필드·원본 요청)가 감사에 남아 사용자에게 표시 가능하다
+    const acts = await db
+      .select({ detail: schema.auditLogs.detail })
+      .from(schema.auditLogs)
+      .where(
+        and(
+          eq(schema.auditLogs.orderId, o.id),
+          eq(schema.auditLogs.action, "erp.verification_failed"),
+        ),
+      );
+    const detail = acts[0].detail as { mismatches?: string[] };
+    expect(detail.mismatches?.length).toBeGreaterThan(0);
   });
 });
