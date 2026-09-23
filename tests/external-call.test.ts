@@ -383,6 +383,23 @@ describe("runExternalCall (mock)", () => {
     expect(err).not.toContain("SENTINEL_XML");
   });
 
+  it("문자열화된 중첩 JSON·중첩 XML·깊은 이스케이프도 스크럽한다", () => {
+    // {"token":{"value": "…"}} — 따옴표 붙은 키 뒤의 브래킷
+    expect(
+      String(summarize(JSON.stringify({ token: { value: "SENTINEL_NJ" } }))),
+    ).not.toContain("SENTINEL_NJ");
+    // <token><value>…</value></token> — 태그 안의 태그
+    expect(
+      String(summarize("<token><value>SENTINEL_NX</value></token>")),
+    ).not.toContain("SENTINEL_NX");
+    // 11중 이스케이프 — 고정 루프 상한으로는 부족한 깊이
+    let key = "to\\u006ben";
+    for (let i = 0; i < 11; i++) key = key.replaceAll("\\", "\\u005c");
+    expect(String(summarize(`${key}=SENTINEL_DEEP`))).not.toContain(
+      "SENTINEL_DEEP",
+    );
+  });
+
   it("URL 인증정보(user:pass@)·평문 상대 URL 쿼리도 남기지 않는다", async () => {
     const { db, rows } = fakeDb();
     const fn = vi

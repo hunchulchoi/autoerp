@@ -156,13 +156,14 @@ const SENSITIVE_ASSIGN_RE = new RegExp(
 // 구분자 뒤가 따옴표가 아니라 {이므로 위 정규식들이 {까지만 지우고 안쪽
 // 일반 키의 비밀을 남긴다. 브래킷 균형을 맞춰 값 전체를 잘라낸다
 const SENSITIVE_BRACKET_RE = new RegExp(
-  `(${SENSITIVE_KEY_CHARS})\\s*[:=]\\s*[\\[{]`,
+  `(${SENSITIVE_KEY_CHARS})\\\\?["']?\\s*[:=]\\s*[\\[{]`,
   "gi",
 );
 // XML·SOAP 게이트웨이 응답의 <token>…</token> — =·: 구분자가 없어 위
-// 패턴들이 못 잡는다
+// 패턴들이 못 잡는다. 안쪽에 다른 태그가 중첩돼 있어도 잡히게 태그가
+// 아닌 문자만이 아니라 임의 내용까지 비탐욕으로 매칭한다
 const SENSITIVE_XML_RE = new RegExp(
-  `<\\s*(${SENSITIVE_KEY_CHARS})\\s*>[^<]*<\\/\\s*\\1\\s*>`,
+  `<\\s*(${SENSITIVE_KEY_CHARS})\\s*>[\\s\\S]*?<\\/\\s*\\1\\s*>`,
   "gi",
 );
 
@@ -217,10 +218,11 @@ export function summarize(out: unknown, depth = 0): unknown {
   if (typeof out === "string") {
     // 이스케이프는 겹쳐 숨길 수 있다(`to\u005cu006ben` → `to\u006ben` →
     // `token`) — 한 번만 풀면 민감 키가 살아남으므로 고정점까지 반복한다.
-    // 각 패스는 문자열 안의 `\uXXXX`·`\/` 시퀀스를 단조롭게 줄이므로
-    // 종료한다 — 상한은 디코딩이 새 이스케이프를 만들어내는 깊은 중첩 대비
+    // 각 패스는 `\uXXXX`를 소비해 문자를 만들 뿐 다시 `\`를 만들지 않으므로
+    // 중첩 깊이는 입력 길이로 한계가 있다 — 상한도 길이에서 도출한다
     let masked = out;
-    for (let i = 0; i < 10; i++) {
+    const escLimit = Math.ceil(out.length / 6) + 2;
+    for (let i = 0; i < escLimit; i++) {
       const next = masked
         .replace(UNICODE_ESC_RE, (_, h: string) =>
           String.fromCharCode(parseInt(h, 16)),
