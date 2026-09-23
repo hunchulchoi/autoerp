@@ -392,6 +392,10 @@ describe("runExternalCall (mock)", () => {
     expect(
       String(summarize("<token><value>SENTINEL_NX</value></token>")),
     ).not.toContain("SENTINEL_NX");
+    // 속성 붙은 태그 — <token id="1">…</token>
+    expect(
+      String(summarize('<token id="1">SENTINEL_ATTR</token>')),
+    ).not.toContain("SENTINEL_ATTR");
     // 11중 이스케이프 — 고정 루프 상한으로는 부족한 깊이
     let key = "to\\u006ben";
     for (let i = 0; i < 11; i++) key = key.replaceAll("\\", "\\u005c");

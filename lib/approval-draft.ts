@@ -759,6 +759,9 @@ export async function draftApproval(
   // 이 호출이 완료를 기다린 시도 — 그 시도가 실패로 끝났음을 재-claim에서
   // 발견하면 같은 오류를 던진다(대기자의 자동 재전송 금지)
   let waitedAttemptId: string | undefined;
+  // 대기 종결 던지기로 나가는 중 — catch가 대기 중 죽은 문서의 고아 추적을
+  // 별도 트랜잭션으로 처리하게 한다(claim 트랜잭션에 넣으면 롤백된다)
+  let waitedSettle = false;
   try {
     for (;;) {
       // 반복 간 컨텍스트 누수 방지 — 대기 후 재-claim이 던진 오류(결과 불명·
@@ -867,6 +870,11 @@ export async function draftApproval(
         // 이전이다 — 형제의 catch가 이미 표시했거나 표시할 내용을 대기자가
         // 덮지 않는다
         if (waitedAttemptId) {
+          // 이 블록은 반드시 throw로 끝난다 — catch가 알 수 있게 표시해,
+          // 대기 중 완전 만료한 연결 문서의 고아 추적(채택 경로를 거치지
+          // 않고 끝나므로 ③b·finalize 스캔이 없다)을 catch가 처리한다.
+          // 여기서는 트랜잭션 안이므로 기록해도 롤백된다
+          waitedSettle = true;
           // 기다린 행은 더 새 attempt로 밀려나도 지워지지 않는다 — id로
           // 직접 조회해 그 결과(approvalId·lastError)를 확인한다. 최신 행만
           // 보면 교체 뒤에 커밋된 옛 행의 실패를 놓쳐 "결과 불명"으로
@@ -1508,7 +1516,29 @@ export async function draftApproval(
   } catch (e) {
     // 검증 이전 오류(없는 주문·상태 불일치)는 단계 실패가 아니다 — 그대로 전파.
     // 검증 이후(데이터 준비·하이웍스 호출·finalize) 실패는 실패 단계를 보존한다.
-    if (!pastChecks) throw e;
+    if (!pastChecks) {
+      // 대기 종결 던지기 — 기다리는 동안 완전히 죽은 문서(state 만료가 지난
+      // 연결 drafted)를 채택 경로 없이 끝나기 전에 고아로 추적한다. claim
+      // 트랜잭션 안에서 기록하면 롤백되므로 잠금 아래 별도 트랜잭션으로
+      // 처리한다. 추적 실패가 원 오류를 가리면 안 된다
+      if (waitedSettle) {
+        try {
+          await db.transaction(async (tx) => {
+            await tx.execute(lockSql);
+            await orphanAbandonedDocs(
+              tx as DbLike,
+              orderId,
+              docType,
+              null,
+              actorId,
+            );
+          });
+        } catch {
+          // 고아 추적 실패는 무시 — 원 오류가 우선이다
+        }
+      }
+      throw e;
+    }
     // 외부 응답·SDK 오류에 토큰·서명·presigned URL 등의 비밀이 실릴 수
     // 있다 — 주문 lastError·감사 detail에 영속화하기 전에 external_calls
     // 요약과 같은 스크럽을 적용한다(요약 마스킹 우회 차단)

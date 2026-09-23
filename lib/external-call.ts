@@ -163,7 +163,7 @@ const SENSITIVE_BRACKET_RE = new RegExp(
 // 패턴들이 못 잡는다. 안쪽에 다른 태그가 중첩돼 있어도 잡히게 태그가
 // 아닌 문자만이 아니라 임의 내용까지 비탐욕으로 매칭한다
 const SENSITIVE_XML_RE = new RegExp(
-  `<\\s*(${SENSITIVE_KEY_CHARS})\\s*>[\\s\\S]*?<\\/\\s*\\1\\s*>`,
+  `<\\s*(${SENSITIVE_KEY_CHARS})[^>]*>[\\s\\S]*?<\\/\\s*\\1\\s*>`,
   "gi",
 );
 

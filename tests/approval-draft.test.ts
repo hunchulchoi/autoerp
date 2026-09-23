@@ -2618,6 +2618,83 @@ describe.skipIf(!hasDb)("draftApproval (실DB)", () => {
     ).toHaveLength(1);
   });
 
+  it("대기 중에 우리 문서가 완전 만료하고 형제가 실패로 끝나면 죽은 문서를 고아로 추적한다", async () => {
+    const o = await makeOrder("PDF_READY");
+    await makeLine(o.id);
+    await attachPdf(o.id);
+    const calls: FetchCall[] = [];
+    let releaseFirst: ((r: Response) => void) | undefined;
+    const hiworks = makeHiworks(
+      () => new Promise<Response>((r) => (releaseFirst = r)),
+      calls,
+    );
+    const first = draftApproval(db, storage, hiworks, o.id, "order", opts);
+    void first.catch(() => {});
+    let att1: { id: string } | undefined;
+    for (let i = 0; i < 100 && !att1; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      [att1] = await db
+        .select({ id: schema.approvalAttempts.id })
+        .from(schema.approvalAttempts)
+        .where(eq(schema.approvalAttempts.orderId, o.id))
+        .limit(1);
+    }
+    expect(att1).toBeDefined();
+    const [att2] = await db
+      .insert(schema.approvalAttempts)
+      .values({
+        orderId: o.id,
+        docType: "order",
+        attemptNo: 2,
+        stateNonce: "nonce-2",
+        stateExpiresAt: new Date(Date.now() + 60_000),
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        leaseToken: "tok-2",
+        status: "drafted",
+      })
+      .returning();
+    for (let i = 0; i < 100 && !releaseFirst; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    // C1의 늦은 응답 — ③b는 att2 inflight를 보고 대기한다. 이 시점에 우리
+    // 문서(att1)는 채택 가능이라 고아 스캔은 미뤄진다
+    releaseFirst!(
+      new Response(
+        JSON.stringify({
+          approval_key: "KEY-A",
+          approval_id: "AID-LATE-A",
+          login_url: "http://mock.test/popup",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 600));
+    // 대기 중에 우리 문서의 state가 완전히 만료되고(사용자도 못 상신),
+    // 형제 att2는 실패로 끝난다
+    await db
+      .update(schema.approvalAttempts)
+      .set({ stateExpiresAt: new Date(Date.now() - 1_000) })
+      .where(eq(schema.approvalAttempts.id, att1!.id));
+    await db
+      .update(schema.approvalAttempts)
+      .set({ lastError: "sibling boom", leaseExpiresAt: null })
+      .where(eq(schema.approvalAttempts.id, att2.id));
+    // 재-claim은 기다린 행의 확정 실패를 전파한다 — 자동 재전송 없음
+    await expect(first).rejects.toThrow("sibling boom");
+    // 채택 경로를 거치지 않고 끝났지만, 대기 중 완전히 죽은 우리 문서는
+    // 고아로 추적돼야 한다 — 원격에 남은 채 추적이 유실되면 안 된다
+    const audits = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, o.id));
+    const orphan = audits.find(
+      (a) =>
+        a.action === "approval.draft_orphan" &&
+        (a.detail as { approvalId?: string })?.approvalId === "AID-LATE-A",
+    );
+    expect(orphan).toBeTruthy();
+  });
+
   it("채택 문서가 종결 상태여도 다른 응답의 고아 감사는 남는다", async () => {
     const o = await makeOrder("PDF_READY");
     await makeLine(o.id);
