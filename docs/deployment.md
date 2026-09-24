@@ -67,6 +67,20 @@ npm test               # 전체 스위트 확인 (DATABASE_URL 필요)
 - [ ] 백업: `pg_dump -Fc` 일 1회 + 파일 저장소 디렉터리 스냅샷 —
   복구 리허설은 `ops-monitoring.md` 절차를 따른다
 
+## 로컬 시연 (`npm run demo`)
+
+`scripts/demo.ts` — 발주 한 건이 `PENDING_CONFIRM → CLOSED` 전 파이프라인을
+통과하는 모습을 콘솔에 나레이션한다. 외부 시스템은 fetch 수준 Mock
+(실제 어댑터의 인증·`external_calls` 기록·응답 파싱은 실 코드 경로).
+결재 승인은 Mock 문서 상태를 스크립트가 직접 바꿔 콜백을 재현한다.
+
+```bash
+DATABASE_URL="postgres://postgres:dev@127.0.0.1:5434/autoerp" npm run demo
+```
+
+생성된 발주서·PI PDF는 `demo-out/`(git 무시)에 남고, 건별 감사 로그
+요약을 마지막에 출력한다. 재실행하면 새 건이 쌓인다(기준정보는 upsert).
+
 ## 장애 시 첫 대응
 
 1. `npm run ops:sweep` 출력 또는 하이웍스 운영 알림 확인 — kind별 대응은

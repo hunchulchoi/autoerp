@@ -11,3 +11,4 @@ next-env.d.ts
 # 리뷰 에이전트 잔여 산출물
 .decode-*
 .*-check.txt
+demo-out/
