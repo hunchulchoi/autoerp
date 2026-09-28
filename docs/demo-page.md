@@ -27,11 +27,22 @@
 웹 라우트와 스크립트가 같은 코드 경로를 공유한다. 나레이션은 `console.log`
 대신 `steps[]` 배열로 수집해 라우트는 JSON, 스크립트는 콘솔로 출력한다.
 
+- 발주 판정은 실제 경로 — `getOpenOrderQty`가 미입고 발주를 DB 집계하고
+  `judge()`가 공고 판정식으로 대상·수량을 산정해 라인에 반영한다.
 - 외부 시스템(Ecount·Hiworks)은 fetch 수준 Mock — 실행마다 인메모리
   `docStatus`/`slipStore`를 새로 만들어 요청 간 격리.
 - 실행은 멱등이 아니다 — 누를 때마다 새 발주 건이 쌓인다(시연 목적).
 - `listDemoOrders`는 `factories.code = 'DEMOF'`로 필터 — 테스트·시드가
   만든 비데모 발주 건이 이력에 섞이지 않는다.
+- `GET /api/demo/file`도 DEMOF 발주 조인으로 제한 — 비데모 `order_files`
+  키는 404.
+
+## 남용 방어
+
+- `POST /api/demo/run`은 IP(`x-forwarded-for`)당 시간당
+  `DEMO_RUN_MAX_PER_HOUR`(기본 30)회로 제한, 동시 실행은 최대 3건 —
+  인메모리 카운터라 재시작 시 리셋되나 Traefik `global-ratelimit`과 합쳐
+  데모 용도로 충분. 한도 초과·동시 초과는 429.
 
 ## 저장소·런타임 주의
 

@@ -1,6 +1,7 @@
 import { mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { randomUUID } from "crypto";
 import { beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { createDb, schema } from "../db";
@@ -8,12 +9,20 @@ import { createLocalFileStorage } from "../lib/order-pdf";
 import { runDemoPipeline } from "../lib/demo-run";
 import { hasDb } from "./env";
 
+const post = (ip = "127.0.0.1") =>
+  new Request("http://test/api/demo/run", {
+    method: "POST",
+    headers: { "x-forwarded-for": ip },
+  });
+
 /**
  * 데모 HTTP 서피스 — 클라이언트가 브라우저/curl로 직접 호출하는 라우트.
  * 라우트 핸들러를 직접 호출해 계약을 검증한다 (Next 서버 기동 없이).
  */
 describe.skipIf(!hasDb)("데모 API 라우트 (실DB)", () => {
   const dir = mkdtempSync(join(tmpdir(), "demo-api-"));
+  const storage = createLocalFileStorage(dir);
+  const db = createDb(process.env.DATABASE_URL!);
 
   beforeAll(() => {
     process.env.DEMO_STORAGE_DIR = dir;
@@ -21,13 +30,23 @@ describe.skipIf(!hasDb)("데모 API 라우트 (실DB)", () => {
 
   it("POST /api/demo/run이 파이프라인을 실행하고 요약을 돌려준다", async () => {
     const { POST } = await import("../app/api/demo/run/route");
-    const res = await POST();
+    const res = await POST(post("10.0.0.1"));
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.ok).toBe(true);
     expect(body.result.status).toBe("CLOSED");
     expect(body.result.orderNo).toMatch(/^PO-DEMOF-/);
     expect(body.result.steps.length).toBeGreaterThanOrEqual(12);
+  });
+
+  it("POST /api/demo/run이 시간당 한도를 넘으면 429를 돌려준다", async () => {
+    process.env.DEMO_RUN_MAX_PER_HOUR = "1";
+    const { POST } = await import("../app/api/demo/run/route");
+    const ip = "10.0.0.2";
+    expect((await POST(post(ip))).status).toBe(200);
+    const res = await POST(post(ip));
+    expect(res.status).toBe(429);
+    delete process.env.DEMO_RUN_MAX_PER_HOUR;
   });
 
   it("GET /api/demo/orders가 최근 발주 목록을 돌려준다", async () => {
@@ -41,8 +60,6 @@ describe.skipIf(!hasDb)("데모 API 라우트 (실DB)", () => {
   });
 
   it("GET /api/demo/file이 저장된 파일을 스트리밍한다", async () => {
-    const db = createDb(process.env.DATABASE_URL!);
-    const storage = createLocalFileStorage(dir);
     const r = await runDemoPipeline(db, storage);
     const [file] = await db
       .select()
@@ -77,5 +94,40 @@ describe.skipIf(!hasDb)("데모 API 라우트 (실DB)", () => {
       "http://test/api/demo/file?key=orders/nonexistent/x.pdf",
     );
     expect((await GET(bad3)).status).toBe(404);
+  });
+
+  it("GET /api/demo/file이 비데모 발주의 파일은 거부한다", async () => {
+    // DEMOF가 아닌 공장의 발주+파일 행 — 키가 있어도 내려주면 안 된다
+    const [factory] = await db
+      .insert(schema.factories)
+      .values({
+        code: `T-${randomUUID().slice(0, 6)}`,
+        name: "비데모 공장",
+        contactEmail: "x@test.local",
+      })
+      .returning();
+    const [order] = await db
+      .insert(schema.purchaseOrders)
+      .values({
+        factoryId: factory.id,
+        orderDate: "2026-10-01",
+        idempotencyKey: randomUUID(),
+        status: "DRAFT",
+      })
+      .returning();
+    const s3Key = `orders/${order.id}/non-demo.pdf`;
+    await storage.put(s3Key, Buffer.from("%PDF-1.4 non-demo\n%%EOF\n"));
+    await db.insert(schema.orderFiles).values({
+      orderId: order.id,
+      kind: "other",
+      s3Key,
+      fileName: "non-demo.pdf",
+    });
+
+    const { GET } = await import("../app/api/demo/file/route");
+    const res = await GET(
+      new Request(`http://test/api/demo/file?key=${encodeURIComponent(s3Key)}`),
+    );
+    expect(res.status).toBe(404);
   });
 });

@@ -70,8 +70,8 @@ export default async function Page() {
       <section>
         <h2>처리되는 과정 (11단계)</h2>
         <p className="sec-desc">
-          데모 실행 시 아래 단계가 순서대로 진행됩니다. 각 단계는 감사 로그에
-          기록되며 실패 시 멈춘 단계부터 재실행됩니다.
+          데모 실행 시 아래 단계가 순서대로 진행되며 각 단계는 감사 로그에
+          기록됩니다.
         </p>
         <div className="pipe">
           {PIPELINE.map((s) => (
@@ -175,7 +175,7 @@ export default async function Page() {
       <footer className="foot">
         <p className="muted">
           데모 환경 안내 — 이카운트·하이웍스 등 외부 시스템은 Mock 응답으로
-          대체되어 있으며, 발주 판정·상태 전이·결재 콜백 검증·파일 보관 등
+          대체되어 있으며, 발주 판정식·상태 전이·결재 콜백 검증·파일 보관 등
           서비스 내부 로직은 실제 코드 경로로 동작합니다.
         </p>
       </footer>

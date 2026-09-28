@@ -24,6 +24,8 @@ import {
 } from "./approval-callback";
 import { sendFactoryMail } from "./factory-mail";
 import { ingestPiMail } from "./pi-receive";
+import { getOpenOrderQty, judge } from "./order-judgment";
+import PDFDocument from "pdfkit";
 import { HiworksAdapter } from "./hiworks";
 import { EcountAdapter } from "./ecount";
 
@@ -217,7 +219,10 @@ export async function runDemoPipeline(
     label: string,
   ) => {
     const att = await latestAttempt(orderId, docType);
-    docStatus.set(att.approvalId!, "complete");
+    if (!att?.approvalId) {
+      throw new Error(`${label}: 결재 시도를 찾을 수 없습니다 (docType=${docType})`);
+    }
+    docStatus.set(att.approvalId, "complete");
     say("결재 승인", `${label} — ${att.approvalId} (Hiworks 콜백 수신)`);
     const cb = await handleApprovalCallback(
       db,
@@ -258,7 +263,7 @@ export async function runDemoPipeline(
   const [item] = await db
     .insert(schema.items)
     .values({
-      sku: `DEMO-${Date.now()}`,
+      sku: `DEMO-${randomUUID().slice(0, 8)}`,
       name: "데모 스니커즈 어퍼",
       factoryId: factory.id,
       minOrderQty: 100,
@@ -267,6 +272,21 @@ export async function runDemoPipeline(
     })
     .returning();
 
+  // 발주 판정은 실제 경로 — getOpenOrderQty가 미입고 발주를 DB 집계하고
+  // judge()가 공고 판정식(가용+기발주−월평균×가산지수)으로 대상·수량을 산정.
+  const openQty = await getOpenOrderQty(db, item.id);
+  const j = judge({
+    availableQty: 120,
+    openOrderQty: openQty,
+    monthlyAvgSales: 900,
+    coefficient: 1.1,
+    minOrderQty: item.minOrderQty,
+    orderUnit: item.orderUnit,
+    unitCost: item.unitCost,
+  });
+  if (!j.isTarget || j.errors.length) {
+    throw new Error(`데모 품목이 발주 대상이 아닙니다: ${j.errors.join("; ")}`);
+  }
   const [order] = await db
     .insert(schema.purchaseOrders)
     .values({
@@ -275,7 +295,7 @@ export async function runDemoPipeline(
       idempotencyKey: randomUUID(),
       status: "PENDING_CONFIRM",
       currency: "KRW",
-      totalAmount: 850_000,
+      totalAmount: j.lineAmount,
       deliveryDate: "2026-10-20",
     })
     .returning();
@@ -283,18 +303,18 @@ export async function runDemoPipeline(
     orderId: order.id,
     itemId: item.id,
     availableQty: 120,
-    openOrderQty: 0,
+    openOrderQty: openQty,
     monthlyAvgSales: 900,
     coefficient: 1.1,
-    baseQty: 100,
+    baseQty: j.baseQty,
     adjustmentQty: 0,
-    finalQty: 100,
-    unitCost: 8500,
-    lineAmount: 850_000,
+    finalQty: j.finalQty,
+    unitCost: item.unitCost,
+    lineAmount: j.lineAmount,
   });
   say(
     "판정 완료",
-    "가용 120 + 기발주 0 − 월평균 900 × 1.1 = -870 → 발주 대상, 발주량=MOQ 100",
+    `가용 120 + 기발주 ${openQty} − 월평균 900 × 1.1 = ${j.balance} → 발주 대상, 발주량=${j.finalQty} (MOQ ${item.minOrderQty})`,
   );
 
   const { orderNo } = await confirmOrder(db, order.id, user.id);
@@ -344,7 +364,7 @@ export async function runDemoPipeline(
       attachments: [
         {
           fileName: `PI-${orderNo}.pdf`,
-          body: Buffer.from("%PDF-1.4 demo-pi\n%%EOF\n"),
+          body: await makeDemoPiPdf(orderNo),
         },
       ],
     },
@@ -394,6 +414,22 @@ export async function runDemoPipeline(
     fileKeys: fileRows,
     auditActions: [...new Set(audits.map((a) => a.action))],
   };
+}
+
+/** 데모 PI 첨부용 최소 유효 PDF — 다운로드 링크가 실제로 열리도록 pdfkit으로 생성 */
+async function makeDemoPiPdf(orderNo: string): Promise<Buffer> {
+  const doc = new PDFDocument({ size: "A4", margin: 50 });
+  const chunks: Buffer[] = [];
+  doc.on("data", (c: Buffer) => chunks.push(c));
+  const done = new Promise<Buffer>((resolve) =>
+    doc.on("end", () => resolve(Buffer.concat(chunks))),
+  );
+  doc.fontSize(18).text("Proforma Invoice", { align: "center" });
+  doc.moveDown();
+  doc.fontSize(11).text(`Order No: ${orderNo}`);
+  doc.text("Demo PI document — generated for pipeline demonstration.");
+  doc.end();
+  return done;
 }
 
 export interface DemoOrderSummary {

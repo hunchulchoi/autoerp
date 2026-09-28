@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 
 interface DemoStep {
   label: string;
@@ -24,6 +25,7 @@ const KIND_LABEL: Record<string, string> = {
 
 /** 데모 실행 버튼 + 진행 결과 — POST /api/demo/run을 호출한다 */
 export function DemoRunner() {
+  const router = useRouter();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<DemoResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -34,9 +36,12 @@ export function DemoRunner() {
     setResult(null);
     try {
       const res = await fetch("/api/demo/run", { method: "POST" });
-      const body = await res.json();
-      if (!body.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+      const body = res.ok ? await res.json() : null;
+      if (!res.ok || !body?.ok) {
+        throw new Error(body?.error ?? `요청 실패 (HTTP ${res.status})`);
+      }
       setResult(body.result);
+      router.refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
