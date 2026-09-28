@@ -53,6 +53,8 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 
 - 컨테이너 포트 `3000` (Traefik LB 대상)
 - `GET /api/health` liveness 라우트 필요 (DB를 치지 않는 shallow 응답이면 충분) — `app/api/health/route.ts`에 구현됨
-- 루트 `/`는 서비스 상태 안내 페이지 (`app/page.tsx`)
+- 루트 `/`는 클라이언트용 데모 페이지 — 파이프라인 안내 + `POST /api/demo/run` 실행 버튼 + 이력 (`docs/demo-page.md`)
+- 데모 API: `POST /api/demo/run`, `GET /api/demo/orders`, `GET /api/demo/file?key=` — 모두 DB 필수
+- 데모 생성 파일 저장 루트는 `DEMO_STORAGE_DIR` (미설정 시 OS tmp)
 - Dockerfile은 Next.js 기준 템플릿. 다른 스택이면 수정 필요
-- `Dockerfile`이 `COPY /app/public`을 하므로 `public/` 디렉터리는 비어 있어도 git에 파일이 있어야 한다 (현재 `robots.txt`)
+- `Dockerfile`이 `COPY /app/public`과 `COPY /app/assets`를 하므로 `public/`·`assets/` 디렉터리는 git에 파일이 있어야 한다 (현재 `robots.txt`, `fonts/NanumGothic.ttf`)

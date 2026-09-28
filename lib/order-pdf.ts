@@ -7,7 +7,7 @@
  * - 저장소는 FileStorage 포트 — 데모는 로컬 디렉터리, 운영은 S3로 교체.
  * - 실패 시 failedStep=PDF_GENERATE를 보존하고 그 단계부터 재실행.
  */
-import { mkdirSync } from "fs";
+import { existsSync, mkdirSync } from "fs";
 import { readFile, rm, writeFile } from "fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { fileURLToPath } from "url";
@@ -19,9 +19,19 @@ import { recordAudit } from "./audit";
 
 type DbLike = Pick<Db, "select" | "update" | "insert" | "transaction">;
 
-const FONT_PATH = fileURLToPath(
-  new URL("../assets/fonts/NanumGothic.ttf", import.meta.url),
-);
+// 폰트 경로 — Next 번들에서는 import.meta.url 기준 상대경로가 깨지므로
+// cwd 기준을 우선한다 (컨테이너는 Dockerfile이 /app/assets를 복사).
+const FONT_PATH = (() => {
+  const fromCwd = join(process.cwd(), "assets/fonts/NanumGothic.ttf");
+  if (existsSync(fromCwd)) return fromCwd;
+  try {
+    return fileURLToPath(
+      new URL("../assets/fonts/NanumGothic.ttf", import.meta.url),
+    );
+  } catch {
+    return fromCwd;
+  }
+})();
 
 export interface PdfField {
   label: string;
