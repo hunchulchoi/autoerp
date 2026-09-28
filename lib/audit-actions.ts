@@ -29,6 +29,7 @@ export const AUDIT_ACTIONS = [
   "pi.rejected", // PI 수신 거부 — 수신 주소·발신자·파일 형식 불일치
   "advance.scheduled", // 선금 요청일 배정 (일 4건 분산)
   "ops.alert", // 운영 감시 알림 발송 — dedupe fingerprint를 detail에 보존
+  "role.switch", // 데모 역할 전환 (운영자/일반 로그인 버튼)
 ] as const;
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];

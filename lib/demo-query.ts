@@ -1,0 +1,512 @@
+/**
+ * 데모 화면용 조회 모델 — 판정 그리드·발주 상세·대기 목록·기준정보·
+ * 재고/판매 대사·외부 호출 이력. 읽기 전용 쿼리 모음.
+ */
+import { and, desc, eq, sql } from "drizzle-orm";
+import { schema, type Db } from "../db";
+import { judge } from "./order-judgment";
+import { reconcileImport } from "./sales";
+import {
+  advanceDemo,
+  computeJudgmentInput,
+  createDemoOrder,
+  snapshotWindow,
+  type DemoActionResult,
+  type DemoAwaiting,
+  type DemoStep,
+} from "./demo-sim";
+import type { FileStorage } from "./order-pdf";
+import type { OrderStatus } from "./order-state";
+
+type DbLike = Pick<Db, "select" | "update" | "insert" | "transaction">;
+
+// ── 판정 그리드 ──
+
+export interface JudgmentRow {
+  itemId: string;
+  sku: string;
+  name: string;
+  factoryCode: string;
+  factoryName: string;
+  coefficient: number;
+  minOrderQty: number;
+  orderUnit: number;
+  unitCost: number;
+  availableQty: number;
+  openOrderQty: number;
+  monthlyAvgSales: number;
+  balance: number;
+  isTarget: boolean;
+  baseQty: number;
+  finalQty: number;
+  lineAmount: number;
+  /** 이 품목의 최신 프로모션 협의 (가산분 근거) */
+  promotion: {
+    id: string;
+    qty: number;
+    status: string;
+    message: string;
+    responseNote: string | null;
+  } | null;
+}
+
+export async function judgmentGrid(db: DbLike): Promise<JudgmentRow[]> {
+  const w = await snapshotWindow(db);
+  const rows = await db
+    .select({ item: schema.items, factory: schema.factories })
+    .from(schema.items)
+    .innerJoin(schema.factories, eq(schema.items.factoryId, schema.factories.id))
+    .where(sql`${schema.items.sku} ~ '^DEMO-[0-9]{2}$'`)
+    .orderBy(schema.items.sku);
+  const promos = await db
+    .select()
+    .from(schema.promotionRequests)
+    .orderBy(desc(schema.promotionRequests.createdAt));
+  const promoByItem = new Map<string, (typeof promos)[number]>();
+  for (const p of promos) if (!promoByItem.has(p.itemId)) promoByItem.set(p.itemId, p);
+
+  const out: JudgmentRow[] = [];
+  for (const { item, factory } of rows) {
+    const input = await computeJudgmentInput(db, item.id, w);
+    const j = judge({
+      ...input,
+      coefficient: item.coefficient,
+      minOrderQty: item.minOrderQty,
+      orderUnit: item.orderUnit,
+      unitCost: item.unitCost,
+    });
+    const promo = promoByItem.get(item.id);
+    out.push({
+      itemId: item.id,
+      sku: item.sku,
+      name: item.name,
+      factoryCode: factory.code,
+      factoryName: factory.name,
+      coefficient: item.coefficient,
+      minOrderQty: item.minOrderQty,
+      orderUnit: item.orderUnit,
+      unitCost: item.unitCost,
+      availableQty: input.availableQty,
+      openOrderQty: input.openOrderQty,
+      monthlyAvgSales: input.monthlyAvgSales,
+      balance: j.balance,
+      isTarget: j.isTarget,
+      baseQty: j.baseQty,
+      finalQty: j.finalQty,
+      lineAmount: j.lineAmount,
+      promotion: promo
+        ? {
+            id: promo.id,
+            qty: promo.qty,
+            status: promo.status,
+            message: promo.message,
+            responseNote: promo.responseNote,
+          }
+        : null,
+    });
+  }
+  return out;
+}
+
+/** judge()의 기술적 오류 문구를 사용자용 한국어로 변환 */
+export function localizeQtyErrors(errors: string[]): string[] {
+  return errors.map((e) => {
+    let m = /not a multiple of orderUnit\((\d+)\)/.exec(e);
+    if (m) return `최종 수량은 발주단위 ${m[1]}의 배수로 입력하세요`;
+    m = /finalQty\((\d+)\) < minOrderQty\((\d+)\)/.exec(e);
+    if (m) return `최종 수량 ${m[1]}이 최소발주수량 ${m[2]} 미만입니다`;
+    if (/must be an integer/.test(e)) return "가산 수량은 정수로 입력하세요";
+    return e;
+  });
+}
+
+/** 가산분 입력 검증 — 저장 없이 judge() 결과만 돌려준다 */
+export async function previewAdjustment(
+  db: DbLike,
+  itemId: string,
+  adjustmentQty: number,
+) {
+  const [item] = await db
+    .select()
+    .from(schema.items)
+    .where(eq(schema.items.id, itemId));
+  if (!item) throw new Error(`item not found: ${itemId}`);
+  const input = await computeJudgmentInput(db, itemId);
+  const j = judge({
+    ...input,
+    coefficient: item.coefficient,
+    minOrderQty: item.minOrderQty,
+    orderUnit: item.orderUnit,
+    unitCost: item.unitCost,
+    adjustmentQty,
+  });
+  return { ...j, errors: localizeQtyErrors(j.errors) };
+}
+
+/**
+ * 판정 그리드의 "담당자 확인" — 발주 생성·채번 후 첫 결재 대기까지 진행.
+ * 수량 오류는 errors로 돌려주고 발주를 만들지 않는다.
+ */
+export async function confirmJudgedItem(
+  db: Db,
+  storage: FileStorage,
+  opts: { itemId: string; adjustmentQty?: number; publicBaseUrl?: string },
+): Promise<DemoActionResult & { errors: string[] }> {
+  const steps: DemoStep[] = [];
+  const created = await createDemoOrder(
+    db,
+    { itemId: opts.itemId, adjustmentQty: opts.adjustmentQty },
+    steps,
+  );
+  if (created.errors.length) {
+    return {
+      orderId: "",
+      orderNo: null,
+      status: "DRAFT",
+      slipNo: null,
+      steps,
+      awaiting: null,
+      errors: localizeQtyErrors(created.errors),
+    };
+  }
+  const r = await advanceDemo(db, storage, created.orderId, steps, opts);
+  return { ...r, errors: [] };
+}
+
+// ── 발주 상세 ──
+
+export interface OrderDetail {
+  order: typeof schema.purchaseOrders.$inferSelect;
+  lines: (typeof schema.orderLines.$inferSelect & {
+    sku: string;
+    itemName: string;
+  })[];
+  factory: typeof schema.factories.$inferSelect | null;
+  approvals: (typeof schema.approvalAttempts.$inferSelect & {
+    events: (typeof schema.approvalCallbackEvents.$inferSelect)[];
+  })[];
+  externalCalls: (typeof schema.externalCalls.$inferSelect)[];
+  auditLogs: (typeof schema.auditLogs.$inferSelect)[];
+  mails: (typeof schema.mailSends.$inferSelect)[];
+  files: (typeof schema.orderFiles.$inferSelect)[];
+  promotions: (typeof schema.promotionRequests.$inferSelect)[];
+  verification: { verified: boolean; mismatches: string[] } | null;
+}
+
+export async function orderDetail(
+  db: DbLike,
+  orderId: string,
+): Promise<OrderDetail> {
+  const [order] = await db
+    .select()
+    .from(schema.purchaseOrders)
+    .where(eq(schema.purchaseOrders.id, orderId));
+  if (!order) throw new Error(`order not found: ${orderId}`);
+
+  const [factory] = await db
+    .select()
+    .from(schema.factories)
+    .where(eq(schema.factories.id, order.factoryId));
+
+  const lines = await db
+    .select({
+      line: schema.orderLines,
+      sku: schema.items.sku,
+      itemName: schema.items.name,
+    })
+    .from(schema.orderLines)
+    .innerJoin(schema.items, eq(schema.orderLines.itemId, schema.items.id))
+    .where(eq(schema.orderLines.orderId, orderId));
+
+  const attempts = await db
+    .select()
+    .from(schema.approvalAttempts)
+    .where(eq(schema.approvalAttempts.orderId, orderId))
+    .orderBy(
+      schema.approvalAttempts.docType,
+      schema.approvalAttempts.attemptNo,
+    );
+  const events = attempts.length
+    ? await db
+        .select()
+        .from(schema.approvalCallbackEvents)
+        .where(
+          sql`${schema.approvalCallbackEvents.approvalAttemptId} in ${attempts.map((a) => a.id)}`,
+        )
+        .orderBy(schema.approvalCallbackEvents.receivedAt)
+    : [];
+  const eventsBy = new Map<string, typeof events>();
+  for (const e of events) {
+    const arr = eventsBy.get(e.approvalAttemptId) ?? [];
+    arr.push(e);
+    eventsBy.set(e.approvalAttemptId, arr);
+  }
+
+  const externalCalls = await db
+    .select()
+    .from(schema.externalCalls)
+    .where(eq(schema.externalCalls.orderId, orderId))
+    .orderBy(schema.externalCalls.createdAt);
+  const auditLogs = await db
+    .select()
+    .from(schema.auditLogs)
+    .where(eq(schema.auditLogs.orderId, orderId))
+    .orderBy(schema.auditLogs.createdAt);
+  const mails = await db
+    .select()
+    .from(schema.mailSends)
+    .where(eq(schema.mailSends.orderId, orderId))
+    .orderBy(schema.mailSends.createdAt);
+  const files = await db
+    .select()
+    .from(schema.orderFiles)
+    .where(eq(schema.orderFiles.orderId, orderId))
+    .orderBy(schema.orderFiles.createdAt);
+  const promotions = await db
+    .select()
+    .from(schema.promotionRequests)
+    .where(eq(schema.promotionRequests.orderId, orderId));
+
+  // 재조회 판정 — 가장 최근 erp.verified/erp.verification_failed 감사의 detail
+  const verdict = auditLogs
+    .filter(
+      (a) => a.action === "erp.verified" || a.action === "erp.verification_failed",
+    )
+    .at(-1);
+  const vd = (verdict?.detail ?? {}) as {
+    mismatches?: string[];
+    missingFields?: string[];
+  };
+  const verification = verdict
+    ? {
+        verified: verdict.action === "erp.verified",
+        mismatches: [...(vd.mismatches ?? []), ...(vd.missingFields ?? []).map((f) => `누락 필드: ${f}`)],
+      }
+    : null;
+
+  return {
+    order,
+    lines: lines.map((l) => ({ ...l.line, sku: l.sku, itemName: l.itemName })),
+    factory: factory ?? null,
+    approvals: attempts.map((a) => ({
+      ...a,
+      events: eventsBy.get(a.id) ?? [],
+    })),
+    externalCalls,
+    auditLogs,
+    mails,
+    files,
+    promotions,
+    verification,
+  };
+}
+
+// ── 대기 작업 목록 ──
+
+export interface PendingItem {
+  orderId: string;
+  orderNo: string | null;
+  status: OrderStatus;
+  failedStep: string | null;
+  lastError: string | null;
+  awaiting: DemoAwaiting | null;
+  createdAt: Date;
+}
+
+const PENDING_STATUSES: OrderStatus[] = [
+  "PENDING_CONFIRM",
+  "ERP_REGISTERING",
+  "ERP_VERIFICATION_FAILED",
+  "APPROVAL_DRAFTED",
+  "APPROVAL_IN_PROGRESS",
+  "APPROVAL_REJECTED",
+  "MAIL_PENDING",
+  "PI_WAITING",
+  "SEAL_DRAFTED",
+  "SEAL_IN_PROGRESS",
+  "SEAL_REJECTED",
+  "ADVANCE_DRAFTED",
+  "ADVANCE_IN_PROGRESS",
+  "ADVANCE_REJECTED",
+];
+
+/** 결재 대기·실패 재실행 대기 건 — "사람 손이 필요한" 발주만 */
+export async function pendingWork(db: DbLike): Promise<PendingItem[]> {
+  const rows = await db
+    .select()
+    .from(schema.purchaseOrders)
+    .innerJoin(
+      schema.factories,
+      eq(schema.purchaseOrders.factoryId, schema.factories.id),
+    )
+    .where(sql`${schema.factories.code} in ('DEMOF','DEMOC')`)
+    .orderBy(desc(schema.purchaseOrders.createdAt))
+    .limit(20);
+  const out: PendingItem[] = [];
+  for (const { purchase_orders: o } of rows) {
+    const st = o.status as OrderStatus;
+    const needsWork = PENDING_STATUSES.includes(st) || o.failedStep != null;
+    if (!needsWork) continue;
+    const docType = AWAITING_DOC[st];
+    let awaiting: PendingItem["awaiting"] = null;
+    if (docType) {
+      const [att] = await db
+        .select()
+        .from(schema.approvalAttempts)
+        .where(
+          and(
+            eq(schema.approvalAttempts.orderId, o.id),
+            eq(schema.approvalAttempts.docType, docType),
+          ),
+        )
+        .orderBy(desc(schema.approvalAttempts.attemptNo))
+        .limit(1);
+      if (att?.approvalId && !st.endsWith("_REJECTED")) {
+        awaiting = {
+          docType,
+          approvalId: att.approvalId,
+          popupUrl: att.popupUrl,
+          attemptNo: att.attemptNo,
+        };
+      }
+    }
+    out.push({
+      orderId: o.id,
+      orderNo: o.orderNo,
+      status: st,
+      failedStep: o.failedStep,
+      lastError: o.lastError,
+      awaiting,
+      createdAt: o.createdAt,
+    });
+  }
+  return out;
+}
+
+const AWAITING_DOC: Partial<Record<OrderStatus, "order" | "pi_seal" | "advance">> = {
+  APPROVAL_DRAFTED: "order",
+  APPROVAL_IN_PROGRESS: "order",
+  APPROVAL_REJECTED: "order",
+  SEAL_DRAFTED: "pi_seal",
+  SEAL_IN_PROGRESS: "pi_seal",
+  SEAL_REJECTED: "pi_seal",
+  ADVANCE_DRAFTED: "advance",
+  ADVANCE_IN_PROGRESS: "advance",
+  ADVANCE_REJECTED: "advance",
+};
+
+// ── 기준정보 ──
+
+export async function masterData(db: DbLike) {
+  const [factories, warehouses, items] = await Promise.all([
+    // 과거 실행 잔재(공장 수백 개)가 있을 수 있어 데모 코드만 본다
+    db
+      .select()
+      .from(schema.factories)
+      .where(sql`${schema.factories.code} in ('DEMOF','DEMOC')`)
+      .orderBy(schema.factories.code),
+    db
+      .select()
+      .from(schema.warehouses)
+      .where(
+        sql`${schema.warehouses.code} in ('WH-HCM','WH-SZX','WH-RTN')`,
+      )
+      .orderBy(schema.warehouses.code),
+    db
+      .select({ item: schema.items, factory: schema.factories })
+      .from(schema.items)
+      .innerJoin(schema.factories, eq(schema.items.factoryId, schema.factories.id))
+      .where(sql`${schema.items.sku} ~ '^DEMO-[0-9]{2}$'`)
+      .orderBy(schema.items.sku),
+  ]);
+  return {
+    factories,
+    warehouses,
+    items: items.map((r) => ({ ...r.item, factoryCode: r.factory.code })),
+  };
+}
+
+// ── 재고 역산·판매 대사 ──
+
+export interface ReconcileView {
+  importId: string | null;
+  fileName: string | null;
+  periodMonth: string | null;
+  window: { from: string; to: string };
+  rows: {
+    sku: string;
+    name: string;
+    excelQty: number;
+    derivedQty: number;
+    diff: number;
+    diffPct: number;
+    flagged: boolean;
+    incomplete: boolean;
+    reason: string;
+  }[];
+}
+
+export async function reconcileView(db: DbLike): Promise<ReconcileView> {
+  const [imp] = await db
+    .select()
+    .from(schema.salesImports)
+    .orderBy(desc(schema.salesImports.createdAt))
+    .limit(1);
+  const window = await snapshotWindow(db);
+  if (!imp) {
+    return {
+      importId: null,
+      fileName: null,
+      periodMonth: null,
+      window,
+      rows: [],
+    };
+  }
+  const rows = await reconcileImport(db, imp.id, {
+    from: window.from,
+    to: window.to,
+  });
+  const names = new Map(
+    (
+      await db
+        .select({ id: schema.items.id, name: schema.items.name })
+        .from(schema.items)
+    ).map((i) => [i.id, i.name]),
+  );
+  return {
+    importId: imp.id,
+    fileName: imp.fileName,
+    periodMonth: imp.periodMonth,
+    window,
+    rows: rows.map((r) => ({
+      sku: r.sku,
+      name: names.get(r.itemId) ?? "",
+      excelQty: r.excelQty,
+      derivedQty: r.derivedQty,
+      diff: r.diff,
+      diffPct: r.diffPct,
+      flagged: r.flagged,
+      incomplete: r.incomplete,
+      reason: r.flagged
+        ? "엑셀 수량과 역산값이 크게 다름"
+        : r.incomplete
+          ? "스냅샷 공백 — 역산 불완전"
+          : "",
+    })),
+  };
+}
+
+// ── 외부 호출 이력 ──
+
+export async function recentCalls(db: DbLike, orderId?: string) {
+  const q = db
+    .select()
+    .from(schema.externalCalls)
+    .orderBy(desc(schema.externalCalls.createdAt))
+    .limit(50);
+  return orderId
+    ? q.where(eq(schema.externalCalls.orderId, orderId))
+    : q.where(
+        sql`${schema.externalCalls.orderId} in (select po.id from purchase_orders po join factories f on po.factory_id = f.id where f.code in ('DEMOF','DEMOC'))`,
+      );
+}

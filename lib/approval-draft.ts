@@ -225,14 +225,15 @@ interface DocDef {
 
 const DOC_DEFS: Record<ApprovalDocType, DocDef> = {
   order: {
-    allowedFrom: ["PDF_READY", "APPROVAL_DRAFTED"],
+    // 반려 후 재기안(반려 → 동일 문서 타입 재상신)도 허용
+    allowedFrom: ["PDF_READY", "APPROVAL_DRAFTED", "APPROVAL_REJECTED"],
     target: "APPROVAL_DRAFTED",
     step: "APPROVAL_DRAFT",
     fileRequired: true,
     fileKind: "order_pdf",
   },
   pi_seal: {
-    allowedFrom: ["PI_RECEIVED", "SEAL_DRAFTED"],
+    allowedFrom: ["PI_RECEIVED", "SEAL_DRAFTED", "SEAL_REJECTED"],
     target: "SEAL_DRAFTED",
     step: "SEAL_DRAFT",
     // PI가 날인 대상 문서 — 없이 기안하면 결재자가 볼 문서가 없는 빈
@@ -241,7 +242,7 @@ const DOC_DEFS: Record<ApprovalDocType, DocDef> = {
     fileKind: "pi",
   },
   advance: {
-    allowedFrom: ["ADVANCE_SCHEDULED", "ADVANCE_DRAFTED"],
+    allowedFrom: ["ADVANCE_SCHEDULED", "ADVANCE_DRAFTED", "ADVANCE_REJECTED"],
     target: "ADVANCE_DRAFTED",
     step: "ADVANCE_DRAFT",
     fileRequired: false,

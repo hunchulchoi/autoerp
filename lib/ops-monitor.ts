@@ -345,13 +345,23 @@ export async function dispatchOpsAlerts(
         kind: a.kind,
         ...a.detail,
       };
-      // 발주와 연결되는 알림은 건별 타임라인에, 집계 알림은 시스템 감사로
+      // 발주와 연결되는 알림은 건별 타임라인에, 집계 알림은 시스템 감사로.
+      // 수집~기록 사이에 건이 삭제됐으면 고아 감사로 기록해 dedupe를 유지한다.
       if (a.orderId) {
-        await recordAudit(tx, {
-          orderId: a.orderId,
-          action: "ops.alert",
-          detail,
-        });
+        const [exists] = await tx
+          .select({ id: schema.purchaseOrders.id })
+          .from(schema.purchaseOrders)
+          .where(eq(schema.purchaseOrders.id, a.orderId))
+          .limit(1);
+        if (exists) {
+          await recordAudit(tx, {
+            orderId: a.orderId,
+            action: "ops.alert",
+            detail,
+          });
+        } else {
+          await recordOrphanAudit(tx, { action: "ops.alert", detail });
+        }
       } else {
         await recordOrphanAudit(tx, { action: "ops.alert", detail });
       }

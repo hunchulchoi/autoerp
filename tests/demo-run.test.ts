@@ -23,7 +23,7 @@ describe.skipIf(!hasDb)("runDemoPipeline (실DB)", () => {
     const r = await runDemoPipeline(db, storage);
 
     expect(r.status).toBe("CLOSED");
-    expect(r.orderNo).toMatch(/^PO-DEMOF-\d{8}-\d+$/);
+    expect(r.orderNo).toMatch(/^PO-(DEMOF|DEMOC)-\d{8}-\d+$/);
     expect(r.slipNo).toBeTruthy();
     expect(r.orderId).toBeTruthy();
     expect(r.steps.length).toBeGreaterThanOrEqual(12);
@@ -49,7 +49,7 @@ describe.skipIf(!hasDb)("runDemoPipeline (실DB)", () => {
     const b = await runDemoPipeline(db, storage);
     expect(a.orderId).not.toBe(b.orderId);
     expect(a.orderNo).not.toBe(b.orderNo);
-  });
+  }, 90_000); // 풀 파이프라인 2회 — 전체 승인 콜백 경유로 시간 소요
 
   it("listDemoOrders가 최근 건을 요약해 돌려준다", async () => {
     const r = await runDemoPipeline(db, storage);

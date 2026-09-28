@@ -9,10 +9,11 @@ import { createLocalFileStorage } from "../lib/order-pdf";
 import { runDemoPipeline } from "../lib/demo-run";
 import { hasDb } from "./env";
 
-const post = (ip = "127.0.0.1") =>
+const post = (ip = "127.0.0.1", body?: unknown) =>
   new Request("http://test/api/demo/run", {
     method: "POST",
-    headers: { "x-forwarded-for": ip },
+    headers: { "x-forwarded-for": ip, "content-type": "application/json" },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
 
 /**
@@ -28,14 +29,20 @@ describe.skipIf(!hasDb)("데모 API 라우트 (실DB)", () => {
     process.env.DEMO_STORAGE_DIR = dir;
   });
 
-  it("POST /api/demo/run이 파이프라인을 실행하고 요약을 돌려준다", async () => {
+  it("POST /api/demo/run — 기본은 결재 대기에서 멈추고 autoApprove면 CLOSED", async () => {
     const { POST } = await import("../app/api/demo/run/route");
-    const res = await POST(post("10.0.0.1"));
+    const manual = await POST(post("10.0.0.10"));
+    const mBody = await manual.json();
+    expect(mBody.ok).toBe(true);
+    expect(mBody.result.status).toBe("APPROVAL_DRAFTED");
+    expect(mBody.result.awaiting.docType).toBe("order");
+
+    const res = await POST(post("10.0.0.1", { autoApprove: true }));
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.ok).toBe(true);
     expect(body.result.status).toBe("CLOSED");
-    expect(body.result.orderNo).toMatch(/^PO-DEMOF-/);
+    expect(body.result.orderNo).toMatch(/^PO-(DEMOF|DEMOC)-/);
     expect(body.result.steps.length).toBeGreaterThanOrEqual(12);
   });
 
@@ -51,12 +58,15 @@ describe.skipIf(!hasDb)("데모 API 라우트 (실DB)", () => {
 
   it("GET /api/demo/orders가 최근 발주 목록을 돌려준다", async () => {
     const { GET } = await import("../app/api/demo/orders/route");
-    const res = await GET();
+    const res = await GET(new Request("http://test/api/demo/orders"));
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(Array.isArray(body.orders)).toBe(true);
     expect(body.orders.length).toBeGreaterThan(0);
-    expect(body.orders[0].orderNo).toMatch(/^PO-DEMOF-/);
+    const withNo = body.orders.find(
+      (o: { orderNo: string | null }) => o.orderNo,
+    );
+    expect(withNo.orderNo).toMatch(/^PO-(DEMOF|DEMOC)-/);
   });
 
   it("GET /api/demo/file이 저장된 파일을 스트리밍한다", async () => {

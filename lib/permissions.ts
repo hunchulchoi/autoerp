@@ -43,13 +43,19 @@ const COST_FIELD_SET = new Set<string>(COST_FIELD_NAMES);
 /** 비열람 역할에서 원가 필드는 null이 되므로 반환 타입에도 반영 */
 export type Masked<T> = T extends readonly (infer U)[]
   ? Masked<U>[]
-  : T extends object
-    ? { [K in keyof T]: K extends CostFieldName ? T[K] | null : Masked<T[K]> }
-    : T;
+  : T extends Date
+    ? T
+    : T extends object
+      ? { [K in keyof T]: K extends CostFieldName ? T[K] | null : Masked<T[K]> }
+      : T;
 
 function maskDeep(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(maskDeep);
+  // Date 등 비평면 객체는 열거형 키가 없어 {}로 붕괴한다 — 그대로 통과
   if (value !== null && typeof value === "object") {
+    if (!(value instanceof Object && value.constructor === Object)) {
+      return value;
+    }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
       out[k] = COST_FIELD_SET.has(k) ? null : maskDeep(v);

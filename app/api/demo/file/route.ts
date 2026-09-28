@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { createDb, schema } from "@/db";
 import { demoStorage } from "../_shared";
 
@@ -6,7 +6,7 @@ export const dynamic = "force-dynamic";
 
 /**
  * 데모 생성 파일 다운로드 — ?key=<s3Key>.
- * 데모 공장(DEMOF) 발주의 order_files에 기록된 키만 허용해
+ * 데모 공장(DEMOF·DEMOC) 발주의 order_files에 기록된 키만 허용해
  * 임의 경로 읽기와 비데모 파일 접근을 차단한다.
  */
 export async function GET(req: Request) {
@@ -33,7 +33,7 @@ export async function GET(req: Request) {
       .where(
         and(
           eq(schema.orderFiles.s3Key, key),
-          eq(schema.factories.code, "DEMOF"),
+          inArray(schema.factories.code, ["DEMOF", "DEMOC"]),
         ),
       )
       .limit(1);

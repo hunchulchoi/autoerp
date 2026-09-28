@@ -1,0 +1,69 @@
+import { createDb } from "@/db";
+import {
+  confirmJudgedItem,
+  judgmentGrid,
+  previewAdjustment,
+} from "@/lib/demo-query";
+import { ensureDemoSeed } from "@/lib/demo-seed";
+import { demoStorage } from "../_shared";
+import { maskedJson } from "../_role";
+
+export const dynamic = "force-dynamic";
+
+/** 품목별 발주 판정 그리드 — 가용/기발주/월평균/가산지수/판정값·수량 */
+export async function GET(req: Request) {
+  try {
+    const db = createDb();
+    await ensureDemoSeed(db);
+    const rows = await judgmentGrid(db);
+    return maskedJson(req, { ok: true, rows });
+  } catch (e) {
+    return Response.json(
+      { ok: false, error: e instanceof Error ? e.message : String(e) },
+      { status: 500 },
+    );
+  }
+}
+
+/**
+ * 가산분 입력 검증(confirm=false) 또는 발주 생성·담당자 확인(confirm=true).
+ * 수량 오류는 errors로 반환하고 발주를 만들지 않는다.
+ */
+export async function POST(req: Request) {
+  let body: { itemId?: string; adjustmentQty?: number; confirm?: boolean };
+  try {
+    body = await req.json();
+  } catch {
+    return Response.json({ ok: false, error: "invalid JSON" }, { status: 400 });
+  }
+  if (!body.itemId) {
+    return Response.json({ ok: false, error: "itemId 필수" }, { status: 400 });
+  }
+  try {
+    const db = createDb();
+    const adj = body.adjustmentQty ?? 0;
+    if (!body.confirm) {
+      const preview = await previewAdjustment(db, body.itemId, adj);
+      return maskedJson(req, {
+        ok: true,
+        finalQty: preview.finalQty,
+        errors: preview.errors,
+      });
+    }
+    const result = await confirmJudgedItem(db, demoStorage(), {
+      itemId: body.itemId,
+      adjustmentQty: adj,
+      publicBaseUrl: new URL(req.url).origin,
+    });
+    return maskedJson(req, {
+      ok: result.errors.length === 0,
+      errors: result.errors,
+      result,
+    });
+  } catch (e) {
+    return Response.json(
+      { ok: false, error: e instanceof Error ? e.message : String(e) },
+      { status: 500 },
+    );
+  }
+}

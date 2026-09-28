@@ -1,0 +1,190 @@
+import { mkdtempSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { describe, expect, it } from "vitest";
+import { createDb } from "../db";
+import { createLocalFileStorage } from "../lib/order-pdf";
+import { startDemoOrder, decideApproval } from "../lib/demo-sim";
+import { POST as rolePOST } from "../app/api/demo/role/route";
+import { GET as ordersGET } from "../app/api/demo/orders/route";
+import { GET as orderGET } from "../app/api/demo/order/route";
+import { GET as judgmentGET, POST as judgmentPOST } from "../app/api/demo/judgment/route";
+import { GET as masterGET } from "../app/api/demo/master/route";
+import { GET as reconcileGET } from "../app/api/demo/reconcile/route";
+import { GET as pendingGET } from "../app/api/demo/pending/route";
+import { GET as callsGET } from "../app/api/demo/calls/route";
+import { GET as fileGET } from "../app/files/[id]/route";
+import { hasDb } from "./env";
+
+const req = (url: string, init?: RequestInit & { role?: string }) => {
+  const headers = new Headers(init?.headers);
+  if (init?.role) headers.set("cookie", `demo_role=${init.role}`);
+  return new Request(`http://localhost${url}`, { ...init, headers });
+};
+
+describe.skipIf(!hasDb)("데모 API — 역할·조치·조회 라우트 (실DB)", () => {
+  const db = createDb(process.env.DATABASE_URL!);
+  // /files/[id] route는 demoStorage()=env 경로를 쓴다 — 같은 루트로 맞춘다
+  const storageDir = mkdtempSync(join(tmpdir(), "demo-api2-"));
+  process.env.DEMO_STORAGE_DIR = storageDir;
+  const storage = createLocalFileStorage(storageDir);
+
+  it("POST /api/demo/role — 역할 쿠키 설정 + 감사 기록", async () => {
+    const res = await rolePOST(
+      req("/api/demo/role", {
+        method: "POST",
+        body: JSON.stringify({ role: "cost_admin" }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("set-cookie")).toContain("demo_role=cost_admin");
+    const bad = await rolePOST(
+      req("/api/demo/role", {
+        method: "POST",
+        body: JSON.stringify({ role: "root" }),
+      }),
+    );
+    expect(bad.status).toBe(400);
+  });
+
+  it("역할별 원가 마스킹 — sales는 null, cost_admin은 값", async () => {
+    await startDemoOrder(db, storage, { autoApprove: true });
+    const sales = await ordersGET(req("/api/demo/orders", { role: "sales" }));
+    const sBody = await sales.json();
+    const masked = sBody.orders[0];
+    expect(masked.totalAmount).toBeNull();
+    expect(masked.advanceAmount).toBeNull();
+
+    const admin = await ordersGET(
+      req("/api/demo/orders", { role: "cost_admin" }),
+    );
+    const aBody = await admin.json();
+    expect(typeof aBody.orders[0].totalAmount).toBe("number");
+    // 쿠키 없으면 기본 마스킹
+    const anon = await ordersGET(req("/api/demo/orders"));
+    expect((await anon.json()).orders[0].totalAmount).toBeNull();
+  });
+
+  it("GET /api/demo/judgment — 그리드 행 + GET /api/demo/master — 기준정보", async () => {
+    const j = await (await judgmentGET(req("/api/demo/judgment"))).json();
+    expect(j.ok).toBe(true);
+    expect(j.rows.length).toBeGreaterThanOrEqual(10);
+    expect(j.rows[0].unitCost).toBeNull(); // 기본 sales 역할 마스킹
+    const jm = await (
+      await judgmentGET(req("/api/demo/judgment", { role: "cost_admin" }))
+    ).json();
+    expect(typeof jm.rows[0].unitCost).toBe("number");
+
+    const m = await (await masterGET(req("/api/demo/master"))).json();
+    expect(m.factories.length).toBe(2);
+    expect(m.warehouses.length).toBe(3);
+    expect(m.items.length).toBeGreaterThanOrEqual(12);
+  });
+
+  it("POST /api/demo/judgment — 검증만(confirm=false)과 발주 생성(confirm=true)", async () => {
+    const grid = await (
+      await judgmentGET(req("/api/demo/judgment", { role: "cost_admin" }))
+    ).json();
+    const target = grid.rows.find((r: { isTarget: boolean }) => r.isTarget);
+
+    const prev = await judgmentPOST(
+      req("/api/demo/judgment", {
+        method: "POST",
+        body: JSON.stringify({ itemId: target.itemId, adjustmentQty: 7 }),
+      }),
+    );
+    const pv = await prev.json();
+    expect(pv.errors[0]).toContain("발주단위");
+
+    const ok = await judgmentPOST(
+      req("/api/demo/judgment", {
+        method: "POST",
+        body: JSON.stringify({
+          itemId: target.itemId,
+          adjustmentQty: 50,
+          confirm: true,
+        }),
+      }),
+    );
+    const body = await ok.json();
+    expect(body.ok).toBe(true);
+    expect(body.result.orderNo).toMatch(/^PO-(DEMOF|DEMOC)-\d{8}-\d+$/);
+    expect(body.result.status).toBe("APPROVAL_DRAFTED");
+  });
+
+  it("GET /api/demo/order?id= — 상세 번들 + 마스킹", async () => {
+    const s = await startDemoOrder(db, storage, { autoApprove: true });
+    const res = await orderGET(
+      req(`/api/demo/order?id=${s.orderId}`, { role: "sales" }),
+    );
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.detail.order.orderNo).toBeTruthy();
+    expect(body.detail.order.totalAmount).toBeNull(); // 마스킹
+    expect(body.detail.externalCalls.length).toBeGreaterThan(3);
+    expect(body.detail.approvals.length).toBe(3);
+    expect(body.detail.auditLogs.length).toBeGreaterThan(10);
+
+    const nf = await orderGET(req("/api/demo/order?id=00000000-0000-0000-0000-000000000000"));
+    expect(nf.status).toBe(404);
+  });
+
+  it("GET /api/demo/pending — 결재 대기 건에 awaiting 정보", async () => {
+    const s = await startDemoOrder(db, storage, {});
+    const body = await (await pendingGET(req("/api/demo/pending"))).json();
+    const mine = body.pending.find(
+      (p: { orderId: string }) => p.orderId === s.orderId,
+    );
+    expect(mine.awaiting.docType).toBe("order");
+    expect(mine.awaiting.popupUrl).toBeTruthy();
+  });
+
+  it("GET /api/demo/reconcile — 역산·엑셀 대사 행과 차이 표시", async () => {
+    const body = await (await reconcileGET(req("/api/demo/reconcile"))).json();
+    expect(body.ok).toBe(true);
+    expect(body.rows.length).toBeGreaterThanOrEqual(10);
+    const flagged = body.rows.filter((r: { flagged: boolean }) => r.flagged);
+    expect(flagged.length).toBeGreaterThanOrEqual(1); // DEMO-05 의도 차이
+    expect(body.window.to).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+
+  it("GET /api/demo/calls — 호출 이력에 시스템·경로·상태코드", async () => {
+    const s = await startDemoOrder(db, storage, {});
+    const body = await (
+      await callsGET(req(`/api/demo/calls?orderId=${s.orderId}`))
+    ).json();
+    expect(body.calls.length).toBeGreaterThan(0);
+    const c = body.calls[0];
+    for (const k of ["provider", "operation", "result", "correlationId"]) {
+      expect(c).toHaveProperty(k);
+    }
+  });
+
+  it("GET /files/[id] — 서명 검증: bad_sig 403 / 정상 서명 200 + PDF", async () => {
+    const s = await startDemoOrder(db, storage, { autoApprove: true });
+    const d = await (
+      await orderGET(req(`/api/demo/order?id=${s.orderId}`, { role: "cost_admin" }))
+    ).json();
+    const mail = d.detail.mails[0];
+    expect(mail.downloadLink).toContain("/files/");
+
+    // 메일 링크에서 fileId·e·s 추출 — 실제 링크가 서빙된다
+    const link = new URL(mail.downloadLink);
+    const fileId = link.pathname.split("/files/")[1];
+    const params = { id: fileId };
+
+    const bad = await fileGET(
+      req(`${link.pathname}?e=1&s=badsig`),
+      { params: Promise.resolve(params) },
+    );
+    expect(bad.status).toBe(403);
+
+    const good = await fileGET(req(`${link.pathname}${link.search}`), {
+      params: Promise.resolve(params),
+    });
+    expect(good.status).toBe(200);
+    expect(good.headers.get("content-type")).toBe("application/pdf");
+    const buf = Buffer.from(await good.arrayBuffer());
+    expect(buf.subarray(0, 5).toString()).toBe("%PDF-");
+  });
+});

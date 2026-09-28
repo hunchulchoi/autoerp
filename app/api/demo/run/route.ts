@@ -1,5 +1,5 @@
 import { createDb } from "@/db";
-import { runDemoPipeline } from "@/lib/demo-run";
+import { startDemoOrder, type DemoScenario } from "@/lib/demo-sim";
 import { demoStorage } from "../_shared";
 
 export const dynamic = "force-dynamic";
@@ -33,7 +33,18 @@ function rateLimited(ip: string): boolean {
   return false;
 }
 
-/** 데모 파이프라인 1건 실행 — PENDING_CONFIRM → CLOSED 전 단계 통과 */
+const SCENARIOS: DemoScenario[] = [
+  "normal",
+  "erp_before_confirm",
+  "verify_mismatch",
+  "hmac_fail",
+  "mail_fail",
+];
+
+/**
+ * 데모 발주 1건 실행 — 시나리오·자동승인 옵션 지원.
+ * 기본은 첫 결재 단계에서 멈춘다(무인 승인 없음).
+ */
 export async function POST(req: Request) {
   const ip =
     req.headers.get("x-forwarded-for")?.split(",")[0].trim() ?? "unknown";
@@ -49,10 +60,31 @@ export async function POST(req: Request) {
       { status: 429 },
     );
   }
+  let body: {
+    scenario?: string;
+    autoApprove?: boolean;
+    itemId?: string;
+    adjustmentQty?: number;
+  } = {};
+  try {
+    body = await req.json();
+  } catch {
+    // 빈 body 허용 — 기본값으로 실행
+  }
+  const scenario = SCENARIOS.includes(body.scenario as DemoScenario)
+    ? (body.scenario as DemoScenario)
+    : "normal";
+
   active += 1;
   try {
     const db = createDb();
-    const result = await runDemoPipeline(db, demoStorage());
+    const result = await startDemoOrder(db, demoStorage(), {
+      scenario,
+      autoApprove: body.autoApprove === true,
+      itemId: body.itemId,
+      adjustmentQty: body.adjustmentQty,
+      publicBaseUrl: new URL(req.url).origin,
+    });
     return Response.json({ ok: true, result });
   } catch (e) {
     return Response.json(
