@@ -75,10 +75,18 @@ export default async function Page() {
               <span className="stage-no">{i + 1}</span>
               <b>{name}</b>
               <span className="muted sm">{desc}</span>
-              {pause && <span className="badge badge-warn">승인 대기 지점</span>}
+              {pause && (
+                <a className="badge badge-warn" href="#pending">
+                  승인 대기 지점 →
+                </a>
+              )}
             </div>
           ))}
         </div>
+        <p className="muted sm pipeline-legend">
+          황색 배지 = 사람이 직접 조작하는 결재 단계 — 클릭하면 아래
+          「결재 대기·조치 필요」 패널로 이동합니다
+        </p>
       </header>
 
       <DemoRunner />

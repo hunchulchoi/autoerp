@@ -211,6 +211,9 @@ button.danger:hover:not(:disabled) { border-color: #b91c1c; }
   font: 700 11px var(--mono); color: var(--accent);
 }
 .stage-pause { border-color: #f59e0b66; background: #fffdf5; }
+.stage-pause .badge { align-self: flex-start; text-decoration: none; }
+.stage-pause .badge:hover { filter: brightness(0.97); }
+.pipeline-legend { margin-top: 8px; }
 
 /* 실행 컨트롤 */
 .run-controls { display: flex; gap: 14px; align-items: flex-end; flex-wrap: wrap; margin: 10px 0; }
