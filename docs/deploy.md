@@ -28,6 +28,27 @@ Portainer > Stacks 에서 Git 리포 + 아래 Environment variables로 배포.
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` | S3_* 값에서 파생 |
 | `TRAEFIK_NETWORK` / `POSTGRES_NETWORK` / `MINIO_NETWORK` | `traefik_default` / `postgres_default` / `minio_default` |
 
+## CD — 태그 push 시 자동 리빌드 (2026-09-28)
+
+```
+git tag vX.Y.Z && git push origin vX.Y.Z
+  → Forgejo repo webhook (id 9, events=push, branch_filter=`refs/tags/*`)
+  → POST https://portainer.devfor.link/api/stacks/webhooks/<uuid>
+  → Portainer stack 16 auto-update: git pull + build + redeploy
+```
+
+- 스택은 `refs/heads/main`을 추적 — 태그는 트리거일 뿐 배포 대상은 main HEAD.
+- **2026-09-28 변경**: `AutoUpdate.ForceUpdate=true` + `ForcePullImage=true`
+  설정. 이전에는 커밋 해시가 같으면 재배포를 스킵했기 때문에 이미 배포된
+  커밋에 태그만 붙여도 아무 일도 안 일어났다. 이제 태그 push는 항상
+  리빌드를 발생시킨다.
+- 커밋만 push하면 배포되지 않는다 — 커밋+태그 순서가 릴리스 표준 절차.
+- webhook URL의 `<uuid>`는 인증 없는 트리거 엔드포인트 — 외부 노출 금지.
+- 수동 재배포: Portainer UI → Stacks → autoerp → Pull and redeploy
+  또는 webhook URL에 POST (204=수락).
+- 주의: Portainer `POST /api/stacks/{id}/git`은 body의 `env`를 통째로
+  교체한다. API로 git 설정 변경 시 기존 `Env`를 GET해 그대로 포함할 것.
+
 ## 앱 요구사항
 
 - 컨테이너 포트 `3000` (Traefik LB 대상)
