@@ -1,9 +1,10 @@
 # 배포·인수인계 (ORDERAUTO-18)
 
-Wishket 발주 자동화 MVP의 배포 절차와 인수인계 정보. 현재 저장소는
-도메인 로직·어댑터·스크립트 계층이다 — Next.js UI/API 라우트와 S3
-저장소 구현은 아직 없으므로 "배포"는 이 라이브러리 계층과 스케줄러
-진입점의 배포를 의미한다. 외부 연동은 Ecount ERP·Hiworks 결재/메일·
+Wishket 발주 자동화 MVP의 배포 절차와 인수인계 정보. 저장소의
+대부분은 도메인 로직·어댑터·스크립트 계층이며, Portainer 스택
+배포용으로 최소 Next.js 서피스(`/` 상태 페이지, `GET /api/health`
+liveness)만 존재한다 — 도메인 API 라우트·관리 화면과 S3 저장소
+구현은 아직 없다. 외부 연동은 Ecount ERP·Hiworks 결재/메일·
 PI 수신 메일함이다.
 
 ## 환경 변수
@@ -32,9 +33,10 @@ npm run db:seed        # 데모 기준정보(공장·창고·품목·사용자) 
 npm test               # 전체 스위트 확인 (DATABASE_URL 필요)
 ```
 
-`package.json`의 `build`/`start`는 Next.js용으로 남아 있지만 앱 라우트가
-없어 현재는 사용하지 않는다 — 서비스 서피스(API 라우트·관리 화면)는
-후속 범위다.
+`package.json`의 `build`/`start`는 Portainer 스택의 Dockerfile이
+사용한다 — `app/`에는 배포 최소 서피스(루트 상태 페이지,
+`GET /api/health`)만 있고 도메인 API 라우트·관리 화면은 후속 범위다.
+스택 정의와 스택 변수는 `docs/deploy.md` 참조.
 
 스케줄러(cron)에 운영 스윕을 등록한다:
 

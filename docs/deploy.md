@@ -31,5 +31,7 @@ Portainer > Stacks 에서 Git 리포 + 아래 Environment variables로 배포.
 ## 앱 요구사항
 
 - 컨테이너 포트 `3000` (Traefik LB 대상)
-- `GET /api/health` liveness 라우트 필요 (DB를 치지 않는 shallow 응답이면 충분)
+- `GET /api/health` liveness 라우트 필요 (DB를 치지 않는 shallow 응답이면 충분) — `app/api/health/route.ts`에 구현됨
+- 루트 `/`는 서비스 상태 안내 페이지 (`app/page.tsx`)
 - Dockerfile은 Next.js 기준 템플릿. 다른 스택이면 수정 필요
+- `Dockerfile`이 `COPY /app/public`을 하므로 `public/` 디렉터리는 비어 있어도 git에 파일이 있어야 한다 (현재 `robots.txt`)
