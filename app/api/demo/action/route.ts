@@ -4,15 +4,22 @@ import {
   redraftDemoOrder,
   resumeDemoOrder,
 } from "@/lib/demo-sim";
-import { demoStorage } from "../_shared";
+import { clientIp, demoStorage, rateLimited } from "../_shared";
+import { maskedJson } from "../_role";
 
 export const dynamic = "force-dynamic";
 
 /**
  * 데모 발주 조치 — approve/reject(결재 조작), resume(실패·중단 재실행),
- * redraft(반려 건 재기안).
+ * redraft(반려 건 재기안). 대상은 데모 공장 건만 (lib 단에서 거부).
  */
 export async function POST(req: Request) {
+  if (rateLimited(clientIp(req), 120)) {
+    return Response.json(
+      { ok: false, error: "시간당 조치 한도를 초과했습니다." },
+      { status: 429 },
+    );
+  }
   let body: {
     orderId?: string;
     action?: string;
@@ -50,10 +57,10 @@ export async function POST(req: Request) {
         action,
         { reason, publicBaseUrl: base },
       );
-      return Response.json({ ok: true, result });
+      return maskedJson(req, { ok: true, result });
     }
     if (action === "resume") {
-      return Response.json({
+      return maskedJson(req, {
         ok: true,
         result: await resumeDemoOrder(db, storage, orderId, {
           publicBaseUrl: base,
@@ -61,7 +68,7 @@ export async function POST(req: Request) {
       });
     }
     if (action === "redraft") {
-      return Response.json({
+      return maskedJson(req, {
         ok: true,
         result: await redraftDemoOrder(db, storage, orderId, {
           publicBaseUrl: base,

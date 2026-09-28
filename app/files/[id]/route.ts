@@ -31,35 +31,44 @@ export async function GET(
     );
   }
   const db = createDb();
+  // 데모 공장 발주의 파일만 — 일반 건 파일은 서명이 맞아도 차단
   const [file] = await db
-    .select()
+    .select({ file: schema.orderFiles, code: schema.factories.code })
     .from(schema.orderFiles)
+    .innerJoin(
+      schema.purchaseOrders,
+      eq(schema.orderFiles.orderId, schema.purchaseOrders.id),
+    )
+    .innerJoin(
+      schema.factories,
+      eq(schema.purchaseOrders.factoryId, schema.factories.id),
+    )
     .where(eq(schema.orderFiles.id, id));
-  if (!file) {
+  if (!file || (file.code !== "DEMOF" && file.code !== "DEMOC")) {
     return Response.json({ ok: false, error: "파일이 없습니다" }, { status: 404 });
   }
   // 메일에 실린 만료 시각과 파일 행의 linkExpiresAt이 어긋나면 거부
   if (
-    file.linkExpiresAt &&
-    Math.abs(file.linkExpiresAt.getTime() - Number(e)) > 1000
+    file.file.linkExpiresAt &&
+    Math.abs(file.file.linkExpiresAt.getTime() - Number(e)) > 1000
   ) {
     return Response.json(
       { ok: false, error: "링크 정보가 파일과 일치하지 않습니다" },
       { status: 403 },
     );
   }
-  const body = await demoStorage().get(file.s3Key);
+  const body = await demoStorage().get(file.file.s3Key);
   if (!body) {
     return Response.json(
       { ok: false, error: "파일 본문을 찾을 수 없습니다" },
       { status: 404 },
     );
   }
-  const isPdf = file.fileName.toLowerCase().endsWith(".pdf");
+  const isPdf = file.file.fileName.toLowerCase().endsWith(".pdf");
   return new Response(new Uint8Array(body), {
     headers: {
       "content-type": isPdf ? "application/pdf" : "application/octet-stream",
-      "content-disposition": `inline; filename*=UTF-8''${encodeURIComponent(file.fileName)}`,
+      "content-disposition": `inline; filename*=UTF-8''${encodeURIComponent(file.file.fileName)}`,
       "content-length": String(body.length),
     },
   });

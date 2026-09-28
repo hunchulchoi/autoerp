@@ -5,7 +5,7 @@ import {
   previewAdjustment,
 } from "@/lib/demo-query";
 import { ensureDemoSeed } from "@/lib/demo-seed";
-import { demoStorage } from "../_shared";
+import { clientIp, demoStorage, rateLimited } from "../_shared";
 import { maskedJson } from "../_role";
 
 export const dynamic = "force-dynamic";
@@ -30,6 +30,12 @@ export async function GET(req: Request) {
  * 수량 오류는 errors로 반환하고 발주를 만들지 않는다.
  */
 export async function POST(req: Request) {
+  if (rateLimited(clientIp(req), 60)) {
+    return Response.json(
+      { ok: false, error: "시간당 조치 한도를 초과했습니다." },
+      { status: 429 },
+    );
+  }
   let body: { itemId?: string; adjustmentQty?: number; confirm?: boolean };
   try {
     body = await req.json();

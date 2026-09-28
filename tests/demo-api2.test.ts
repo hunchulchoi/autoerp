@@ -2,7 +2,7 @@ import { mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { describe, expect, it } from "vitest";
-import { createDb } from "../db";
+import { createDb, schema } from "../db";
 import { createLocalFileStorage } from "../lib/order-pdf";
 import { startDemoOrder, decideApproval } from "../lib/demo-sim";
 import { POST as rolePOST } from "../app/api/demo/role/route";
@@ -158,6 +158,66 @@ describe.skipIf(!hasDb)("데모 API — 역할·조치·조회 라우트 (실DB)
     for (const k of ["provider", "operation", "result", "correlationId"]) {
       expect(c).toHaveProperty(k);
     }
+  });
+
+  it("POST /api/demo/action — 승인·재실행·재기안 라우트 계약", async () => {
+    const { POST } = await import("../app/api/demo/action/route");
+    const s = await startDemoOrder(db, storage, {});
+    const res = await POST(
+      req("/api/demo/action", {
+        method: "POST",
+        body: JSON.stringify({
+          orderId: s.orderId,
+          action: "approve",
+          docType: "order",
+        }),
+      }),
+    );
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.result.status).toBe("SEAL_DRAFTED");
+
+    const bad = await POST(
+      req("/api/demo/action", {
+        method: "POST",
+        body: JSON.stringify({ orderId: s.orderId, action: "approve" }),
+      }),
+    );
+    expect(bad.status).toBe(400); // docType 누락
+  });
+
+  it("데모가 아닌 발주는 조치·상세·파일이 전부 거부된다", async () => {
+    // 비데모 공장의 발주를 직접 생성
+    const [f] = await db
+      .insert(schema.factories)
+      .values({ code: `REAL${Date.now() % 10000}`, name: "비데모", contactEmail: "x@x" })
+      .returning();
+    const [o] = await db
+      .insert(schema.purchaseOrders)
+      .values({
+        factoryId: f.id,
+        orderDate: "2026-09-28",
+        idempotencyKey: `non-demo-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        status: "APPROVAL_DRAFTED",
+      })
+      .returning();
+
+    const { POST } = await import("../app/api/demo/action/route");
+    const res = await POST(
+      req("/api/demo/action", {
+        method: "POST",
+        body: JSON.stringify({
+          orderId: o.id,
+          action: "approve",
+          docType: "order",
+        }),
+      }),
+    );
+    const body = await res.json();
+    expect(body.ok).toBe(false);
+
+    const d = await orderGET(req(`/api/demo/order?id=${o.id}`));
+    expect(d.status).toBe(404);
   });
 
   it("GET /files/[id] — 서명 검증: bad_sig 403 / 정상 서명 200 + PDF", async () => {

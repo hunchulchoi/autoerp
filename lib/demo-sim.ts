@@ -141,7 +141,7 @@ function mockEcount(db: DbLike, orderId: string) {
           const existing = slipByIdem.get(idem);
           // 같은 멱등키의 재등록은 새 전표를 만들지 않는다
           if (existing) return jsonRes({ Data: { SLIP_NO: existing } });
-          const slipNo = `SLIP-${idem.slice(0, 8).toUpperCase()}`;
+          const slipNo = `SLIP-${idem.replace(/-/g, "").slice(0, 12).toUpperCase()}`;
           slipStore.set(
             slipNo,
             JSON.parse(JSON.stringify(dto)) as Record<string, unknown>,
@@ -153,7 +153,19 @@ function mockEcount(db: DbLike, orderId: string) {
           const slipNo = decodeURIComponent(
             path.split("/purchase-orders/")[1],
           );
-          const stored = slipStore.get(slipNo);
+          let stored = slipStore.get(slipNo);
+          if (!stored) {
+            // 프로세스 재시작으로 Mock 저장소가 날아가도 DB의 요청 스냅샷
+            // (slipRequest)으로 저장본을 복원해 재검증이 이어지게 한다
+            const [ord] = await db
+              .select({ slipRequest: schema.purchaseOrders.slipRequest })
+              .from(schema.purchaseOrders)
+              .where(eq(schema.purchaseOrders.slipNo, slipNo));
+            if (ord?.slipRequest) {
+              stored = ord.slipRequest as Record<string, unknown>;
+              slipStore.set(slipNo, stored);
+            }
+          }
           if (!stored) return jsonRes({ error: "not found" }, 404);
           const data = { ...stored, slipNo } as Record<string, unknown>;
           if (consumeFlag(orderId, "verify_mismatch")) {
@@ -179,6 +191,25 @@ const getOrder = (db: DbLike, id: string) =>
     .from(schema.purchaseOrders)
     .where(eq(schema.purchaseOrders.id, id))
     .then((r) => r[0]);
+
+/** 데모 경로는 데모 공장(DEMOF·DEMOC) 발주만 조작 가능 — 일반 건 ID는 거부 */
+export async function assertDemoOrder(
+  db: DbLike,
+  orderId: string,
+): Promise<void> {
+  const [row] = await db
+    .select({ code: schema.factories.code })
+    .from(schema.purchaseOrders)
+    .innerJoin(
+      schema.factories,
+      eq(schema.purchaseOrders.factoryId, schema.factories.id),
+    )
+    .where(eq(schema.purchaseOrders.id, orderId));
+  if (!row) throw new Error(`order not found: ${orderId}`);
+  if (row.code !== "DEMOF" && row.code !== "DEMOC") {
+    throw new Error("데모 발주(DEMOF·DEMOC) 건만 조작할 수 있습니다");
+  }
+}
 
 const getManager = (db: DbLike) =>
   db
@@ -292,6 +323,7 @@ export async function advanceDemo(
   const say = (label: string, detail: string) => steps.push({ label, detail });
   const publicBaseUrl = opts.publicBaseUrl ?? "https://app.demo";
   const user = await getManager(db);
+  await assertDemoOrder(db, orderId);
 
   for (;;) {
     const order = await getOrder(db, orderId);
@@ -402,7 +434,7 @@ export async function advanceDemo(
       const cur = await getOrder(db, orderId);
       say(
         "선금 스케줄",
-        `요청액 ${cur.advanceAmount}원 (총액×공장 비율), 요청일 ${cur.advanceRequestDate} (일 4건 한도 분산)`,
+        `요청일 ${cur.advanceRequestDate} 배정 (일 4건 한도 분산·금액은 상세에서 확인)`,
       );
       await draftApproval(db, storage, hiworks, orderId, "advance", draftOpts(publicBaseUrl), user.id);
       say("선금 지급 요청 기안", "→ ADVANCE_DRAFTED (승인 대기)");
@@ -476,6 +508,7 @@ export async function decideApproval(
   const say = (l: string, d: string) => steps.push({ label: l, detail: d });
   const order = await getOrder(db, orderId);
   if (!order) throw new Error(`order not found: ${orderId}`);
+  await assertDemoOrder(db, orderId);
 
   const att = await latestAttempt(db, orderId, docType);
   if (!att?.approvalId) {
@@ -544,6 +577,7 @@ export async function redraftDemoOrder(
   const steps: DemoStep[] = [];
   const order = await getOrder(db, orderId);
   if (!order) throw new Error(`order not found: ${orderId}`);
+  await assertDemoOrder(db, orderId);
   const docType = DRAFTED_DOC[order.status as OrderStatus];
   if (!docType || !(order.status as string).endsWith("_REJECTED")) {
     throw new Error(`반려 상태가 아닙니다: ${order.status}`);

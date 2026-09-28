@@ -30,6 +30,7 @@ export const COST_FIELD_NAMES = [
   "lineAmount",
   "totalAmount",
   "advanceAmount",
+  "amount", // 전표 라인·외부 응답의 금액 필드
   "unit_cost",
   "line_amount",
   "total_amount",

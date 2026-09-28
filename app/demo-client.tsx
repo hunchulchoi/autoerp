@@ -358,13 +358,15 @@ export function JudgmentTable({
   const router = useRouter();
   const [adj, setAdj] = useState<Record<string, string>>({});
   const [errs, setErrs] = useState<Record<string, string>>({});
+  const [previewed, setPreviewed] = useState<Record<string, number>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [done, setDone] = useState<Record<string, string>>({});
 
-  const check = async (itemId: string, unit: number, moq: number) => {
+  const check = async (itemId: string) => {
     const v = Number(adj[itemId] ?? 0);
-    if (!v) {
+    if (!adj[itemId]) {
       setErrs((e) => ({ ...e, [itemId]: "" }));
+      setPreviewed((p) => ({ ...p, [itemId]: undefined as unknown as number }));
       return;
     }
     const r = await post("/api/demo/judgment", {
@@ -372,6 +374,7 @@ export function JudgmentTable({
       adjustmentQty: v,
     });
     setErrs((e) => ({ ...e, [itemId]: (r.errors ?? []).join(" / ") }));
+    if (r.finalQty) setPreviewed((p) => ({ ...p, [itemId]: r.finalQty }));
   };
 
   const confirm = async (itemId: string) => {
@@ -449,7 +452,7 @@ export function JudgmentTable({
                     onChange={(e) =>
                       setAdj((a) => ({ ...a, [r.itemId]: e.target.value }))
                     }
-                    onBlur={() => check(r.itemId, r.orderUnit, r.minOrderQty)}
+                    onBlur={() => check(r.itemId)}
                   />
                   {errs[r.itemId] && (
                     <div className="err sm">{errs[r.itemId]}</div>
@@ -460,7 +463,11 @@ export function JudgmentTable({
                     </div>
                   )}
                 </td>
-                <td className="num">{r.finalQty}</td>
+                <td className="num">
+                  {adj[r.itemId] && previewed[r.itemId]
+                    ? previewed[r.itemId]
+                    : r.finalQty}
+                </td>
                 {canViewCost && <td className="num">{fmt(r.unitCost)}</td>}
                 <td className="num sm">
                   {r.minOrderQty}/{r.orderUnit}

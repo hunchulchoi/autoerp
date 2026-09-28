@@ -15,6 +15,16 @@ import { OrderActions } from "./order-actions";
 
 export const dynamic = "force-dynamic";
 
+/** 결재 대기 상태 → 문서 타입 */
+const AWAITING_DOC: Record<string, string> = {
+  APPROVAL_DRAFTED: "order",
+  APPROVAL_IN_PROGRESS: "order",
+  SEAL_DRAFTED: "pi_seal",
+  SEAL_IN_PROGRESS: "pi_seal",
+  ADVANCE_DRAFTED: "advance",
+  ADVANCE_IN_PROGRESS: "advance",
+};
+
 const fmt = (n: number | null | undefined) =>
   n == null ? "—" : n.toLocaleString("ko-KR");
 const dt = (d: Date | string | null | undefined) =>
@@ -33,8 +43,12 @@ export default async function OrderPage({
   let detail;
   try {
     detail = await orderDetail(createDb(), id);
-  } catch {
-    notFound();
+  } catch (e) {
+    // "발주 없음"만 404 — DB 오류 등은 error.tsx로 전파
+    if (e instanceof Error && e.message.startsWith("order not found")) {
+      notFound();
+    }
+    throw e;
   }
   const d = maskCostFields(detail, role);
   const o = d.order;
@@ -80,8 +94,10 @@ export default async function OrderPage({
           failedStep={o.failedStep}
           rejected={rejected}
           awaitingDoc={
-            o.status.endsWith("_DRAFTED") || o.status.endsWith("_IN_PROGRESS")
-              ? (d.approvals.at(-1)?.docType ?? null)
+            // 상태→문서 타입 맵 — approvals 정렬 순서에 의존하지 않는다
+            AWAITING_DOC[o.status] &&
+            d.approvals.some((a) => a.docType === AWAITING_DOC[o.status])
+              ? AWAITING_DOC[o.status]
               : null
           }
         />

@@ -31,22 +31,24 @@ interface SeedItem {
   minOrderQty: number;
   orderUnit: number;
   unitCost: number;
-  /** 설계상 발주 대상 — 보정 스냅샷으로 판정값을 음수로 유지 */
+  /** 설계상 발주 대상 — 수요·가산지수가 재고보다 크게 설정 */
   deficit?: boolean;
 }
 
 const SEED_ITEMS: SeedItem[] = [
-  { deficit: true, sku: "DEMO-01", name: "스니커즈 어퍼", factory: "DEMOF", dailySales: 30, available: 120, coefficient: 1.1, minOrderQty: 100, orderUnit: 50, unitCost: 8500 },
+  // deficit 품목은 수요≫재고의 큰 마진으로 설계 — 시연 중 누적되는 기발주
+  // (결재 대기 상태의 발주량이 판정값을 밀어올림)에도 대상이 유지된다.
+  { deficit: true, sku: "DEMO-01", name: "스니커즈 어퍼", factory: "DEMOF", dailySales: 150, available: 500, coefficient: 1.1, minOrderQty: 100, orderUnit: 50, unitCost: 8500 },
   { sku: "DEMO-02", name: "캔버스 토트 원단", factory: "DEMOF", dailySales: 10, available: 500, coefficient: 1.0, minOrderQty: 100, orderUnit: 50, unitCost: 3200 },
-  { deficit: true, sku: "DEMO-03", name: "등산화 아웃솔", factory: "DEMOF", dailySales: 20, available: 300, coefficient: 1.2, minOrderQty: 200, orderUnit: 50, unitCost: 5400 },
+  { deficit: true, sku: "DEMO-03", name: "등산화 아웃솔", factory: "DEMOF", dailySales: 120, available: 800, coefficient: 1.2, minOrderQty: 200, orderUnit: 50, unitCost: 5400 },
   { sku: "DEMO-04", name: "지퍼 슬라이더 5호", factory: "DEMOF", dailySales: 5, available: 600, coefficient: 1.1, minOrderQty: 500, orderUnit: 100, unitCost: 800 },
-  { deficit: true, sku: "DEMO-05", name: "방수 안감 원단", factory: "DEMOF", dailySales: 40, available: 200, coefficient: 1.0, minOrderQty: 100, orderUnit: 25, unitCost: 12000 },
+  { deficit: true, sku: "DEMO-05", name: "방수 안감 원단", factory: "DEMOF", dailySales: 160, available: 600, coefficient: 1.0, minOrderQty: 100, orderUnit: 25, unitCost: 12000 },
   { sku: "DEMO-06", name: "메쉬 라이닝", factory: "DEMOF", dailySales: 8, available: 400, coefficient: 1.15, minOrderQty: 50, orderUnit: 25, unitCost: 2100 },
-  { deficit: true, sku: "DEMO-07", name: "슬링백 버클", factory: "DEMOC", dailySales: 25, available: 250, coefficient: 1.2, minOrderQty: 150, orderUnit: 50, unitCost: 4300 },
+  { deficit: true, sku: "DEMO-07", name: "슬링백 버클", factory: "DEMOC", dailySales: 140, available: 700, coefficient: 1.2, minOrderQty: 150, orderUnit: 50, unitCost: 4300 },
   { sku: "DEMO-08", name: "에어 쿠션 미드솔", factory: "DEMOC", dailySales: 12, available: 800, coefficient: 1.0, minOrderQty: 100, orderUnit: 50, unitCost: 6700 },
-  { deficit: true, sku: "DEMO-09", name: "재귀반사 웨빙", factory: "DEMOC", dailySales: 35, available: 150, coefficient: 1.1, minOrderQty: 200, orderUnit: 100, unitCost: 9800 },
+  { deficit: true, sku: "DEMO-09", name: "재귀반사 웨빙", factory: "DEMOC", dailySales: 130, available: 550, coefficient: 1.1, minOrderQty: 200, orderUnit: 100, unitCost: 9800 },
   { sku: "DEMO-10", name: "EVA 인솔", factory: "DEMOC", dailySales: 15, available: 550, coefficient: 1.05, minOrderQty: 100, orderUnit: 50, unitCost: 1500 },
-  { deficit: true, sku: "DEMO-11", name: "니트 칼라 립", factory: "DEMOC", dailySales: 18, available: 90, coefficient: 1.25, minOrderQty: 100, orderUnit: 50, unitCost: 7600 },
+  { deficit: true, sku: "DEMO-11", name: "니트 칼라 립", factory: "DEMOC", dailySales: 110, available: 450, coefficient: 1.25, minOrderQty: 100, orderUnit: 50, unitCost: 7600 },
   { sku: "DEMO-12", name: "TPU 힐카운터", factory: "DEMOC", dailySales: 22, available: 700, coefficient: 1.0, minOrderQty: 150, orderUnit: 50, unitCost: 5600 },
 ];
 
@@ -205,15 +207,24 @@ export async function ensureDemoSeed(db: Db): Promise<DemoSeedResult> {
       }
     }
   }
+  // 스냅샷은 덮어씌워 권위적으로 유지 — 과거 실행의 다른 값이 남아
+  // 역산이 어긋나는 것을 막는다.
   await db
     .insert(schema.inventorySnapshots)
     .values(snapValues)
-    .onConflictDoNothing();
+    .onConflictDoUpdate({
+      target: [
+        schema.inventorySnapshots.itemId,
+        schema.inventorySnapshots.warehouseId,
+        schema.inventorySnapshots.baseDate,
+      ],
+      set: { qty: sql`excluded.qty` },
+    });
 
   // 월 판매 엑셀 — DEMO-05는 의도적으로 역산값과 어긋나게 해 대사 차이 표시.
-  // 같은 파일명 임포트가 이미 있으면 건너뛴다.
+  // 파일명은 날짜별 — 같은 날 재시드하면 같은 임포트를 쓴다.
   const periodMonth = base.slice(0, 7);
-  const fileName = `demo-sales-${periodMonth}.csv`;
+  const fileName = `demo-sales-${base}.csv`;
   const [existingImport] = await db
     .select({ id: schema.salesImports.id })
     .from(schema.salesImports)
@@ -227,7 +238,7 @@ export async function ensureDemoSeed(db: Db): Promise<DemoSeedResult> {
       SEED_ITEMS.map((i) => ({
         importId: imp.id,
         itemId: itemBySku.get(i.sku)!,
-        qty: i.dailySales * 30 + (i.sku === "DEMO-05" ? 350 : 0),
+        qty: i.dailySales * 30 + (i.sku === "DEMO-05" ? 800 : 0),
       })),
     );
   }
@@ -250,84 +261,20 @@ export async function ensureDemoSeed(db: Db): Promise<DemoSeedResult> {
     });
   }
 
-  // 하루 이상 미종결 상태에 놓인 데모 발주는 정리 — 기발주량이 무한
-  // 누적해 판정 그리드에 대상 품목이 남지 않는 것을 막는다.
-  const TERMINAL = ["CLOSED", "CANCELED"];
+  // 72시간 이상 미종결 상태에 놓인 데모 발주는 정리 — 기발주량이 무한
+  // 누적되는 것을 막되, 다음날 검수 시연(재기안·재실행)은 건드리지 않는다.
   await db.execute(sql`
     update purchase_orders po set status = 'CANCELED', updated_at = now()
     from factories f
     where po.factory_id = f.id and f.code in ('DEMOF','DEMOC')
-      and not (po.status = any(${sql.raw(`'{${TERMINAL.join(",")}}'`)}))
-      and po.created_at < now() - interval '24 hours'
+      and not (po.status = any ('{CLOSED,CANCELED}'))
+      and po.created_at < now() - interval '72 hours'
   `);
 
-  // 기발주 누적·역산 변동과 무관하게 대상 품목이 유지되도록 보정:
-  // 판정값(가용+기발주−월평균×가산지수)이 여유 이하로 떨어진 품목은
-  // 오늘자 스냅샷에 조정 수량을 추가해 설계된 부족 상태로 되돌린다.
-  // (데모 합성 데이터의 일종 — 재고 반출로 해석)
-  const w2 = { to: base };
-  for (const it of SEED_ITEMS) {
-    if (!it.deficit) continue; // 비대상 품목은 보정하지 않는다
-    const itemId = itemBySku.get(it.sku);
-    if (!itemId) continue;
-    const [availRow] = await db
-      .select({
-        total: sql<number>`coalesce(sum(${schema.inventorySnapshots.qty}),0)::bigint`,
-      })
-      .from(schema.inventorySnapshots)
-      .innerJoin(
-        schema.warehouses,
-        eq(schema.inventorySnapshots.warehouseId, schema.warehouses.id),
-      )
-      .where(
-        sql`${schema.inventorySnapshots.itemId} = ${itemId}
-          and ${schema.inventorySnapshots.baseDate} = ${w2.to}
-          and ${schema.warehouses.includeInAvailable}`,
-      );
-    const avail = Number(availRow?.total ?? 0);
-    const [openRow] = await db
-      .select({
-        total: sql<number>`coalesce(sum(${schema.orderLines.finalQty}),0)::bigint`,
-      })
-      .from(schema.orderLines)
-      .innerJoin(
-        schema.purchaseOrders,
-        eq(schema.orderLines.orderId, schema.purchaseOrders.id),
-      )
-      .where(
-        sql`${schema.orderLines.itemId} = ${itemId}
-          and not (${schema.purchaseOrders.status} = any ('{CLOSED,CANCELED,PENDING_CONFIRM,DRAFT}'))`,
-      );
-    const openQty = Number(openRow?.total ?? 0);
-    const monthlyAvg = it.dailySales * 30;
-    const balance = avail + openQty - monthlyAvg * it.coefficient;
-    if (balance > -50) {
-      // 목표: balance = -ceil(설계부족) — 필요 가용으로 재조정
-      const targetAvail = Math.ceil(monthlyAvg * it.coefficient - openQty - 150);
-      const delta = targetAvail - avail;
-      if (delta !== 0) {
-        const whId = it.factory === "DEMOF" ? whHcm.id : whSzx.id;
-        await db
-          .insert(schema.inventorySnapshots)
-          .values({
-            itemId,
-            warehouseId: whId,
-            baseDate: w2.to,
-            qty: delta,
-          })
-          .onConflictDoUpdate({
-            target: [
-              schema.inventorySnapshots.itemId,
-              schema.inventorySnapshots.warehouseId,
-              schema.inventorySnapshots.baseDate,
-            ],
-            set: {
-              qty: sql`${schema.inventorySnapshots.qty} + ${delta}`,
-            },
-          });
-      }
-    }
-  }
+  // 대상 유지는 조정 스냅샷이 아니라 설계로 해결한다 — deficit 품목의
+  // 부족 마진(수요·가산지수≫가용+기발주)이 충분히 크면 시연 중 누적되는
+  // 기발주로도 판정값이 양수로 돌아가기 어렵고, 오래된 미종결 건은 위의
+  // 72시간 정리가 흡수한다. 스냅샷 조정은 역산 대사를 오염시켜 넣지 않는다.
 
   return {
     created: !hadDemof,

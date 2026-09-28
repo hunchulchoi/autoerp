@@ -182,9 +182,18 @@ export interface OrderDetail {
     itemName: string;
   })[];
   factory: typeof schema.factories.$inferSelect | null;
-  approvals: (typeof schema.approvalAttempts.$inferSelect & {
+  approvals: {
+    id: string;
+    orderId: string;
+    docType: string;
+    attemptNo: number;
+    status: string;
+    approvalId: string | null;
+    popupUrl: string | null;
+    requestSnapshot: unknown;
+    createdAt: Date;
     events: (typeof schema.approvalCallbackEvents.$inferSelect)[];
-  })[];
+  }[];
   externalCalls: (typeof schema.externalCalls.$inferSelect)[];
   auditLogs: (typeof schema.auditLogs.$inferSelect)[];
   mails: (typeof schema.mailSends.$inferSelect)[];
@@ -197,11 +206,19 @@ export async function orderDetail(
   db: DbLike,
   orderId: string,
 ): Promise<OrderDetail> {
-  const [order] = await db
-    .select()
+  const [row] = await db
+    .select({ order: schema.purchaseOrders, code: schema.factories.code })
     .from(schema.purchaseOrders)
+    .innerJoin(
+      schema.factories,
+      eq(schema.purchaseOrders.factoryId, schema.factories.id),
+    )
     .where(eq(schema.purchaseOrders.id, orderId));
-  if (!order) throw new Error(`order not found: ${orderId}`);
+  // 데모 공장 건만 상세 노출 — 일반 발주 ID의 내부 데이터는 차단
+  if (!row || (row.code !== "DEMOF" && row.code !== "DEMOC")) {
+    throw new Error(`order not found: ${orderId}`);
+  }
+  const order = row.order;
 
   const [factory] = await db
     .select()
@@ -289,7 +306,16 @@ export async function orderDetail(
     lines: lines.map((l) => ({ ...l.line, sku: l.sku, itemName: l.itemName })),
     factory: factory ?? null,
     approvals: attempts.map((a) => ({
-      ...a,
+      // 서명 재료(stateNonce·approvalKey)는 응답에서 제외
+      id: a.id,
+      orderId: a.orderId,
+      docType: a.docType,
+      attemptNo: a.attemptNo,
+      status: a.status,
+      approvalId: a.approvalId,
+      popupUrl: a.popupUrl,
+      requestSnapshot: a.requestSnapshot,
+      createdAt: a.createdAt,
       events: eventsBy.get(a.id) ?? [],
     })),
     externalCalls,
@@ -332,6 +358,7 @@ const PENDING_STATUSES: OrderStatus[] = [
 
 /** 결재 대기·실패 재실행 대기 건 — "사람 손이 필요한" 발주만 */
 export async function pendingWork(db: DbLike): Promise<PendingItem[]> {
+  // 상태 필터를 먼저 SQL에서 적용 — 최근 완료 건에 대기 건이 밀리지 않게
   const rows = await db
     .select()
     .from(schema.purchaseOrders)
@@ -339,7 +366,11 @@ export async function pendingWork(db: DbLike): Promise<PendingItem[]> {
       schema.factories,
       eq(schema.purchaseOrders.factoryId, schema.factories.id),
     )
-    .where(sql`${schema.factories.code} in ('DEMOF','DEMOC')`)
+    .where(
+      sql`${schema.factories.code} in ('DEMOF','DEMOC')
+        and (${schema.purchaseOrders.status} = any(${sql.raw(`'{${PENDING_STATUSES.join(",")}}'`)})
+          or ${schema.purchaseOrders.failedStep} is not null)`,
+    )
     .orderBy(desc(schema.purchaseOrders.createdAt))
     .limit(20);
   const out: PendingItem[] = [];
@@ -473,26 +504,42 @@ export async function reconcileView(db: DbLike): Promise<ReconcileView> {
         .from(schema.items)
     ).map((i) => [i.id, i.name]),
   );
+  // 엑셀 라인은 월 수량 — 7일 창 역산값을 월 환산(×30/관측일수)해 같은
+  // 기간 단위로 대조한다. 환산 없이 비교하면 정상 품목도 차이로 뜬다.
+  const days = Math.max(
+    1,
+    Math.round(
+      (Date.parse(`${window.to}T00:00:00Z`) -
+        Date.parse(`${window.from}T00:00:00Z`)) /
+        86_400_000,
+    ),
+  );
   return {
     importId: imp.id,
     fileName: imp.fileName,
     periodMonth: imp.periodMonth,
     window,
-    rows: rows.map((r) => ({
-      sku: r.sku,
-      name: names.get(r.itemId) ?? "",
-      excelQty: r.excelQty,
-      derivedQty: r.derivedQty,
-      diff: r.diff,
-      diffPct: r.diffPct,
-      flagged: r.flagged,
-      incomplete: r.incomplete,
-      reason: r.flagged
-        ? "엑셀 수량과 역산값이 크게 다름"
-        : r.incomplete
-          ? "스냅샷 공백 — 역산 불완전"
-          : "",
-    })),
+    rows: rows.map((r) => {
+      const derivedMonthly = Math.round((r.derivedQty * 30) / days);
+      const diff = r.excelQty - derivedMonthly;
+      const diffPct = derivedMonthly === 0 ? (r.excelQty ? 1 : 0) : diff / derivedMonthly;
+      const flagged = Math.abs(diffPct) > 0.1;
+      return {
+        sku: r.sku,
+        name: names.get(r.itemId) ?? "",
+        excelQty: r.excelQty,
+        derivedQty: derivedMonthly,
+        diff,
+        diffPct,
+        flagged,
+        incomplete: r.incomplete,
+        reason: flagged
+          ? "엑셀 수량과 역산값이 크게 다름"
+          : r.incomplete
+            ? "스냅샷 공백 — 역산 불완전"
+            : "",
+      };
+    }),
   };
 }
 
