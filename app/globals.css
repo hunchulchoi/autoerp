@@ -86,17 +86,40 @@ h2 { font-size: 18px; font-weight: 700; margin: 0 0 4px; }
 .file-links a:hover { border-color: var(--accent); }
 
 /* 파이프라인 */
-.pipe { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
-.pipe .stage {
-  background: var(--card); border: 1px solid var(--line); border-radius: 12px;
-  padding: 14px 16px;
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.flow { position: relative; padding: 4px 0 0 28px; }
+.flow::before { content: ""; position: absolute; top: 20px; bottom: 24px; left: 10px; width: 2px; background: linear-gradient(var(--accent), #91b4fa 72%, var(--ok)); }
+.flow-phase { position: relative; margin: 0 0 30px; }
+.flow-phase::before { content: ""; position: absolute; z-index: 1; top: 23px; left: -24px; width: 12px; height: 12px; border-radius: 50%; background: var(--accent); border: 3px solid var(--bg); box-shadow: 0 0 0 2px #b9cdf9; }
+.flow-phase:last-of-type::before { background: var(--ok); box-shadow: 0 0 0 2px #bce5c8; }
+.flow-phase-heading { display: flex; align-items: center; gap: 18px; margin-bottom: 12px; min-height: 58px; }
+.flow-phase-index { flex: 0 0 76px; font: 700 11px var(--mono); letter-spacing: .04em; color: var(--accent); }
+.flow-phase-heading h3 { margin: 0; font-size: 17px; line-height: 1.3; letter-spacing: -.025em; }
+.flow-phase-heading p { margin: 2px 0 0; color: var(--ink-2); font-size: 12px; word-break: keep-all; }
+.flow-phase-range { margin-left: auto; color: var(--ink-3); font: 600 12px var(--mono); white-space: nowrap; }
+.flow-steps { display: grid; grid-template-columns: repeat(var(--step-count), minmax(0, 1fr)); gap: 20px; padding: 0; margin: 0; list-style: none; }
+.flow-step { position: relative; min-width: 0; min-height: 146px; padding: 16px 15px 18px; background: var(--card); border: 1px solid #dce5f4; border-radius: 14px; box-shadow: 0 5px 16px rgba(33, 67, 126, .045); }
+.flow-step:not(:last-child)::after { content: "→"; position: absolute; top: 50%; right: -18px; transform: translateY(-50%); color: #83a8eb; font-size: 18px; font-weight: 700; line-height: 1; }
+.flow-number { display: inline-grid; place-items: center; width: 31px; height: 31px; border-radius: 9px; background: var(--accent-soft); color: var(--accent); font: 700 12px var(--mono); font-variant-numeric: tabular-nums; }
+.flow-step h4 { margin: 13px 0 5px; font-size: 14px; line-height: 1.35; letter-spacing: -.025em; word-break: keep-all; }
+.flow-step p { margin: 0; color: var(--ink-2); font-size: 12px; line-height: 1.55; word-break: keep-all; overflow-wrap: anywhere; }
+.flow-finish { display: inline-flex; align-items: center; gap: 12px; margin-left: 0; padding: 9px 13px; border-radius: 9px; color: #167444; background: var(--ok-soft); font-size: 12px; font-weight: 700; }
+.flow-finish span { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--ok); color: #fff; font-size: 11px; }
+@media (max-width: 700px) {
+  .flow-steps { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .flow-step { display: flex; gap: 12px; min-height: 0; padding: 14px; }
+  .flow-number { flex: 0 0 31px; }
+  .flow-step h4 { margin: 0 0 4px; }
+  .flow-step:not(:last-child)::after { content: "↓"; top: auto; right: 50%; bottom: -15px; transform: translateX(50%); z-index: 1; font-size: 16px; }
 }
-.pipe .stage .n {
-  font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--accent);
-  background: var(--accent-soft); border-radius: 6px; padding: 2px 7px;
+@media (max-width: 480px) {
+  .flow { padding-left: 24px; }
+  .flow::before { left: 8px; }
+  .flow-phase::before { left: -21px; }
+  .flow-phase-heading { gap: 10px; align-items: flex-start; flex-wrap: wrap; }
+  .flow-phase-index { flex-basis: 100%; }
+  .flow-phase-range { display: none; }
 }
-.pipe .stage h3 { font-size: 14px; margin: 8px 0 4px; }
-.pipe .stage p { font-size: 12.5px; color: var(--ink-2); margin: 0; line-height: 1.5; }
 
 /* 이력 테이블 */
 table { width: 100%; border-collapse: collapse; font-size: 13.5px; }

@@ -1,26 +1,9 @@
 import { DemoRunner } from "./demo-runner";
+import { PipelineView } from "./pipeline-view";
 import { listDemoOrders, type DemoOrderSummary } from "@/lib/demo-run";
 import { createDb } from "@/db";
 
 export const dynamic = "force-dynamic";
-
-const PIPELINE = [
-  {
-    n: "01",
-    t: "발주 판정",
-    d: "가용재고 + 기발주 − 월평균 판매 × 계수로 발주 대상·수량을 자동 산정",
-  },
-  { n: "02", t: "담당자 확인", d: "발주번호 원자 채번 PO-{공장}-{일자}-{순번} → CONFIRMED" },
-  { n: "03", t: "ERP 전표 등록", d: "이카운트 매입전표 등록 — 멱등키로 중복 흡수" },
-  { n: "04", t: "전표 재조회", d: "ERP 저장본과 요청 필드를 대조해 불일치 시 실패 표시" },
-  { n: "05", t: "발주서 PDF", d: "필수 양식의 발주서를 생성해 파일로 보관" },
-  { n: "06", t: "품의 기안·승인", d: "하이웍스 결재 문서 기안 → 콜백으로 승인 수렴" },
-  { n: "07", t: "공장 메일", d: "발주서 다운로드 링크 + PI 회신 주소를 공장에 발송" },
-  { n: "08", t: "PI 자동 접수", d: "전용 주소 수신·인증 발신자 검증 후 첨부 보관" },
-  { n: "09", t: "PI 명판 날인", d: "PI 명판 날인 품의 기안 → 승인 콜백 수렴" },
-  { n: "10", t: "선금 스케줄", d: "공장별 비율(30%)·일 4건 한도 분산으로 요청일 배정" },
-  { n: "11", t: "선금 지급 요청", d: "선금 지급 품의 기안 → 승인 콜백 수렴 → CLOSED" },
-];
 
 function fmtWon(v: number | null) {
   return v == null ? "—" : `${v.toLocaleString("ko-KR")}원`;
@@ -73,15 +56,7 @@ export default async function Page() {
           데모 실행 시 아래 단계가 순서대로 진행되며 각 단계는 감사 로그에
           기록됩니다.
         </p>
-        <div className="pipe">
-          {PIPELINE.map((s) => (
-            <div className="stage" key={s.n}>
-              <span className="n">{s.n}</span>
-              <h3>{s.t}</h3>
-              <p>{s.d}</p>
-            </div>
-          ))}
-        </div>
+        <PipelineView />
       </section>
 
       <section>
