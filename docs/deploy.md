@@ -55,6 +55,11 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 - `GET /api/health` liveness 라우트 필요 (DB를 치지 않는 shallow 응답이면 충분) — `app/api/health/route.ts`에 구현됨
 - 루트 `/`는 클라이언트용 데모 페이지 — 파이프라인 안내 + `POST /api/demo/run` 실행 버튼 + 이력 (`docs/demo-page.md`)
 - 데모 API: `POST /api/demo/run`, `GET /api/demo/orders`, `GET /api/demo/file?key=` — 모두 DB 필수
-- 데모 생성 파일 저장 루트는 `DEMO_STORAGE_DIR` (미설정 시 OS tmp)
+- 데모 생성 파일 저장 루트는 `DEMO_STORAGE_DIR` — compose에서 named volume
+  `autoerp-demo-files`(`/app/data/demo-out`)로 마운트되어 재배포·재시작 후에도
+  발주서/PI PDF가 유지된다. 미설정 시 OS tmp(재배포 시 유실)
+- `APP_BASE_URL` — 메일 링크·결재 문서 URL의 공개 호스트 (스택 기본값
+  `https://autoerp.devfor.link`)
+- `DEMO_LINK_SECRET`·`DEMO_CALLBACK_SECRET` — 링크/콜백 서명 키 (미설정 시 데모 기본값)
 - Dockerfile은 Next.js 기준 템플릿. 다른 스택이면 수정 필요
 - `Dockerfile`이 `COPY /app/public`과 `COPY /app/assets`를 하므로 `public/`·`assets/` 디렉터리는 git에 파일이 있어야 한다 (현재 `robots.txt`, `fonts/NanumGothic.ttf`)

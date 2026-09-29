@@ -4,13 +4,22 @@ import { notFound } from "next/navigation";
 import { createDb } from "@/db";
 import { orderDetail } from "@/lib/demo-query";
 import { maskCostFields, canViewCost } from "@/lib/permissions";
+import { demoStorage } from "@/app/api/demo/_shared";
+import { fileMeta } from "@/lib/demo-files";
 import { DEMO_ROLE_COOKIE } from "@/app/api/demo/_role";
 import {
   auditLabel,
+  attemptStatusLabel,
+  callResultLabel,
+  callbackEventLabel,
   docTypeLabel,
   fileKindLabel,
+  operationLabel,
+  promoStatusLabel,
+  providerLabel,
   statusLabel,
 } from "@/app/labels";
+import { kst } from "@/app/time";
 import { OrderActions } from "./order-actions";
 
 export const dynamic = "force-dynamic";
@@ -27,8 +36,6 @@ const AWAITING_DOC: Record<string, string> = {
 
 const fmt = (n: number | null | undefined) =>
   n == null ? "—" : n.toLocaleString("ko-KR");
-const dt = (d: Date | string | null | undefined) =>
-  d ? new Date(d).toLocaleString("ko-KR") : "—";
 
 export default async function OrderPage({
   params,
@@ -39,6 +46,7 @@ export default async function OrderPage({
   const jar = await cookies();
   const role = jar.get(DEMO_ROLE_COOKIE)?.value ?? "sales";
   const costOk = canViewCost(role);
+  const canAct = role === "cost_admin" || role === "order_manager";
 
   let detail;
   try {
@@ -53,14 +61,39 @@ export default async function OrderPage({
   const d = maskCostFields(detail, role);
   const o = d.order;
   const rejected = o.status.endsWith("_REJECTED");
+  const awaitingDoc =
+    AWAITING_DOC[o.status] &&
+    d.approvals.some((a) => a.docType === AWAITING_DOC[o.status])
+      ? AWAITING_DOC[o.status]
+      : null;
+  const awaitingAttempt = awaitingDoc
+    ? [...d.approvals]
+        .filter((a) => a.docType === awaitingDoc)
+        .sort((a, b) => b.attemptNo - a.attemptNo)[0]
+    : null;
+  const erpFields =
+    d.erp.fields == null
+      ? null
+      : costOk
+        ? d.erp.fields
+        : // 비원가 역할에는 원가 관련 행(단가·금액)을 아예 내리지 않는다
+          d.erp.fields.filter(
+            (f) => !/unitCost|amount|totalAmount/i.test(f.field),
+          );
+
+  // 첨부 파일 메타 — 크기·SHA-256을 실제 저장소에서 계산
+  const fileMetas = (
+    await Promise.all(d.files.map((f) => fileMeta(demoStorage(), f)))
+  ).filter((x) => x != null);
 
   return (
     <main>
       <p>
-        <Link href="/">← 데모 홈</Link>
+        <Link href="/">← 데모 홈</Link>{" "}
+        <span className="badge badge-demo">DEMO · Mock 연동</span>
       </p>
       <div className="card">
-        <h1>
+        <h1 className="wrap-any">
           {o.orderNo ?? "(미채번)"}{" "}
           <span className="badge">{statusLabel(o.status)}</span>{" "}
           <code className="code-sm">{o.status}</code>
@@ -70,22 +103,29 @@ export default async function OrderPage({
           <div><span>발주일</span><b>{o.orderDate}</b></div>
           <div><span>납기일</span><b>{o.deliveryDate}</b></div>
           <div><span>ERP 전표</span><b className="mono">{o.slipNo ?? "—"}</b></div>
-          <div><span>멱등키</span><b className="mono sm">{o.idempotencyKey}</b></div>
+          <div><span>멱등키</span><b className="mono sm wrap-any">{o.idempotencyKey}</b></div>
           {costOk && <div><span>총액</span><b>{fmt(o.totalAmount)}원</b></div>}
           {costOk && (
             <div>
               <span>선금</span>
               <b>
-                {fmt(o.advanceAmount)}원{" "}
+                {o.advanceAmount == null
+                  ? "선금 미정"
+                  : `${fmt(o.advanceAmount)}원`}{" "}
                 {o.advanceRequestDate && `(${o.advanceRequestDate} 요청)`}
               </b>
+              {o.advanceRequestDate && (
+                <div className="muted sm">
+                  요청일 = PI 접수일 +30일 이내, 일 4건 한도로 자동 분산
+                </div>
+              )}
             </div>
           )}
           {o.failedStep && (
             <div><span>실패 단계</span><b className="err">{o.failedStep}</b></div>
           )}
           {o.lastError && (
-            <div><span>마지막 오류</span><b className="err sm">{o.lastError}</b></div>
+            <div><span>마지막 오류</span><b className="err sm wrap-any">{o.lastError}</b></div>
           )}
         </div>
         <OrderActions
@@ -93,13 +133,9 @@ export default async function OrderPage({
           status={o.status}
           failedStep={o.failedStep}
           rejected={rejected}
-          awaitingDoc={
-            // 상태→문서 타입 맵 — approvals 정렬 순서에 의존하지 않는다
-            AWAITING_DOC[o.status] &&
-            d.approvals.some((a) => a.docType === AWAITING_DOC[o.status])
-              ? AWAITING_DOC[o.status]
-              : null
-          }
+          awaitingDoc={awaitingDoc}
+          attemptStatus={awaitingAttempt?.status ?? null}
+          canAct={canAct}
         />
       </div>
 
@@ -123,7 +159,20 @@ export default async function OrderPage({
                   <td className="num">{fmt(Math.round(l.monthlyAvgSales))}</td>
                   <td className="num">{l.coefficient}</td>
                   <td className="num">{l.baseQty}</td>
-                  <td className="num">{l.adjustmentQty}</td>
+                  <td className="num">
+                    {l.adjustmentQty}
+                    {d.promotions.map((p) =>
+                      p.orderLineId === l.id ? (
+                        <div key={p.id} className="muted sm">
+                          프로모션 근거 +{fmt(p.qty)} ({promoStatusLabel(p.status)})
+                          <div className="wrap-any">{p.message}</div>
+                          {p.responseNote && (
+                            <div>응답: {p.responseNote}</div>
+                          )}
+                        </div>
+                      ) : null,
+                    )}
+                  </td>
                   <td className="num"><b>{l.finalQty}</b></td>
                   {costOk && <td className="num">{fmt(l.unitCost)}</td>}
                   {costOk && <td className="num">{fmt(l.lineAmount)}</td>}
@@ -142,18 +191,76 @@ export default async function OrderPage({
         )}
       </div>
 
+      {(d.erp.register || d.erp.verify) && (
+        <div className="card">
+          <h2>ERP 연동 (이카운트 Mock)</h2>
+          {(["register", "verify"] as const).map((k) => {
+            const c = d.erp[k];
+            if (!c) return null;
+            return (
+              <div key={k} className="pending-item">
+                <p className="sm">
+                  <b>{k === "register" ? "전표 등록" : "전표 재조회"}</b> —{" "}
+                  {kst(c.calledAt)} · HTTP {c.statusCode ?? "—"} ·{" "}
+                  {c.durationMs != null ? `${c.durationMs}ms` : "—"}
+                  {"idempotencyKey" in c && c.idempotencyKey && (
+                    <span className="muted wrap-any">
+                      {" "}· 멱등키 <code className="code-sm">{c.idempotencyKey}</code>
+                    </span>
+                  )}
+                </p>
+                <details className="sm">
+                  <summary>요청 본문</summary>
+                  <pre className="wrap-any">{JSON.stringify(c.request, null, 2)}</pre>
+                </details>
+                <details className="sm">
+                  <summary>응답 본문</summary>
+                  <pre className="wrap-any">{JSON.stringify(c.response, null, 2)}</pre>
+                </details>
+              </div>
+            );
+          })}
+          {erpFields && (
+            <>
+              <h3>재조회 필드 대조표</h3>
+              <div className="table-scroll">
+                <table className="grid">
+                  <thead>
+                    <tr><th>필드</th><th>등록 요청</th><th>재조회 저장본</th><th>판정</th></tr>
+                  </thead>
+                  <tbody>
+                    {erpFields.map((f) => (
+                      <tr key={f.field}>
+                        <td className="mono sm">{f.field}</td>
+                        <td className="sm wrap-any">{f.request}</td>
+                        <td className="sm wrap-any">{f.stored}</td>
+                        <td>
+                          <span className={`badge ${f.result === "일치" || f.result === "ERP 발급" ? "badge-on" : f.result === "누락" ? "badge-warn" : "badge-err"}`}>
+                            {f.result}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       <div className="card">
         <h2>결재 이력 ({d.approvals.length}건)</h2>
         {d.approvals.map((a) => (
           <div key={a.id} className="pending-item">
             <div className="pending-head">
               <b>{docTypeLabel(a.docType)}</b>
-              <span className="badge">{a.status}</span>
+              <span className="badge">{attemptStatusLabel(a.status)}</span>
               <code className="code-sm">시도 #{a.attemptNo}</code>
               {a.approvalId && <code className="code-sm">{a.approvalId}</code>}
               {a.popupUrl && (
                 <a className="sm" href={a.popupUrl} target="_blank" rel="noreferrer">
-                  기안 팝업(Mock)
+                  결재 문서 열기(Mock)
                 </a>
               )}
             </div>
@@ -161,7 +268,7 @@ export default async function OrderPage({
               <ul className="sm">
                 {a.events.map((e) => (
                   <li key={e.id}>
-                    {dt(e.receivedAt)} — 콜백 <code>{e.event}</code>
+                    {kst(e.receivedAt)} — {callbackEventLabel(e.event)} 콜백
                     {e.processedAt ? " 처리됨" : " 처리 전"}
                   </li>
                 ))}
@@ -177,20 +284,20 @@ export default async function OrderPage({
           <div key={m.id} className="pending-item">
             <p>
               <span className={`badge ${m.result === "success" ? "badge-on" : "badge-err"}`}>
-                {m.result}
+                {m.result === "success" ? "발송 성공" : m.result === "failed" ? "발송 실패" : "발송 중"}
               </span>{" "}
-              → {m.toAddress} · {dt(m.sentAt ?? m.createdAt)}
+              → {m.toAddress} · {kst(m.sentAt ?? m.createdAt)}
               {m.error && <span className="err sm"> {m.error}</span>}
             </p>
             {m.downloadLink && (
-              <p className="sm">
+              <p className="sm wrap-any">
                 발주서 링크:{" "}
                 <a href={m.downloadLink} target="_blank" rel="noreferrer">
                   {m.downloadLink}
                 </a>
                 {m.linkExpiresAt && (
                   <span className="muted">
-                    {" "}(만료 {dt(m.linkExpiresAt)})
+                    {" "}(만료 {kst(m.linkExpiresAt)})
                   </span>
                 )}
               </p>
@@ -199,14 +306,22 @@ export default async function OrderPage({
         ))}
         {d.files.length > 0 && (
           <ul className="sm">
-            {d.files.map((f) => (
-              <li key={f.id}>
-                {fileKindLabel(f.kind)}: {f.fileName} —{" "}
-                <a href={`/api/demo/file?key=${encodeURIComponent(f.s3Key)}`}>
-                  다운로드
-                </a>
-              </li>
-            ))}
+            {d.files.map((f) => {
+              const meta = fileMetas.find((x) => x.fileId === f.id);
+              return (
+                <li key={f.id}>
+                  {fileKindLabel(f.kind)}: {f.fileName}
+                  {meta && ` (${meta.sizeKb}KB, sha256:${meta.sha256_12})`} —{" "}
+                  {costOk ? (
+                    <a href={`/api/demo/file?key=${encodeURIComponent(f.s3Key)}`}>
+                      다운로드
+                    </a>
+                  ) : (
+                    <span className="muted">원가 열람 역할 필요</span>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>
@@ -216,19 +331,24 @@ export default async function OrderPage({
         <div className="table-scroll">
           <table className="grid">
             <thead>
-              <tr><th>시각</th><th>시스템</th><th>작업</th><th>결과</th><th>시도</th></tr>
+              <tr><th>시각 (KST)</th><th>시스템</th><th>작업</th><th>결과</th><th>HTTP</th><th>소요</th><th>시도</th></tr>
             </thead>
             <tbody>
               {d.externalCalls.map((c) => (
                 <tr key={c.id}>
-                  <td className="sm">{dt(c.createdAt)}</td>
-                  <td className="mono">{c.provider}</td>
-                  <td className="mono sm">{c.operation}</td>
+                  <td className="sm">{kst(c.createdAt)}</td>
+                  <td>{providerLabel(c.provider)}</td>
+                  <td className="sm">
+                    {operationLabel(c.operation)}{" "}
+                    <code className="code-sm">{c.operation}</code>
+                  </td>
                   <td>
                     <span className={`badge ${c.result === "success" ? "badge-on" : "badge-err"}`}>
-                      {c.result ?? "—"}
+                      {callResultLabel(c.result ?? "") || "—"}
                     </span>
                   </td>
+                  <td className="num sm">{c.statusCode ?? "—"}</td>
+                  <td className="num sm">{c.durationMs != null ? `${c.durationMs}ms` : "—"}</td>
                   <td className="num">{c.attempt}</td>
                 </tr>
               ))}
@@ -242,12 +362,12 @@ export default async function OrderPage({
         <ul className="steps">
           {d.auditLogs.map((a) => (
             <li key={a.id}>
-              <span className="muted sm">{dt(a.createdAt)}</span>{" "}
+              <span className="muted sm">{kst(a.createdAt)}</span>{" "}
               <b>{auditLabel(a.action)}</b> <code className="code-sm">{a.action}</code>
               {a.detail != null && (
                 <details className="sm">
                   <summary>상세</summary>
-                  <pre>{JSON.stringify(a.detail, null, 2)}</pre>
+                  <pre className="wrap-any">{JSON.stringify(a.detail, null, 2)}</pre>
                 </details>
               )}
             </li>

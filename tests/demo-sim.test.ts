@@ -2,11 +2,13 @@ import { mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import { createDb, schema } from "../db";
 import { createLocalFileStorage } from "../lib/order-pdf";
 import { ensureDemoSeed } from "../lib/demo-seed";
 import {
   decideApproval,
+  submitApproval,
   redraftDemoOrder,
   resumeDemoOrder,
   startDemoOrder,
@@ -43,6 +45,17 @@ describe.skipIf(!hasDb)("데모 엔진 — 재개 가능 파이프라인 (실DB)
     mkdtempSync(join(tmpdir(), "demo-sim-")),
   );
 
+  /** 상신 → 결재 — 실제 흐름과 같은 두 단계 */
+  const decide = (
+    orderId: string,
+    docType: "order" | "pi_seal" | "advance",
+    d: "approve" | "reject",
+    opts: { reason?: string } = {},
+  ) =>
+    submitApproval(db, storage, orderId, docType).then(() =>
+      decideApproval(db, storage, orderId, docType, d, opts),
+    );
+
   it("기본 실행은 첫 결재 단계에서 멈춘다 (자동 승인 없음)", async () => {
     const r = await startDemoOrder(db, storage, {});
     expect(r.status).toBe("APPROVAL_DRAFTED");
@@ -59,7 +72,7 @@ describe.skipIf(!hasDb)("데모 엔진 — 재개 가능 파이프라인 (실DB)
     const dbb = await orderDetail(db, b.orderId);
     expect(da.order.slipNo).not.toBe(dbb.order.slipNo);
 
-    const r = await decideApproval(db, storage, a.orderId, "order", "approve");
+    const r = await decide(a.orderId, "order", "approve");
     expect(r.status).toBe("SEAL_DRAFTED");
     expect(r.awaiting!.docType).toBe("pi_seal");
     const stepsText = r.steps.map((s) => s.label).join("|");
@@ -69,7 +82,7 @@ describe.skipIf(!hasDb)("데모 엔진 — 재개 가능 파이프라인 (실DB)
 
   it("반려 → REJECTED에서 멈추고 이후 단계로 진행하지 않는다", async () => {
     const s = await startDemoOrder(db, storage, {});
-    const r = await decideApproval(db, storage, s.orderId, "order", "reject", {
+    const r = await decide(s.orderId, "order", "reject", {
       reason: "수량 재검토 필요",
     });
     expect(r.status).toBe("APPROVAL_REJECTED");
@@ -79,26 +92,20 @@ describe.skipIf(!hasDb)("데모 엔진 — 재개 가능 파이프라인 (실DB)
 
   it("반려 건은 재기안할 수 있다", async () => {
     const s = await startDemoOrder(db, storage, {});
-    await decideApproval(db, storage, s.orderId, "order", "reject", {});
+    await decide(s.orderId, "order", "reject", {});
     const r = await redraftDemoOrder(db, storage, s.orderId);
     expect(r.status).toBe("APPROVAL_DRAFTED");
-    // 재기안 후 다시 승인하면 파이프라인이 이어진다
-    const ok = await decideApproval(db, storage, s.orderId, "order", "approve");
+    // 재기안 후 다시 승인하면 파이프라인이 이어진다 (새 시도에 상신+승인)
+    const ok = await decide(s.orderId, "order", "approve");
     expect(ok.status).toBe("SEAL_DRAFTED");
   });
 
   it("전체 승인 시나리오는 CLOSED까지 간다", async () => {
     const s = await startDemoOrder(db, storage, {});
-    await decideApproval(db, storage, s.orderId, "order", "approve");
-    const r2 = await decideApproval(db, storage, s.orderId, "pi_seal", "approve");
+    await decide(s.orderId, "order", "approve");
+    const r2 = await decide(s.orderId, "pi_seal", "approve");
     expect(r2.awaiting!.docType).toBe("advance");
-    const r3 = await decideApproval(
-      db,
-      storage,
-      s.orderId,
-      "advance",
-      "approve",
-    );
+    const r3 = await decide(s.orderId, "advance", "approve");
     expect(r3.status).toBe("CLOSED");
   });
 
@@ -141,6 +148,7 @@ describe.skipIf(!hasDb)("데모 엔진 — 오류 주입 시나리오 (실DB)", 
 
   it("mail_fail: 메일 발송 실패 → MAIL_SEND failedStep, 재실행 시 복구", async () => {
     const s = await startDemoOrder(db, storage, { scenario: "mail_fail" });
+    await submitApproval(db, storage, s.orderId, "order");
     const r = await decideApproval(db, storage, s.orderId, "order", "approve");
     expect(r.status).toBe("MAIL_PENDING");
     const d = await orderDetail(db, s.orderId);
@@ -152,6 +160,7 @@ describe.skipIf(!hasDb)("데모 엔진 — 오류 주입 시나리오 (실DB)", 
 
   it("hmac_fail: 위변조 콜백 거부, 이후 정상 승인은 수렴", async () => {
     const s = await startDemoOrder(db, storage, {});
+    await submitApproval(db, storage, s.orderId, "order");
     const bad = await decideApproval(
       db,
       storage,
@@ -243,5 +252,135 @@ describe.skipIf(!hasDb)("데모 조회 모델 (실DB)", () => {
     const mine = pending.find((p) => p.orderId === s.orderId);
     expect(mine).toBeTruthy();
     expect(mine!.awaiting!.docType).toBe("order");
+  });
+});
+
+describe.skipIf(!hasDb)("결재 상태 전이 검증 — B1 회귀 (실DB)", () => {
+  const db = createDb(process.env.DATABASE_URL!);
+  const storage = createLocalFileStorage(
+    mkdtempSync(join(tmpdir(), "demo-sim-b1-")),
+  );
+
+  it("상신 전 승인은 거부된다 (409 성격)", async () => {
+    const s = await startDemoOrder(db, storage, {});
+    await expect(
+      decideApproval(db, storage, s.orderId, "order", "approve"),
+    ).rejects.toThrow("상신");
+    const d = await orderDetail(db, s.orderId);
+    expect(d.order.status).toBe("APPROVAL_DRAFTED");
+  });
+
+  it("반려된 결재는 approve로 뒤집을 수 없다 — 상태·메일·PI 미진행", async () => {
+    const s = await startDemoOrder(db, storage, {});
+    await submitApproval(db, storage, s.orderId, "order");
+    await decideApproval(db, storage, s.orderId, "order", "reject", {
+      reason: "수량 재검토",
+    });
+    const before = await orderDetail(db, s.orderId);
+    expect(before.order.status).toBe("APPROVAL_REJECTED");
+
+    await expect(
+      decideApproval(db, storage, s.orderId, "order", "approve"),
+    ).rejects.toThrow("반려된 결재는 승인할 수 없습니다");
+
+    const after = await orderDetail(db, s.orderId);
+    expect(after.order.status).toBe("APPROVAL_REJECTED"); // 상태 유지
+    expect(after.mails.length).toBe(0); // 메일·PI 진행 없음
+    // 반려된 시도의 이력에 처리 완료된 complete 이벤트가 추가되지 않는다
+    const att = after.approvals.find((a) => a.docType === "order")!;
+    expect(att.status).toBe("rejected");
+    expect(
+      att.events.every((e) => e.event !== "complete" || e.processedAt === null),
+    ).toBe(true);
+    // 거부가 감사 로그에 남는다
+    expect(
+      after.auditLogs.some(
+        (a) =>
+          a.action === "callback.rejected" &&
+          (a.detail as { reason?: string })?.reason ===
+            "approval_transition_denied",
+      ),
+    ).toBe(true);
+  });
+
+  it("재기안 → 새 시도 상신 → 승인은 정상 진행", async () => {
+    const s = await startDemoOrder(db, storage, {});
+    await submitApproval(db, storage, s.orderId, "order");
+    await decideApproval(db, storage, s.orderId, "order", "reject", {});
+    await redraftDemoOrder(db, storage, s.orderId);
+    await submitApproval(db, storage, s.orderId, "order");
+    const ok = await decideApproval(db, storage, s.orderId, "order", "approve");
+    expect(ok.status).toBe("SEAL_DRAFTED");
+    const d = await orderDetail(db, s.orderId);
+    const atts = d.approvals.filter((a) => a.docType === "order");
+    expect(atts.length).toBe(2); // 시도 #1 반려 + 시도 #2 승인
+    expect(atts.map((a) => a.status).sort()).toEqual(["approved", "rejected"]);
+  });
+
+  it("이미 승인된 문서에 승인 재요청은 멱등 무시", async () => {
+    const s = await startDemoOrder(db, storage, {});
+    await submitApproval(db, storage, s.orderId, "order");
+    await decideApproval(db, storage, s.orderId, "order", "approve");
+    const again = await decideApproval(
+      db,
+      storage,
+      s.orderId,
+      "order",
+      "approve",
+    );
+    expect(again.status).toBe("SEAL_DRAFTED");
+    expect(
+      again.steps.some((st) => st.detail.includes("멱등")),
+    ).toBe(true);
+  });
+});
+
+describe.skipIf(!hasDb)("수량 0·비대상 확정 차단 — B2 회귀 (실DB)", () => {
+  const db = createDb(process.env.DATABASE_URL!);
+  const storage = createLocalFileStorage(
+    mkdtempSync(join(tmpdir(), "demo-sim-b2-")),
+  );
+
+  it("비대상 품목은 가산 근거 없이 확정되지 않는다 (채번·전표 미생성)", async () => {
+    await ensureDemoSeed(db);
+    const grid = await judgmentGrid(db);
+    const nonTarget = grid.find(
+      (r) => !r.isTarget && r.finalQty === 0,
+    )!;
+    expect(nonTarget).toBeTruthy();
+    const countLines = () =>
+      db
+        .select({ id: schema.purchaseOrders.id })
+        .from(schema.orderLines)
+        .innerJoin(
+          schema.purchaseOrders,
+          eq(schema.orderLines.orderId, schema.purchaseOrders.id),
+        )
+        .where(eq(schema.orderLines.itemId, nonTarget.itemId));
+    const before = await countLines();
+    const res = await confirmJudgedItem(db, storage, {
+      itemId: nonTarget.itemId,
+      adjustmentQty: 0,
+    });
+    expect(res.orderId).toBe("");
+    expect(res.errors.join()).toContain("확정할 수 없습니다");
+    // 발주번호·전표가 생기지 않는다 — 이 호출로 신규 발주가 없어야 함
+    const after = await countLines();
+    expect(after.length).toBe(before.length);
+  });
+
+  it("비대상 품목도 가산 사유(프로모션·가산분)가 있으면 확정 가능", async () => {
+    await ensureDemoSeed(db);
+    const grid = await judgmentGrid(db);
+    const nonTarget = grid.find(
+      (r) => !r.isTarget && r.finalQty === 0,
+    )!;
+    const res = await confirmJudgedItem(db, storage, {
+      itemId: nonTarget.itemId,
+      adjustmentQty: nonTarget.minOrderQty, // MOQ 충족 가산분
+    });
+    expect(res.errors).toEqual([]);
+    expect(res.orderId).toBeTruthy();
+    expect(res.status).toBe("APPROVAL_DRAFTED");
   });
 });

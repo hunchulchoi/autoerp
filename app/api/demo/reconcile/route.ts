@@ -1,15 +1,16 @@
 import { createDb } from "@/db";
 import { reconcileView } from "@/lib/demo-query";
 import { ensureDemoSeed } from "@/lib/demo-seed";
+import { maskedJson } from "../_role";
 
 export const dynamic = "force-dynamic";
 
 /** 재고 역산 ↔ 판매 엑셀 대사 — 품목별 차이·플래그 */
-export async function GET() {
+export async function GET(req: Request) {
   try {
     const db = createDb();
     await ensureDemoSeed(db);
-    return Response.json({ ok: true, ...(await reconcileView(db)) });
+    return maskedJson(req, { ok: true, ...(await reconcileView(db)) });
   } catch (e) {
     return Response.json(
       { ok: false, error: e instanceof Error ? e.message : String(e) },

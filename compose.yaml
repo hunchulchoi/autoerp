@@ -35,6 +35,12 @@ services:
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-${S3_SECRET_ACCESS_KEY}}
       MINIO_BUCKET: ${MINIO_BUCKET:-autoerp}
       MINIO_PUBLIC_URL: ${S3_PUBLIC_URL:-https://s3.devfor.link}
+      # 데모 생성 파일(발주서·PI PDF) 영구 저장 — named volume으로 재배포 후에도 유지
+      DEMO_STORAGE_DIR: ${DEMO_STORAGE_DIR:-/app/data/demo-out}
+      # 메일 다운로드 링크 서명 키 — 미설정 시 데모 기본값(공개 데모 전용)
+      DEMO_LINK_SECRET: ${DEMO_LINK_SECRET:-}
+    volumes:
+      - demo-files:/app/data/demo-out
     init: true
     restart: "no"
     stop_grace_period: 30s
@@ -65,6 +71,11 @@ services:
       timeout: 3s
       retries: 5
       start_period: 60s
+
+volumes:
+  # 데모 PDF 영구 보관 — 컨테이너 재생성/재배포 후에도 유지
+  demo-files:
+    name: ${DEMO_FILES_VOLUME:-autoerp-demo-files}
 
 networks:
   traefik:

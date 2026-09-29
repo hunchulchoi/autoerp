@@ -4,7 +4,7 @@ import { join } from "path";
 import { describe, expect, it } from "vitest";
 import { createDb, schema } from "../db";
 import { createLocalFileStorage } from "../lib/order-pdf";
-import { startDemoOrder, decideApproval } from "../lib/demo-sim";
+import { startDemoOrder } from "../lib/demo-sim";
 import { POST as rolePOST } from "../app/api/demo/role/route";
 import { GET as ordersGET } from "../app/api/demo/orders/route";
 import { GET as orderGET } from "../app/api/demo/order/route";
@@ -160,30 +160,66 @@ describe.skipIf(!hasDb)("데모 API — 역할·조치·조회 라우트 (실DB)
     }
   });
 
-  it("POST /api/demo/action — 승인·재실행·재기안 라우트 계약", async () => {
+  it("POST /api/demo/action — 상신→승인 라우트 계약 + 미상신 409 + 일반 역할 403", async () => {
     const { POST } = await import("../app/api/demo/action/route");
     const s = await startDemoOrder(db, storage, {});
-    const res = await POST(
-      req("/api/demo/action", {
-        method: "POST",
-        body: JSON.stringify({
-          orderId: s.orderId,
-          action: "approve",
-          docType: "order",
+    const post = (body: unknown, role = "cost_admin") =>
+      POST(
+        req("/api/demo/action", {
+          method: "POST",
+          body: JSON.stringify(body),
+          role,
         }),
-      }),
-    );
+      );
+
+    // 미상신 문서 승인 — 409 상태 전이 거부
+    const early = await post({
+      orderId: s.orderId, action: "approve", docType: "order",
+    });
+    expect(early.status).toBe(409);
+    expect((await early.json()).error).toContain("상신");
+
+    // 상신 → 승인
+    const sub = await post({
+      orderId: s.orderId, action: "submit", docType: "order",
+    });
+    expect((await sub.json()).result.status).toBe("APPROVAL_IN_PROGRESS");
+    const res = await post({
+      orderId: s.orderId, action: "approve", docType: "order",
+    });
     const body = await res.json();
     expect(body.ok).toBe(true);
     expect(body.result.status).toBe("SEAL_DRAFTED");
 
-    const bad = await POST(
-      req("/api/demo/action", {
-        method: "POST",
-        body: JSON.stringify({ orderId: s.orderId, action: "approve" }),
-      }),
-    );
+    const bad = await post({ orderId: s.orderId, action: "approve" });
     expect(bad.status).toBe(400); // docType 누락
+
+    // 일반 역할은 조치 불가
+    const denied = await post(
+      { orderId: s.orderId, action: "approve", docType: "order" },
+      "sales",
+    );
+    expect(denied.status).toBe(403);
+  });
+
+  it("POST /api/demo/action — 반려 건 approve는 409 + 상태 유지 (B1)", async () => {
+    const { POST } = await import("../app/api/demo/action/route");
+    const s = await startDemoOrder(db, storage, {});
+    const post = (action: string) =>
+      POST(
+        req("/api/demo/action", {
+          method: "POST",
+          body: JSON.stringify({ orderId: s.orderId, action, docType: "order" }),
+          role: "cost_admin",
+        }),
+      );
+    await post("submit");
+    await post("reject");
+    const flip = await post("approve");
+    expect(flip.status).toBe(409);
+    const d = await orderGET(req(`/api/demo/order?id=${s.orderId}`, { role: "cost_admin" }));
+    const dd = await d.json();
+    expect(dd.detail.order.status).toBe("APPROVAL_REJECTED");
   });
 
   it("데모가 아닌 발주는 조치·상세·파일이 전부 거부된다", async () => {
@@ -208,9 +244,10 @@ describe.skipIf(!hasDb)("데모 API — 역할·조치·조회 라우트 (실DB)
         method: "POST",
         body: JSON.stringify({
           orderId: o.id,
-          action: "approve",
+          action: "submit",
           docType: "order",
         }),
+        role: "cost_admin",
       }),
     );
     const body = await res.json();
@@ -246,5 +283,51 @@ describe.skipIf(!hasDb)("데모 API — 역할·조치·조회 라우트 (실DB)
     expect(good.headers.get("content-type")).toBe("application/pdf");
     const buf = Buffer.from(await good.arrayBuffer());
     expect(buf.subarray(0, 5).toString()).toBe("%PDF-");
+  });
+
+  it("GET /api/demo/file — 비원가 역할 403 / cost_admin 200 PDF (B4)", async () => {
+    const { GET } = await import("../app/api/demo/file/route");
+    const s = await startDemoOrder(db, storage, { autoApprove: true });
+    const d = await (
+      await orderGET(req(`/api/demo/order?id=${s.orderId}`, { role: "cost_admin" }))
+    ).json();
+    const pdf = d.detail.files.find((f: { kind: string }) => f.kind === "order_pdf");
+    const url = `/api/demo/file?key=${encodeURIComponent(pdf.s3Key)}`;
+
+    const denied = await GET(req(url)); // 쿠키 없음 → sales
+    expect(denied.status).toBe(403);
+    expect(await denied.text()).toContain("원가 열람 권한");
+    const denied2 = await GET(req(url, { role: "sales" }));
+    expect(denied2.status).toBe(403);
+
+    const ok = await GET(req(url, { role: "cost_admin" }));
+    expect(ok.status).toBe(200);
+    const buf = Buffer.from(await ok.arrayBuffer());
+    expect(buf.subarray(0, 5).toString()).toBe("%PDF-");
+  });
+
+  it("POST /api/demo/judgment — 비대상·수량0 확정은 거부 (B2)", async () => {
+    const j = await (
+      await judgmentGET(req("/api/demo/judgment", { role: "cost_admin" }))
+    ).json();
+    const nonTarget = j.rows.find(
+      (r: { isTarget: boolean; finalQty: number }) =>
+        !r.isTarget && r.finalQty === 0,
+    );
+    if (!nonTarget) return; // 전부 대상이면 스킵 (데이터 조건부)
+    const res = await judgmentPOST(
+      req("/api/demo/judgment", {
+        method: "POST",
+        body: JSON.stringify({
+          itemId: nonTarget.itemId,
+          adjustmentQty: 0,
+          confirm: true,
+        }),
+      }),
+    );
+    expect(res.status).toBe(400);
+    const b = await res.json();
+    expect(b.ok).toBe(false);
+    expect(b.errors.join()).toContain("확정할 수 없습니다");
   });
 });

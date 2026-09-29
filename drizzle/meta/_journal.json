@@ -134,6 +134,20 @@
       "when": 1790571330465,
       "tag": "0018_role-switch-audit",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1790641472452,
+      "tag": "0019_elite_callisto",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1790641493551,
+      "tag": "0020_harsh_ghost_rider",
+      "breakpoints": true
     }
   ]
 }

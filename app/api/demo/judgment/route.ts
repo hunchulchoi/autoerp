@@ -5,7 +5,7 @@ import {
   previewAdjustment,
 } from "@/lib/demo-query";
 import { ensureDemoSeed } from "@/lib/demo-seed";
-import { clientIp, demoStorage, rateLimited } from "../_shared";
+import { clientIp, demoStorage, rateLimited, rateLimitRemaining } from "../_shared";
 import { maskedJson } from "../_role";
 
 export const dynamic = "force-dynamic";
@@ -30,9 +30,13 @@ export async function GET(req: Request) {
  * 수량 오류는 errors로 반환하고 발주를 만들지 않는다.
  */
 export async function POST(req: Request) {
-  if (rateLimited(clientIp(req), 60)) {
+  if (rateLimited(clientIp(req), "judgment", 60)) {
     return Response.json(
-      { ok: false, error: "시간당 조치 한도를 초과했습니다." },
+      {
+        ok: false,
+        error: "시간당 조치 한도를 초과했습니다.",
+        limit: rateLimitRemaining(clientIp(req), "judgment", 60),
+      },
       { status: 429 },
     );
   }
@@ -59,13 +63,18 @@ export async function POST(req: Request) {
     const result = await confirmJudgedItem(db, demoStorage(), {
       itemId: body.itemId,
       adjustmentQty: adj,
-      publicBaseUrl: new URL(req.url).origin,
+      publicBaseUrl: process.env.APP_BASE_URL ?? new URL(req.url).origin,
     });
-    return maskedJson(req, {
-      ok: result.errors.length === 0,
-      errors: result.errors,
-      result,
-    });
+    return maskedJson(
+      req,
+      {
+        ok: result.errors.length === 0,
+        errors: result.errors,
+        result,
+      },
+      // 확정 거부는 400 — 채번·전표가 일어나지 않았음을 상태 코드로도 명시
+      result.errors.length ? { status: 400 } : undefined,
+    );
   } catch (e) {
     return Response.json(
       { ok: false, error: e instanceof Error ? e.message : String(e) },

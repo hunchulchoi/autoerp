@@ -25,7 +25,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { schema, type Db } from "../db";
-import { recordAudit, recordOrphanAudit } from "./audit";
+
 import { summarize } from "./external-call";
 import { DEFAULT_CLAIM_LEASE_MS } from "./factory-mail";
 
@@ -339,33 +339,37 @@ export async function dispatchOpsAlerts(
         `[${a.severity === "critical" ? "CRITICAL" : "WARN"}] (${a.kind}) ${a.message}`,
     );
     await sink(`[autoerp 운영 알림] ${fresh.length}건\n${lines.join("\n")}`);
-    for (const a of fresh) {
-      const detail = {
-        fingerprint: fingerprint(a),
-        kind: a.kind,
-        ...a.detail,
-      };
-      // 발주와 연결되는 알림은 건별 타임라인에, 집계 알림은 시스템 감사로.
-      // 수집~기록 사이에 건이 삭제됐으면 고아 감사로 기록해 dedupe를 유지한다.
-      if (a.orderId) {
-        const [exists] = await tx
-          .select({ id: schema.purchaseOrders.id })
-          .from(schema.purchaseOrders)
-          .where(eq(schema.purchaseOrders.id, a.orderId))
-          .limit(1);
-        if (exists) {
-          await recordAudit(tx, {
-            orderId: a.orderId,
-            action: "ops.alert",
-            detail,
-          });
-        } else {
-          await recordOrphanAudit(tx, { action: "ops.alert", detail });
-        }
-      } else {
-        await recordOrphanAudit(tx, { action: "ops.alert", detail });
-      }
-    }
+
+    // 건별 존재 여부는 한 번에 조회 — 수집~기록 사이 삭제된 건은 고아 감사로
+    // 기록해 dedupe를 유지한다. 알림당 왕복 2회 → 전체 2회로 배치한다.
+    const orderIds = [
+      ...new Set(
+        fresh.map((a) => a.orderId).filter((x): x is string => x != null),
+      ),
+    ];
+    const existing = new Set(
+      orderIds.length
+        ? (
+            await tx
+              .select({ id: schema.purchaseOrders.id })
+              .from(schema.purchaseOrders)
+              .where(inArray(schema.purchaseOrders.id, orderIds))
+          ).map((r) => r.id)
+        : [],
+    );
+    await tx.insert(schema.auditLogs).values(
+      fresh.map((a) => ({
+        orderId:
+          a.orderId && existing.has(a.orderId) ? a.orderId : null,
+        actorId: null,
+        action: "ops.alert" as const,
+        detail: {
+          fingerprint: fingerprint(a),
+          kind: a.kind,
+          ...a.detail,
+        },
+      })),
+    );
     return { dispatched: fresh.length };
   });
 }

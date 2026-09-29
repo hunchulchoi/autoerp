@@ -1,25 +1,38 @@
 import { createDb } from "@/db";
 import {
+  ApprovalStateError,
   decideApproval,
   redraftDemoOrder,
   resumeDemoOrder,
+  submitApproval,
 } from "@/lib/demo-sim";
-import { clientIp, demoStorage, rateLimited } from "../_shared";
-import { maskedJson } from "../_role";
+import { clientIp, demoStorage, rateLimited, rateLimitRemaining } from "../_shared";
+import { getDemoRole, maskedJson } from "../_role";
+import type { ApprovalDocType } from "@/db/schema";
 
 export const dynamic = "force-dynamic";
 
+/** 결재 조치 가능 역할 — 일반(열람 전용) 역할은 차단 */
+const ACTION_ROLES = new Set(["cost_admin", "order_manager"]);
+const DOC_TYPES = new Set<ApprovalDocType>(["order", "pi_seal", "advance"]);
+
 /**
- * 데모 발주 조치 — approve/reject(결재 조작), resume(실패·중단 재실행),
- * redraft(반려 건 재기안). 대상은 데모 공장 건만 (lib 단에서 거부).
+ * 데모 발주 조치 — submit(상신), approve/reject(결재), resume(실패·중단
+ * 재실행), redraft(반려 건 재기안). 대상은 데모 공장 건만이며, 일반 역할은
+ * 읽기 전용이라 조치를 거부한다. 반려·미상신 문서의 승인은 409.
  */
 export async function POST(req: Request) {
-  if (rateLimited(clientIp(req), 120)) {
+  if (rateLimited(clientIp(req), "action", 120)) {
     return Response.json(
-      { ok: false, error: "시간당 조치 한도를 초과했습니다." },
+      {
+        ok: false,
+        error: "시간당 조치 한도를 초과했습니다.",
+        limit: rateLimitRemaining(clientIp(req), "action", 120),
+      },
       { status: 429 },
     );
   }
+  const role = getDemoRole(req);
   let body: {
     orderId?: string;
     action?: string;
@@ -38,25 +51,37 @@ export async function POST(req: Request) {
       { status: 400 },
     );
   }
-  const base = new URL(req.url).origin;
+  if (!ACTION_ROLES.has(role)) {
+    return Response.json(
+      {
+        ok: false,
+        error:
+          "일반(열람 전용) 역할은 조치할 수 없습니다 — 운영자·구매 담당으로 전환하세요",
+      },
+      { status: 403 },
+    );
+  }
+  const base = process.env.APP_BASE_URL ?? new URL(req.url).origin;
   try {
     const db = createDb();
     const storage = demoStorage();
-    if (action === "approve" || action === "reject") {
-      if (docType !== "order" && docType !== "pi_seal" && docType !== "advance") {
+    if (action === "submit" || action === "approve" || action === "reject") {
+      if (!DOC_TYPES.has(docType as ApprovalDocType)) {
         return Response.json(
           { ok: false, error: "docType은 order|pi_seal|advance" },
           { status: 400 },
         );
       }
-      const result = await decideApproval(
-        db,
-        storage,
-        orderId,
-        docType,
-        action,
-        { reason, publicBaseUrl: base },
-      );
+      const dt = docType as ApprovalDocType;
+      const result =
+        action === "submit"
+          ? await submitApproval(db, storage, orderId, dt, {
+              publicBaseUrl: base,
+            })
+          : await decideApproval(db, storage, orderId, dt, action, {
+              reason,
+              publicBaseUrl: base,
+            });
       return maskedJson(req, { ok: true, result });
     }
     if (action === "resume") {
@@ -80,6 +105,9 @@ export async function POST(req: Request) {
       { status: 400 },
     );
   } catch (e) {
+    if (e instanceof ApprovalStateError) {
+      return Response.json({ ok: false, error: e.message }, { status: 409 });
+    }
     return Response.json(
       { ok: false, error: e instanceof Error ? e.message : String(e) },
       { status: 500 },

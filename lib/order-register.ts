@@ -51,6 +51,10 @@ export function buildSlipDto(
     throw new Error("발주번호가 없는 건은 전표를 만들 수 없다 — 먼저 확인(CONFIRMED)");
   }
   if (lines.length === 0) throw new Error("발주 라인이 없는 건은 등록할 수 없다");
+  // 수량 0 전표는 ERP에 보내지 않는다 — 0원 전표는 되돌릴 수 없는 오염이다
+  if (lines.reduce((s, l) => s + l.finalQty, 0) <= 0) {
+    throw new Error("전표 총수량이 0입니다 — 등록하지 않습니다");
+  }
   if (lines.length > MAX_SLIP_LINES) {
     throw new Error(
       `전표 라인 한도 ${MAX_SLIP_LINES}건 초과: ${lines.length}건 — 분할 필요`,

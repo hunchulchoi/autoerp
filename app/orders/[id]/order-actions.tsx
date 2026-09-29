@@ -4,19 +4,25 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { docTypeLabel } from "@/app/labels";
 
-/** 발주 상세의 조치 버튼 — 승인/반려/재기안/재실행 */
+/** 발주 상세의 조치 버튼 — 상신/승인/반려/재기안/재실행 */
 export function OrderActions({
   orderId,
   awaitingDoc,
+  attemptStatus,
   rejected,
   failedStep,
   status,
+  canAct,
 }: {
   orderId: string;
   status: string;
   awaitingDoc: string | null;
+  /** 대기 문서의 최신 시도 상태 — drafted면 상신부터, in_progress면 승인/반려 */
+  attemptStatus: string | null;
   rejected: boolean;
   failedStep: string | null;
+  /** 결재 조치 가능 역할 (운영자·구매 담당) */
+  canAct: boolean;
 }) {
   const router = useRouter();
   const [busy, setBusy] = useState(false);
@@ -60,21 +66,33 @@ export function OrderActions({
   return (
     <div className="order-actions">
       {awaitingDoc && (
+        <p>
+          대기 중: <b>{docTypeLabel(awaitingDoc)}</b> — 하이웍스 결재
+          시뮬레이터
+          {attemptStatus === "drafted" && " (기안됨 — 상신하면 결재함으로 전송)"}
+        </p>
+      )}
+      {awaitingDoc && attemptStatus === "drafted" && (
+        <button
+          className="primary"
+          disabled={busy || !canAct}
+          onClick={() => act("submit", awaitingDoc)}
+        >
+          상신 (결재함으로 전송)
+        </button>
+      )}
+      {awaitingDoc && attemptStatus === "in_progress" && (
         <>
-          <p>
-            대기 중: <b>{docTypeLabel(awaitingDoc)}</b> — 하이웍스 결재
-            시뮬레이터
-          </p>
           <button
             className="primary"
-            disabled={busy}
+            disabled={busy || !canAct}
             onClick={() => act("approve", awaitingDoc)}
           >
             승인 (서명 콜백)
           </button>
           <button
             className="danger"
-            disabled={busy}
+            disabled={busy || !canAct}
             onClick={() => act("reject", awaitingDoc)}
           >
             반려
@@ -82,14 +100,19 @@ export function OrderActions({
         </>
       )}
       {rejected && (
-        <button disabled={busy} onClick={() => act("redraft")}>
+        <button disabled={busy || !canAct} onClick={() => act("redraft")}>
           재기안
         </button>
       )}
       {resumable && (
-        <button disabled={busy} onClick={() => act("resume")}>
+        <button disabled={busy || !canAct} onClick={() => act("resume")}>
           재실행 (현 상태에서 재개)
         </button>
+      )}
+      {!canAct && (
+        <p className="muted sm">
+          일반(열람 전용) 역할 — 조치하려면 운영자·구매 담당으로 로그인하세요.
+        </p>
       )}
       {msg && <p className="warn">{msg}</p>}
     </div>

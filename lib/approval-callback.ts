@@ -581,9 +581,23 @@ export async function handleApprovalCallback(
       approvalId,
       event,
     };
+    // 반려 상태 건에 도착한 승인 콜백은 주문을 되살리지 않는다 —
+    // 반려→완료의 다중 홉 경로가 전이표에 있어도(재기안 복귀용) 이 이벤트로
+    // 건너면 안 된다. 다시 진행하려면 재기안(새 시도) 후 승인돼야 한다.
+    const REJECTED_BY_DOC: Record<ApprovalDocType, OrderStatus> = {
+      order: "APPROVAL_REJECTED",
+      pi_seal: "SEAL_REJECTED",
+      advance: "ADVANCE_REJECTED",
+    };
+    const rejectedRevival =
+      event === "complete" && curOrder.status === REJECTED_BY_DOC[docType];
     if (!isLatest) {
       // 비-최신 시도 — 시도 상태만 반영하고 주문은 새 기안 대기를 유지한다
       detail.skipped = "stale_attempt";
+    } else if (rejectedRevival) {
+      detail.skipped = "order_rejected";
+      detail.from = curOrder.status;
+      detail.to = target;
     } else if (eventStale) {
       // 늦게 도착한 과거 이벤트 — 시도가 이미 더 뒤의 상태(예: canceled
       // 처리 후 늦은 progress)라 주문을 되돌리면 안 된다. 같은 순위의

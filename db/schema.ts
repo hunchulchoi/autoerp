@@ -84,6 +84,8 @@ export const items = pgTable("items", {
   coefficient: numeric("coefficient", { mode: "number" }).notNull().default(1),
   minOrderQty: integer("min_order_qty").notNull().default(1),
   orderUnit: integer("order_unit").notNull().default(1),
+  /** 입고 창고 — ERP 전표 warehouseCode의 근거 */
+  warehouseId: uuid("warehouse_id").references(() => warehouses.id),
   unitCost: numeric("unit_cost", { mode: "number" }).notNull().default(0),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -395,6 +397,10 @@ export const externalCalls = pgTable(
     attempt: integer("attempt").notNull().default(1),
     externalId: text("external_id"),
     result: text("result", { enum: EXTERNAL_CALL_RESULTS }),
+    /** 실제 HTTP 상태 코드 (Mock 포함) */
+    statusCode: integer("status_code"),
+    /** 호출 소요 시간 ms — 어댑터가 실측해 기록 */
+    durationMs: integer("duration_ms"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

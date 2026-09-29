@@ -16,6 +16,7 @@ import {
   type DemoStep,
 } from "./demo-sim";
 import type { FileStorage } from "./order-pdf";
+import { fileMeta } from "./demo-files";
 import type { OrderStatus } from "./order-state";
 
 type DbLike = Pick<Db, "select" | "update" | "insert" | "transaction">;
@@ -47,6 +48,9 @@ export interface JudgmentRow {
     status: string;
     message: string;
     responseNote: string | null;
+    requestedByName: string | null;
+    createdAt: Date;
+    respondedAt: Date | null;
   } | null;
 }
 
@@ -59,11 +63,23 @@ export async function judgmentGrid(db: DbLike): Promise<JudgmentRow[]> {
     .where(sql`${schema.items.sku} ~ '^DEMO-[0-9]{2}$'`)
     .orderBy(schema.items.sku);
   const promos = await db
-    .select()
+    .select({ promo: schema.promotionRequests, requester: schema.users })
     .from(schema.promotionRequests)
+    .leftJoin(
+      schema.users,
+      eq(schema.promotionRequests.requestedBy, schema.users.id),
+    )
     .orderBy(desc(schema.promotionRequests.createdAt));
-  const promoByItem = new Map<string, (typeof promos)[number]>();
-  for (const p of promos) if (!promoByItem.has(p.itemId)) promoByItem.set(p.itemId, p);
+  const promoByItem = new Map<
+    string,
+    (typeof promos)[number]["promo"] & { requesterName: string | null }
+  >();
+  for (const { promo, requester } of promos)
+    if (!promoByItem.has(promo.itemId))
+      promoByItem.set(promo.itemId, {
+        ...promo,
+        requesterName: requester?.name ?? null,
+      });
 
   const out: JudgmentRow[] = [];
   for (const { item, factory } of rows) {
@@ -101,6 +117,9 @@ export async function judgmentGrid(db: DbLike): Promise<JudgmentRow[]> {
             status: promo.status,
             message: promo.message,
             responseNote: promo.responseNote,
+            requestedByName: promo.requesterName,
+            createdAt: promo.createdAt,
+            respondedAt: promo.respondedAt,
           }
         : null,
     });
@@ -200,6 +219,27 @@ export interface OrderDetail {
   files: (typeof schema.orderFiles.$inferSelect)[];
   promotions: (typeof schema.promotionRequests.$inferSelect)[];
   verification: { verified: boolean; mismatches: string[] } | null;
+  /** ERP 연동 — 등록/재조회 호출 본문과 재조회 필드 대조표 */
+  erp: {
+    register: {
+      request: unknown;
+      response: unknown;
+      calledAt: Date;
+      statusCode: number | null;
+      durationMs: number | null;
+      idempotencyKey: string | null;
+    } | null;
+    verify: {
+      request: unknown;
+      response: unknown;
+      calledAt: Date;
+      statusCode: number | null;
+      durationMs: number | null;
+    } | null;
+    fields:
+      | { field: string; request: string; stored: string; result: string }[]
+      | null;
+  };
 }
 
 export async function orderDetail(
@@ -301,6 +341,17 @@ export async function orderDetail(
       }
     : null;
 
+  // ERP 연동 섹션 — 등록/재조회 호출 본문과 필드별 대조표
+  const registerCall = externalCalls.filter((c) => c.operation === "erp.registerSlip").at(-1) ?? null;
+  const verifyCall = externalCalls.filter((c) => c.operation === "erp.verifySlip").at(-1) ?? null;
+  const reqDto = order.slipRequest as Record<string, unknown> | null;
+  const storedData =
+    (verifyCall?.responseSummary as { Data?: Record<string, unknown> } | null)
+      ?.Data ?? null;
+  const erpFields = reqDto
+    ? compareForDisplay(reqDto, storedData)
+    : null;
+
   return {
     order,
     lines: lines.map((l) => ({ ...l.line, sku: l.sku, itemName: l.itemName })),
@@ -324,7 +375,90 @@ export async function orderDetail(
     files,
     promotions,
     verification,
+    erp: {
+      register: registerCall
+        ? {
+            request: reqDto ?? registerCall.requestSummary,
+            response: registerCall.responseSummary,
+            calledAt: registerCall.createdAt,
+            statusCode: registerCall.statusCode,
+            durationMs: registerCall.durationMs,
+            idempotencyKey: registerCall.idempotencyKey,
+          }
+        : null,
+      verify: verifyCall
+        ? {
+            request: verifyCall.requestSummary,
+            response: verifyCall.responseSummary,
+            calledAt: verifyCall.createdAt,
+            statusCode: verifyCall.statusCode,
+            durationMs: verifyCall.durationMs,
+          }
+        : null,
+      fields: erpFields,
+    },
   };
+}
+
+/** 재조회 필드 대조표 — 등록 요청 값 vs 재조회 저장본 (누락·불일치·일치) */
+function compareForDisplay(
+  req: Record<string, unknown>,
+  stored: Record<string, unknown> | null,
+): { field: string; request: string; stored: string; result: string }[] {
+  const flat = (v: unknown): string =>
+    v == null ? "—" : typeof v === "object" ? JSON.stringify(v) : String(v);
+  const rows: { field: string; request: string; stored: string; result: string }[] = [];
+  for (const f of [
+    "orderNo",
+    "slipNo",
+    "factoryCode",
+    "orderDate",
+    "deliveryDate",
+    "warehouseCode",
+    "currency",
+    "totalAmount",
+    "idempotencyKey",
+  ]) {
+    const rq = req[f];
+    const st = stored?.[f];
+    rows.push({
+      field: f,
+      request: flat(rq),
+      stored: flat(st),
+      // 요청에 없는데 저장본에만 있는 값(전표번호 등)은 ERP 발급 필드
+      result:
+        rq == null && st != null
+          ? "ERP 발급"
+          : st == null
+            ? "누락"
+            : String(st) === String(rq)
+              ? "일치"
+              : "불일치",
+    });
+  }
+  const reqLines = (
+    Array.isArray(req.lines) ? req.lines : []
+  ) as { sku?: string; qty?: number; unitCost?: number; amount?: number }[];
+  const stLines = (
+    stored && Array.isArray(stored.lines) ? stored.lines : []
+  ) as { sku?: string; qty?: number; unitCost?: number; amount?: number }[];
+  for (const l of reqLines) {
+    const st = stLines.find((x) => x.sku === l.sku);
+    for (const key of ["qty", "unitCost", "amount"] as const) {
+      rows.push({
+        field: `${l.sku}.${key}`,
+        request: flat(l[key]),
+        stored: flat(st?.[key]),
+        result:
+          !st || st[key] == null
+            ? "누락"
+            : String(st[key]) === String(l[key])
+              ? "일치"
+              : "불일치",
+      });
+    }
+  }
+  return rows;
 }
 
 // ── 대기 작업 목록 ──
@@ -337,6 +471,13 @@ export interface PendingItem {
   lastError: string | null;
   awaiting: DemoAwaiting | null;
   createdAt: Date;
+  /** 결재 카드에 표시할 첨부 파일 메타 (이름·크기·해시) */
+  attachments: {
+    fileName: string;
+    sizeKb: number;
+    sha256_12: string;
+    kind: string;
+  }[];
 }
 
 const PENDING_STATUSES: OrderStatus[] = [
@@ -356,8 +497,12 @@ const PENDING_STATUSES: OrderStatus[] = [
   "ADVANCE_REJECTED",
 ];
 
-/** 결재 대기·실패 재실행 대기 건 — "사람 손이 필요한" 발주만 */
-export async function pendingWork(db: DbLike): Promise<PendingItem[]> {
+/** 결재 대기·실패 재실행 대기 건 — "사람 손이 필요한" 발주만.
+ *  storage를 넘기면 결재 카드용 첨부 메타(크기·해시)도 함께 계산한다 */
+export async function pendingWork(
+  db: DbLike,
+  storage?: FileStorage,
+): Promise<PendingItem[]> {
   // 상태 필터를 먼저 SQL에서 적용 — 최근 완료 건에 대기 건이 밀리지 않게
   const rows = await db
     .select()
@@ -398,7 +543,27 @@ export async function pendingWork(db: DbLike): Promise<PendingItem[]> {
           approvalId: att.approvalId,
           popupUrl: att.popupUrl,
           attemptNo: att.attemptNo,
+          attemptStatus: att.status,
         };
+      }
+    }
+    // 첨부 메타 — 결재 카드에 파일명·크기·해시를 표시한다 (저장소 있을 때만)
+    const attachments: PendingItem["attachments"] = [];
+    if (storage) {
+      const files = await db
+        .select()
+        .from(schema.orderFiles)
+        .where(eq(schema.orderFiles.orderId, o.id));
+      for (const f of files) {
+        const meta = await fileMeta(storage, f);
+        if (meta) {
+          attachments.push({
+            fileName: meta.fileName,
+            sizeKb: meta.sizeKb,
+            sha256_12: meta.sha256_12,
+            kind: f.kind,
+          });
+        }
       }
     }
     out.push({
@@ -409,6 +574,7 @@ export async function pendingWork(db: DbLike): Promise<PendingItem[]> {
       lastError: o.lastError,
       awaiting,
       createdAt: o.createdAt,
+      attachments,
     });
   }
   return out;

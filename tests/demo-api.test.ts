@@ -85,6 +85,7 @@ describe.skipIf(!hasDb)("데모 API 라우트 (실DB)", () => {
     const { GET } = await import("../app/api/demo/file/route");
     const req = new Request(
       `http://test/api/demo/file?key=${encodeURIComponent(file.s3Key)}`,
+      { headers: { cookie: "demo_role=cost_admin" } },
     );
     const res = await GET(req);
     expect(res.status).toBe(200);
@@ -96,11 +97,13 @@ describe.skipIf(!hasDb)("데모 API 라우트 (실DB)", () => {
 
   it("GET /api/demo/file이 잘못된 키를 거부한다", async () => {
     const { GET } = await import("../app/api/demo/file/route");
-    const bad1 = new Request("http://test/api/demo/file");
+    const admin = (u: string) =>
+      new Request(u, { headers: { cookie: "demo_role=cost_admin" } });
+    const bad1 = admin("http://test/api/demo/file");
     expect((await GET(bad1)).status).toBe(400);
-    const bad2 = new Request("http://test/api/demo/file?key=../etc/passwd");
+    const bad2 = admin("http://test/api/demo/file?key=../etc/passwd");
     expect([400, 404]).toContain((await GET(bad2)).status);
-    const bad3 = new Request(
+    const bad3 = admin(
       "http://test/api/demo/file?key=orders/nonexistent/x.pdf",
     );
     expect((await GET(bad3)).status).toBe(404);
@@ -136,7 +139,9 @@ describe.skipIf(!hasDb)("데모 API 라우트 (실DB)", () => {
 
     const { GET } = await import("../app/api/demo/file/route");
     const res = await GET(
-      new Request(`http://test/api/demo/file?key=${encodeURIComponent(s3Key)}`),
+      new Request(`http://test/api/demo/file?key=${encodeURIComponent(s3Key)}`, {
+        headers: { cookie: "demo_role=cost_admin" },
+      }),
     );
     expect(res.status).toBe(404);
   });

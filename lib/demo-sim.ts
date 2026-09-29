@@ -43,9 +43,9 @@ export interface DemoStep {
 
 type DbLike = Pick<Db, "select" | "update" | "insert" | "transaction">;
 
-const SECRET = "demo-state-secret";
+const SECRET = process.env.DEMO_CALLBACK_SECRET || "demo-state-secret";
 /** 메일 다운로드 링크 서명 키 — /files/[id] route가 같은 키로 검증한다 */
-const LINK_SECRET = process.env.DEMO_LINK_SECRET ?? "demo-state-secret";
+const LINK_SECRET = process.env.DEMO_LINK_SECRET || "demo-state-secret";
 const PI_INBOX = "pi@autoerp.demo";
 const DEMO_MANAGER_EMAIL = "demo-manager@demo.local";
 
@@ -70,14 +70,28 @@ const consumeFlag = (orderId: string, flag: DemoScenario) => {
   return true;
 };
 
+/** Mock 저장소 초기화 — 데모 리셋 시 호출 (DB 건은 유지, Mock 문서·전표 비움) */
+export function resetDemoMocks(): void {
+  docStatus.clear();
+  slipStore.clear();
+  slipByIdem.clear();
+  failFlags.clear();
+}
+
+/** Mock 결재 문서 상태 조회 — /mock/hiworks/approval 페이지용 */
+export function mockDocStatus(approvalId: string): string | undefined {
+  return docStatus.get(approvalId);
+};
+
 const jsonRes = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
     status,
     headers: { "content-type": "application/json" },
   });
 
-/** 하이웍스 Mock — 문서 상태는 docStatus 맵, 메일 실패는 failFlags로 주입 */
-function mockHiworks(db: DbLike, orderId: string) {
+/** 하이웍스 Mock — 문서 상태는 docStatus 맵, 메일 실패는 failFlags로 주입.
+ *  기안 URL은 문서별 앱 내부 Mock 결재 페이지를 가리킨다(실제로 열림). */
+function mockHiworks(db: DbLike, orderId: string, publicBaseUrl: string) {
   return new HiworksAdapter(
     {
       baseUrl: "http://mock.test/hiworks",
@@ -104,11 +118,12 @@ function mockHiworks(db: DbLike, orderId: string) {
         }
         if (init?.method === "POST" && path.endsWith("/approval/documents")) {
           const id = `AID-DEMO-${randomUUID().slice(0, 8)}`;
-          docStatus.set(id, "progress");
+          // 새 문서는 기안(drafted) 상태 — 상신(상신자 버튼)을 거쳐야 결재 진행
+          docStatus.set(id, "drafted");
           return jsonRes({
             approval_key: `KEY-${id}`,
             approval_id: id,
-            login_url: "http://mock.test/popup",
+            login_url: `${publicBaseUrl}/mock/hiworks/approval/${id}`,
           });
         }
         return jsonRes({ error: "unexpected" }, 404);
@@ -253,6 +268,8 @@ export interface DemoAwaiting {
   approvalId: string;
   popupUrl: string | null;
   attemptNo: number;
+  /** 시도 상태 — drafted면 상신 대기, in_progress면 승인/반려 가능 */
+  attemptStatus: string;
 }
 
 export interface DemoActionResult {
@@ -282,7 +299,29 @@ async function currentAwaiting(
     approvalId: att.approvalId,
     popupUrl: att.popupUrl,
     attemptNo: att.attemptNo,
+    attemptStatus: att.status,
   };
+}
+
+/** 문서 타입별 주문 상태 — 상신 가능 기안 단계 */
+const DRAFTED_OF: Record<ApprovalDocType, OrderStatus> = {
+  order: "APPROVAL_DRAFTED",
+  pi_seal: "SEAL_DRAFTED",
+  advance: "ADVANCE_DRAFTED",
+};
+/** 문서 타입별 주문 상태 — 결재 진행 중(승인/반려 가능) */
+const IN_PROGRESS_OF: Record<ApprovalDocType, OrderStatus> = {
+  order: "APPROVAL_IN_PROGRESS",
+  pi_seal: "SEAL_IN_PROGRESS",
+  advance: "ADVANCE_IN_PROGRESS",
+};
+
+/** 결재 상태 전이 위반 — API는 409로 매핑한다 */
+export class ApprovalStateError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ApprovalStateError";
+  }
 }
 
 const draftOpts = (baseUrl: string): ApprovalDraftOptions => ({
@@ -321,14 +360,14 @@ export async function advanceDemo(
   opts: { publicBaseUrl?: string } = {},
 ): Promise<DemoActionResult> {
   const say = (label: string, detail: string) => steps.push({ label, detail });
-  const publicBaseUrl = opts.publicBaseUrl ?? "https://app.demo";
+  const publicBaseUrl = opts.publicBaseUrl ?? process.env.APP_BASE_URL ?? "https://app.demo";
   const user = await getManager(db);
   await assertDemoOrder(db, orderId);
 
   for (;;) {
     const order = await getOrder(db, orderId);
     const st = order.status as OrderStatus;
-    const hiworks = mockHiworks(db, orderId);
+    const hiworks = mockHiworks(db, orderId, publicBaseUrl);
     const ecount = mockEcount(db, orderId);
 
     if (st === "PENDING_CONFIRM") {
@@ -434,7 +473,7 @@ export async function advanceDemo(
       const cur = await getOrder(db, orderId);
       say(
         "선금 스케줄",
-        `요청일 ${cur.advanceRequestDate} 배정 (일 4건 한도 분산·금액은 상세에서 확인)`,
+        `요청일 ${cur.advanceRequestDate} 배정 — PI 접수일 +30일 이내, 일 4건 한도 분산 (금액은 상세에서 확인)`,
       );
       await draftApproval(db, storage, hiworks, orderId, "advance", draftOpts(publicBaseUrl), user.id);
       say("선금 지급 요청 기안", "→ ADVANCE_DRAFTED (승인 대기)");
@@ -487,8 +526,73 @@ function cbQuery(
 }
 
 /**
- * 결재 조치 — Mock 문서 상태를 바꾸고 상신(progress) 콜백 후
- * 승인(complete)/반려(rejected) 콜백을 실제 검증 경로로 통과시킨다.
+ * 상신 — 기안(drafted) 시도를 결재함에 올린다. progress 콜백이 실제
+ * 검증 경로를 통과하면 주문은 *_IN_PROGRESS로 전이되고, 이후에야
+ * 승인/반려(complete·rejected 콜백)가 가능하다.
+ */
+export async function submitApproval(
+  db: Db,
+  storage: FileStorage,
+  orderId: string,
+  docType: ApprovalDocType,
+  opts: { publicBaseUrl?: string; steps?: DemoStep[] } = {},
+): Promise<DemoActionResult> {
+  const steps = opts.steps ?? [];
+  const say = (l: string, d: string) => steps.push({ label: l, detail: d });
+  const order = await getOrder(db, orderId);
+  if (!order) throw new Error(`order not found: ${orderId}`);
+  await assertDemoOrder(db, orderId);
+  const publicBaseUrl = opts.publicBaseUrl ?? process.env.APP_BASE_URL ?? "https://app.demo";
+
+  const att = await latestAttempt(db, orderId, docType);
+  if (!att?.approvalId) {
+    throw new Error(`결재 시도를 찾을 수 없습니다 (docType=${docType})`);
+  }
+  if (att.status === "in_progress") {
+    say("결재 상신", `${att.approvalId} — 이미 상신됨 (멱등 무시)`);
+  } else {
+    if (att.status !== "drafted") {
+      throw new ApprovalStateError(
+        `${att.status} 상태의 문서는 상신할 수 없습니다 — 재기안 후 다시 상신하세요`,
+      );
+    }
+    if (order.status !== DRAFTED_OF[docType]) {
+      throw new ApprovalStateError(
+        `현재 발주 상태(${order.status})에서는 상신할 수 없습니다`,
+      );
+    }
+    const hiworks = mockHiworks(db, orderId, publicBaseUrl);
+    docStatus.set(att.approvalId, "progress");
+    const cb = await handleApprovalCallback(
+      db,
+      hiworks,
+      cbQuery(orderId, att, "progress", false),
+      { stateSecret: SECRET },
+    );
+    if (!cb.accepted) {
+      say("콜백 거부", `상신 콜백이 검증을 통과하지 못함 (${cb.reason})`);
+    } else {
+      say(
+        "결재 상신",
+        `${att.approvalId} — 시도 #${att.attemptNo}, 진행 콜백 수렴 → ${IN_PROGRESS_OF[docType]}`,
+      );
+    }
+  }
+  const cur = await getOrder(db, orderId);
+  return {
+    orderId,
+    orderNo: cur.orderNo,
+    status: cur.status,
+    slipNo: cur.slipNo,
+    steps,
+    awaiting: await currentAwaiting(db, orderId, cur.status as OrderStatus),
+  };
+}
+
+/**
+ * 결재 조치 — 상신된(in_progress) 문서에 승인(complete)/반려(rejected)
+ * 콜백을 실제 검증 경로로 통과시킨다. 시도 상태를 먼저 검증해
+ * 반려 문서의 승인 뒤집기·미상신 문서의 결재는 거부된다(409).
  * 승인 수렴 시 다음 대기 지점까지 자동 진행.
  */
 export async function decideApproval(
@@ -509,28 +613,77 @@ export async function decideApproval(
   const order = await getOrder(db, orderId);
   if (!order) throw new Error(`order not found: ${orderId}`);
   await assertDemoOrder(db, orderId);
+  const publicBaseUrl = opts.publicBaseUrl ?? process.env.APP_BASE_URL ?? "https://app.demo";
 
   const att = await latestAttempt(db, orderId, docType);
   if (!att?.approvalId) {
     throw new Error(`결재 시도를 찾을 수 없습니다 (docType=${docType})`);
   }
 
-  const hiworks = mockHiworks(db, orderId);
+  // ── 서버 측 결재 상태 전이 검증 (B1) ──
+  // 반려·종결된 시도는 되돌리지 않고, 상신 전 문서는 결재할 수 없다.
+  if (att.status === "rejected") {
+    await recordAudit(db, {
+      orderId,
+      actorId: null,
+      action: "callback.rejected",
+      detail: {
+        reason: "approval_transition_denied",
+        docType,
+        requested: decision,
+        attemptStatus: att.status,
+        approvalId: att.approvalId,
+      },
+    });
+    throw new ApprovalStateError(
+      "반려된 결재는 승인할 수 없습니다. 재기안 후 다시 결재하세요.",
+    );
+  }
+  if (att.status === "approved") {
+    // 이미 승인된 문서에 승인 재요청 — 멱등 no-op (현 상태 반환)
+    say("결재 승인", `${att.approvalId} — 이미 승인된 문서입니다 (멱등 무시)`);
+    return {
+      orderId,
+      orderNo: order.orderNo,
+      status: order.status,
+      slipNo: order.slipNo,
+      steps,
+      awaiting: await currentAwaiting(db, orderId, order.status as OrderStatus),
+    };
+  }
+  if (att.status === "drafted") {
+    await recordAudit(db, {
+      orderId,
+      actorId: null,
+      action: "callback.rejected",
+      detail: {
+        reason: "approval_transition_denied",
+        docType,
+        requested: decision,
+        attemptStatus: att.status,
+        approvalId: att.approvalId,
+      },
+    });
+    throw new ApprovalStateError(
+      "아직 상신되지 않은 문서입니다. 먼저 상신하세요.",
+    );
+  }
+  if (att.status !== "in_progress") {
+    throw new ApprovalStateError(
+      `종결된 결재 문서입니다 (시도 상태: ${att.status})`,
+    );
+  }
+  if (order.status !== IN_PROGRESS_OF[docType]) {
+    throw new ApprovalStateError(
+      `현재 발주 상태(${order.status})에서는 이 문서를 결재할 수 없습니다`,
+    );
+  }
+
+  const hiworks = mockHiworks(db, orderId, publicBaseUrl);
   // hmac_fail 시나리오는 첫 승인 시도를 위변조로 만든다 (일회성)
   const tamper = opts.tamper ?? consumeFlag(orderId, "hmac_fail");
 
-  // 상신 콜백 — 결재함에서 문서가 진행 상태가 됐음을 먼저 통지
-  const prog = await handleApprovalCallback(
-    db,
-    hiworks,
-    cbQuery(orderId, att, "progress", tamper),
-    { stateSecret: SECRET },
-  );
-  if (!prog.accepted) {
-    say("콜백 거부", `상신 콜백이 검증을 통과하지 못함 (${prog.reason})`);
-  }
-
-  // Mock 문서 상태 전환 후 결례 콜백
+  // Mock 문서 상태 전환 후 결례 콜백 — 상신(progress)은 상신 단계에서 완료
   const docEvent = decision === "approve" ? "complete" : "rejected";
   docStatus.set(att.approvalId, decision === "approve" ? "complete" : "rejected");
   const cb = await handleApprovalCallback(
@@ -559,9 +712,15 @@ export async function decideApproval(
   }
 
   if (decision === "approve") {
-    say("결재 승인", `${att.approvalId} — HMAC·state 검증 통과, 콜백 수렴`);
+    say(
+      "결재 승인",
+      `${att.approvalId} — 시도 #${att.attemptNo}, HMAC·state 검증 통과, 콜백 수렴`,
+    );
   } else {
-    say("결재 반려", `${att.approvalId} — 사유: ${opts.reason ?? "없음"}`);
+    say(
+      "결재 반려",
+      `${att.approvalId} — 시도 #${att.attemptNo}, 사유: ${opts.reason ?? "없음"}`,
+    );
   }
 
   return advanceDemo(db, storage, orderId, steps, opts);
@@ -582,13 +741,14 @@ export async function redraftDemoOrder(
   if (!docType || !(order.status as string).endsWith("_REJECTED")) {
     throw new Error(`반려 상태가 아닙니다: ${order.status}`);
   }
+  const publicBaseUrl = opts.publicBaseUrl ?? process.env.APP_BASE_URL ?? "https://app.demo";
   await draftApproval(
     db,
     storage,
-    mockHiworks(db, orderId),
+    mockHiworks(db, orderId, publicBaseUrl),
     orderId,
     docType,
-    draftOpts(opts.publicBaseUrl ?? "https://app.demo"),
+    draftOpts(publicBaseUrl),
     (await getManager(db)).id,
   );
   steps.push({ label: "재기안", detail: `${docType} 문서 재기안 → 결재 대기` });
@@ -706,6 +866,29 @@ export async function createDemoOrder(
   if (!picked || !j) throw new Error("판정할 품목을 찾지 못했습니다");
   if (j.errors.length) return { orderId: "", errors: j.errors };
 
+  // 수요 근거 — 수동 가산분 또는 살아있는 프로모션 요청(requested/accepted).
+  // 비대상 품목은 근거 없이 확정될 수 없고, 최종 수량 0도 채번되지 않는다(B2).
+  const [promo] = await db
+    .select()
+    .from(schema.promotionRequests)
+    .where(
+      and(
+        eq(schema.promotionRequests.itemId, picked.item.id),
+        sql`${schema.promotionRequests.status} in ('requested','accepted')`,
+      ),
+    )
+    .orderBy(desc(schema.promotionRequests.createdAt))
+    .limit(1);
+  const adjBasis = (opts.adjustmentQty ?? 0) > 0 || (promo?.qty ?? 0) > 0;
+  if (j.finalQty <= 0 || (!j.isTarget && !adjBasis)) {
+    return {
+      orderId: "",
+      errors: [
+        "발주 대상이 아니거나 최종 수량이 0이라 확정할 수 없습니다.",
+      ],
+    };
+  }
+
   const [order] = await db
     .insert(schema.purchaseOrders)
     .values({
@@ -716,9 +899,10 @@ export async function createDemoOrder(
       currency: "KRW",
       totalAmount: j.lineAmount,
       deliveryDate: kstToday(20),
+      warehouseId: picked.item.warehouseId ?? null,
     })
     .returning();
-  await db.insert(schema.orderLines).values({
+  const [line] = await db.insert(schema.orderLines).values({
     orderId: order.id,
     itemId: picked.item.id,
     availableQty: avail,
@@ -730,7 +914,14 @@ export async function createDemoOrder(
     finalQty: j.finalQty,
     unitCost: picked.item.unitCost,
     lineAmount: j.lineAmount,
-  });
+  }).returning();
+  // 프로모션 근거가 있으면 건에 연결 — 상세 화면에서 가산 근거로 표시
+  if (promo) {
+    await db
+      .update(schema.promotionRequests)
+      .set({ orderId: order.id, orderLineId: line.id })
+      .where(eq(schema.promotionRequests.id, promo.id));
+  }
   await recordAudit(db, {
     orderId: order.id,
     actorId: user.id,
@@ -824,14 +1015,16 @@ export async function startDemoOrder(
   let result = await advanceDemo(db, storage, order.id, steps, opts);
   if (opts.autoApprove) {
     while (result.awaiting) {
-      result = await decideApproval(
-        db,
-        storage,
-        order.id,
-        result.awaiting.docType,
-        "approve",
-        { ...opts, steps },
-      );
+      // 상신 → 승인 — 각 단계가 로그에 별도로 남는다
+      const docType = result.awaiting.docType;
+      result = await submitApproval(db, storage, order.id, docType, {
+        publicBaseUrl: opts.publicBaseUrl,
+        steps,
+      });
+      result = await decideApproval(db, storage, order.id, docType, "approve", {
+        ...opts,
+        steps,
+      });
     }
     result.steps = steps;
   }

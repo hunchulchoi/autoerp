@@ -1,6 +1,6 @@
 import { createDb } from "@/db";
 import { startDemoOrder, type DemoScenario } from "@/lib/demo-sim";
-import { clientIp, demoStorage, rateLimited } from "../_shared";
+import { clientIp, demoStorage, rateLimited, rateLimitRemaining } from "../_shared";
 import { maskedJson } from "../_role";
 
 export const dynamic = "force-dynamic";
@@ -22,9 +22,13 @@ const SCENARIOS: DemoScenario[] = [
  */
 export async function POST(req: Request) {
   const ip = clientIp(req);
-  if (rateLimited(ip, 30)) {
+  if (rateLimited(ip, "run", 30)) {
     return Response.json(
-      { ok: false, error: "시간당 데모 실행 한도를 초과했습니다." },
+      {
+        ok: false,
+        error: "시간당 데모 실행 한도를 초과했습니다.",
+        limit: rateLimitRemaining(ip, "run", 30),
+      },
       { status: 429 },
     );
   }
@@ -57,7 +61,7 @@ export async function POST(req: Request) {
       autoApprove: body.autoApprove === true,
       itemId: body.itemId,
       adjustmentQty: body.adjustmentQty,
-      publicBaseUrl: new URL(req.url).origin,
+      publicBaseUrl: process.env.APP_BASE_URL ?? new URL(req.url).origin,
     });
     return maskedJson(req, { ok: true, result });
   } catch (e) {

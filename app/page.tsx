@@ -11,6 +11,7 @@ import {
 } from "@/lib/demo-query";
 import { ensureDemoSeed } from "@/lib/demo-seed";
 import { DEMO_ROLE_COOKIE } from "./api/demo/_role";
+import { demoStorage } from "./api/demo/_shared";
 import {
   CallsTable,
   DemoRunner,
@@ -45,8 +46,9 @@ export default async function Page() {
 
   const db = createDb();
   await ensureDemoSeed(db);
+  const canAct = role === "cost_admin" || role === "order_manager";
   const [pending, grid, master, recon, orders, calls] = await Promise.all([
-    pendingWork(db),
+    pendingWork(db, demoStorage()),
     judgmentGrid(db),
     masterData(db),
     reconcileView(db),
@@ -90,8 +92,8 @@ export default async function Page() {
       </header>
 
       <DemoRunner />
-      <PendingPanel pending={pending} />
-      <JudgmentTable rows={masked(grid)} canViewCost={costOk} />
+      <PendingPanel pending={pending} canAct={canAct} />
+      <JudgmentTable rows={masked(grid)} canViewCost={costOk} canAct={canAct} />
       <ReconcileTable data={recon} />
       <MasterTables {...masked(master)} canViewCost={costOk} />
       <HistoryTable orders={masked(orders)} canViewCost={costOk} />

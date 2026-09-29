@@ -82,6 +82,65 @@ export const AUDIT_LABEL: Record<string, string> = {
   "role.switch": "역할 전환",
 };
 
+/** 결재 시도 상태 (approval_attempts.status) */
+export const ATTEMPT_STATUS_LABEL: Record<string, string> = {
+  drafted: "기안됨",
+  in_progress: "상신·결재 중",
+  approved: "승인",
+  rejected: "반려",
+  canceled: "취소",
+  deleted: "삭제",
+};
+
+/** 결재 콜백 이벤트 (approval_callback_events.event) */
+export const CALLBACK_EVENT_LABEL: Record<string, string> = {
+  progress: "진행 통지",
+  complete: "승인 완료",
+  rejected: "반려",
+  canceled: "취소",
+  deleted: "삭제",
+};
+
+/** 프로모션 협의 상태 */
+export const PROMO_STATUS_LABEL: Record<string, string> = {
+  requested: "요청됨",
+  accepted: "수락",
+  rejected: "거절",
+};
+
+/** 외부 시스템 */
+export const PROVIDER_LABEL: Record<string, string> = {
+  ecount: "이카운트",
+  hiworks: "하이웍스",
+};
+
+/** 외부 호출 작업 */
+export const OPERATION_LABEL: Record<string, string> = {
+  "erp.registerSlip": "전표 등록",
+  "erp.verifySlip": "전표 재조회",
+  "approval.draft.order": "발주 품의 기안",
+  "approval.draft.pi_seal": "PI 날인 기안",
+  "approval.draft.advance": "선금 기안",
+  "mail.send": "공장 메일 발송",
+};
+
+/** 외부 호출 결과 → 표시용 HTTP 코드/라벨 */
+export const CALL_RESULT_LABEL: Record<string, string> = {
+  success: "성공 (200)",
+  timeout: "시간 초과",
+  http_4xx: "실패 (HTTP 4xx)",
+  http_5xx: "서버 오류 (HTTP 5xx)",
+  auth_error: "인증 실패 (401)",
+  field_mismatch: "필드 불일치",
+};
+
+export const attemptStatusLabel = (s: string) => ATTEMPT_STATUS_LABEL[s] ?? s;
+export const callbackEventLabel = (s: string) => CALLBACK_EVENT_LABEL[s] ?? s;
+export const promoStatusLabel = (s: string) => PROMO_STATUS_LABEL[s] ?? s;
+export const providerLabel = (s: string) => PROVIDER_LABEL[s] ?? s;
+export const operationLabel = (s: string) => OPERATION_LABEL[s] ?? s;
+export const callResultLabel = (s: string) => CALL_RESULT_LABEL[s] ?? s;
+
 export const SCENARIOS: { value: string; label: string; hint: string }[] = [
   { value: "normal", label: "정상", hint: "표준 흐름 — 결재 대기에서 멈춤" },
   {

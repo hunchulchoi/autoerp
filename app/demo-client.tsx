@@ -5,9 +5,16 @@ import { useState, useTransition } from "react";
 import Link from "next/link";
 import {
   SCENARIOS,
+  callResultLabel,
   docTypeLabel,
+  fileKindLabel,
+  operationLabel,
+  promoStatusLabel,
+  providerLabel,
   statusLabel,
+  attemptStatusLabel,
 } from "./labels";
+import { kst } from "./time";
 
 type Json = Record<string, unknown> | null;
 
@@ -28,11 +35,23 @@ const fmt = (n: number | null | undefined) =>
 export function RoleSwitcher({ role }: { role: string }) {
   const router = useRouter();
   const [pending, start] = useTransition();
+  const [resetMsg, setResetMsg] = useState<string | null>(null);
   const set = (r: string) =>
     start(async () => {
       await post("/api/demo/role", { role: r });
       router.refresh();
     });
+  const reset = async () => {
+    if (!window.confirm("미종결 데모 발주를 전부 취소하고 기발주 누적을 초기화합니다. 진행할까요?")) return;
+    setResetMsg(null);
+    const r = await post("/api/demo/reset", {});
+    setResetMsg(
+      r.ok
+        ? `초기화 완료 — ${r.result.canceled}건 취소됨`
+        : `초기화 실패: ${r.error}`,
+    );
+    router.refresh();
+  };
   return (
     <div className="role-switch">
       <span className="role-hint">
@@ -66,6 +85,12 @@ export function RoleSwitcher({ role }: { role: string }) {
       >
         일반 로그인
       </button>
+      {role === "cost_admin" && (
+        <button className="chip chip-danger" disabled={pending} onClick={reset}>
+          데모 데이터 초기화
+        </button>
+      )}
+      {resetMsg && <span className="sm muted"> {resetMsg}</span>}
     </div>
   );
 }
@@ -106,7 +131,12 @@ export function DemoRunner() {
         setResult(body.result);
         router.refresh();
       } else {
-        setError(body.error ?? "실행 실패");
+        setError(
+          body.error +
+            (body.limit?.resetAt
+              ? ` (잔여 ${body.limit.remaining}회 · ${kst(body.limit.resetAt)}에 초기화)`
+              : ""),
+        );
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "네트워크 오류");
@@ -208,10 +238,23 @@ export interface PendingItem {
     approvalId: string;
     popupUrl: string | null;
     attemptNo: number;
+    attemptStatus: string;
   } | null;
+  attachments: {
+    fileName: string;
+    sizeKb: number;
+    sha256_12: string;
+    kind: string;
+  }[];
 }
 
-export function PendingPanel({ pending }: { pending: PendingItem[] }) {
+export function PendingPanel({
+  pending,
+  canAct,
+}: {
+  pending: PendingItem[];
+  canAct: boolean;
+}) {
   const router = useRouter();
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -269,25 +312,47 @@ export function PendingPanel({ pending }: { pending: PendingItem[] }) {
             {p.awaiting && (
               <p className="muted sm">
                 {docTypeLabel(p.awaiting.docType)} · 시도 #{p.awaiting.attemptNo} ·{" "}
+                {attemptStatusLabel(p.awaiting.attemptStatus)} ·{" "}
                 문서 {p.awaiting.approvalId}
                 {p.awaiting.popupUrl && (
-                  <> · <a href={p.awaiting.popupUrl} target="_blank" rel="noreferrer">기안 팝업(Mock)</a></>
+                  <> · <a href={p.awaiting.popupUrl} target="_blank" rel="noreferrer">결재 문서 열기(Mock)</a></>
                 )}
               </p>
             )}
+            {p.attachments.length > 0 && (
+              <p className="muted sm">
+                첨부:{" "}
+                {p.attachments.map((a) => (
+                  <span key={a.fileName}>
+                    {fileKindLabel(a.kind)} {a.fileName} ({a.sizeKb}KB, sha256:{a.sha256_12}){" "}
+                  </span>
+                ))}
+              </p>
+            )}
             {p.lastError && <p className="err sm">{p.lastError}</p>}
+            {!canAct && (
+              <p className="muted sm">일반(열람 전용) 역할 — 조치하려면 운영자·구매 담당으로 로그인하세요.</p>
+            )}
             <div className="pending-actions">
-              {p.awaiting && (
+              {p.awaiting?.attemptStatus === "drafted" && (
+                <button
+                  disabled={busy != null || !canAct}
+                  onClick={() => act(p.orderId, "submit", p.awaiting!.docType)}
+                >
+                  상신 (결재함으로 전송)
+                </button>
+              )}
+              {p.awaiting?.attemptStatus === "in_progress" && (
                 <>
                   <button
-                    disabled={busy != null}
+                    disabled={busy != null || !canAct}
                     onClick={() => act(p.orderId, "approve", p.awaiting!.docType)}
                   >
                     승인
                   </button>
                   <button
                     className="danger"
-                    disabled={busy != null}
+                    disabled={busy != null || !canAct}
                     onClick={() => act(p.orderId, "reject", p.awaiting!.docType)}
                   >
                     반려
@@ -296,7 +361,7 @@ export function PendingPanel({ pending }: { pending: PendingItem[] }) {
               )}
               {p.status.endsWith("_REJECTED") && (
                 <button
-                  disabled={busy != null}
+                  disabled={busy != null || !canAct}
                   onClick={() => act(p.orderId, "redraft")}
                 >
                   재기안
@@ -307,7 +372,7 @@ export function PendingPanel({ pending }: { pending: PendingItem[] }) {
                   p.status,
                 )) && (
                 <button
-                  disabled={busy != null}
+                  disabled={busy != null || !canAct}
                   onClick={() => act(p.orderId, "resume")}
                 >
                   재실행 (현 상태에서 재개)
@@ -341,19 +406,25 @@ export interface JudgmentRow {
   finalQty: number;
   lineAmount: number | null;
   promotion: {
+    id: string;
     qty: number;
     status: string;
     message: string;
     responseNote: string | null;
+    requestedByName: string | null;
+    createdAt: string | Date;
+    respondedAt: string | Date | null;
   } | null;
 }
 
 export function JudgmentTable({
   rows,
   canViewCost,
+  canAct,
 }: {
   rows: JudgmentRow[];
   canViewCost: boolean;
+  canAct: boolean;
 }) {
   const router = useRouter();
   const [adj, setAdj] = useState<Record<string, string>>({});
@@ -375,6 +446,27 @@ export function JudgmentTable({
     });
     setErrs((e) => ({ ...e, [itemId]: (r.errors ?? []).join(" / ") }));
     if (r.finalQty) setPreviewed((p) => ({ ...p, [itemId]: r.finalQty }));
+  };
+
+  const respondPromo = async (id: string, action: "accept" | "reject") => {
+    const note =
+      action === "reject"
+        ? (window.prompt("거절 사유 (선택)", "") ?? undefined)
+        : undefined;
+    const r = await post("/api/demo/promotion", { id, action, note });
+    if (!r.ok) window.alert(`응답 실패: ${r.error}`);
+    router.refresh();
+  };
+
+  /** 확인 버튼 활성 조건 — 대상이거나, 가산 근거(입력 가산분·살아있는 프로모션)가 있어야 한다 */
+  const confirmable = (r: JudgmentRow) => {
+    const adjQty = Number(adj[r.itemId] ?? 0);
+    const promoBasis =
+      r.promotion && r.promotion.status !== "rejected" && r.promotion.qty > 0;
+    const shown =
+      previewed[r.itemId] ?? (adjQty > 0 ? r.finalQty + adjQty : r.finalQty);
+    if (shown === 0) return false;
+    return r.isTarget || adjQty > 0 || !!promoBasis;
   };
 
   const confirm = async (itemId: string) => {
@@ -458,9 +550,43 @@ export function JudgmentTable({
                     <div className="err sm">{errs[r.itemId]}</div>
                   )}
                   {r.promotion && (
-                    <div className="muted sm">
-                      프로모션 +{r.promotion.qty} ({r.promotion.status})
-                    </div>
+                    <details className="promo">
+                      <summary className="sm">
+                        프로모션 +{fmt(r.promotion.qty)}{" "}
+                        <span className={`badge ${r.promotion.status === "accepted" ? "badge-on" : r.promotion.status === "rejected" ? "badge-err" : "badge-warn"}`}>
+                          {promoStatusLabel(r.promotion.status)}
+                        </span>
+                      </summary>
+                      <div className="sm">
+                        <div>요청: {r.promotion.message}</div>
+                        <div className="muted">
+                          {r.promotion.requestedByName ?? "영업 담당"} ·{" "}
+                          {kst(r.promotion.createdAt)}
+                        </div>
+                        {r.promotion.respondedAt ? (
+                          <div className="muted">
+                            응답 {kst(r.promotion.respondedAt)}
+                            {r.promotion.responseNote && ` — ${r.promotion.responseNote}`}
+                          </div>
+                        ) : null}
+                        {r.promotion.status === "requested" && canAct && (
+                          <div className="pending-actions">
+                            <button
+                              className="sm-btn"
+                              onClick={() => respondPromo(r.promotion!.id, "accept")}
+                            >
+                              수락
+                            </button>
+                            <button
+                              className="sm-btn danger"
+                              onClick={() => respondPromo(r.promotion!.id, "reject")}
+                            >
+                              거절
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </details>
                   )}
                 </td>
                 <td className="num">
@@ -484,7 +610,12 @@ export function JudgmentTable({
                     <span className="badge badge-on">{done[r.itemId]}</span>
                   ) : (
                     <button
-                      disabled={busy === r.itemId || !!errs[r.itemId]}
+                      disabled={busy === r.itemId || !!errs[r.itemId] || !confirmable(r)}
+                      title={
+                        confirmable(r)
+                          ? undefined
+                          : "발주 대상이 아니거나 최종 수량이 0 — 가산분 또는 프로모션 근거가 필요합니다"
+                      }
                       onClick={() => confirm(r.itemId)}
                     >
                       담당자 확인
@@ -528,9 +659,9 @@ export function ReconcileTable({
     <div className="card" id="reconcile">
       <h2>④ 재고 역산 ↔ 판매 엑셀 대사</h2>
       <p className="muted">
-        7일 재고 스냅샷({data.window.from}~{data.window.to})에서 판매량을
-        역산하고, 업로드된 판매 엑셀({data.fileName ?? "없음"})과 대조합니다.
-        |차이율| &gt; 10%이면 표시합니다.
+        일별 재고 스냅샷({data.window.from}~{data.window.to}, 7일치 일별 수집)에서
+        판매량을 역산하고 월 환산(×30/관측일)한 뒤, 업로드된 판매
+        엑셀({data.fileName ?? "없음"})과 대조합니다. |차이율| &gt; 10%이면 표시합니다.
       </p>
       <div className="table-scroll">
         <table className="grid">
@@ -692,7 +823,7 @@ export function HistoryTable({
                 <th>발주번호</th><th>상태</th><th>전표</th>
                 {canViewCost && <th>총액</th>}
                 {canViewCost && <th>선금</th>}
-                <th>감사 로그</th><th>파일</th><th>시각</th>
+                <th>감사 로그</th><th>파일</th><th>시각 (KST)</th>
               </tr>
             </thead>
             <tbody>
@@ -710,10 +841,10 @@ export function HistoryTable({
                   {canViewCost && <td className="num">{fmt(o.totalAmount)}</td>}
                   {canViewCost && <td className="num">{fmt(o.advanceAmount)}</td>}
                   <td className="num">{o.auditCount}건</td>
-                  <td className="sm">{o.fileKinds.join(", ") || "—"}</td>
                   <td className="sm">
-                    {new Date(o.createdAt).toLocaleString("ko-KR")}
+                    {o.fileKinds.map(fileKindLabel).join(", ") || "—"}
                   </td>
+                  <td className="sm">{kst(o.createdAt)}</td>
                 </tr>
               ))}
             </tbody>
@@ -733,6 +864,8 @@ export interface CallRow {
   result: string | null;
   attempt: number;
   externalId: string | null;
+  statusCode: number | null;
+  durationMs: number | null;
   createdAt: Date | string;
 }
 
@@ -747,23 +880,30 @@ export function CallsTable({ calls }: { calls: CallRow[] }) {
         <table className="grid">
           <thead>
             <tr>
-              <th>시각</th><th>시스템</th><th>작업</th><th>시도</th>
-              <th>결과</th><th>외부 ID</th>
+              <th>시각 (KST)</th><th>시스템</th><th>작업</th><th>시도</th>
+              <th>결과</th><th>HTTP</th><th>소요</th><th>외부 ID</th>
             </tr>
           </thead>
           <tbody>
             {calls.map((c) => (
               <tr key={c.id}>
-                <td className="sm">{new Date(c.createdAt).toLocaleString("ko-KR")}</td>
-                <td className="mono">{c.provider}</td>
-                <td className="mono sm">{c.operation}</td>
+                <td className="sm">{kst(c.createdAt)}</td>
+                <td>{providerLabel(c.provider)}</td>
+                <td className="sm">
+                  {operationLabel(c.operation)}{" "}
+                  <code className="code-sm">{c.operation}</code>
+                </td>
                 <td className="num">{c.attempt}</td>
                 <td>
                   <span className={`badge ${c.result === "success" ? "badge-on" : c.result ? "badge-err" : ""}`}>
-                    {c.result ?? "—"}
+                    {callResultLabel(c.result ?? "") || "—"}
                   </span>
                 </td>
-                <td className="mono sm">{c.externalId ?? "—"}</td>
+                <td className="num sm">{c.statusCode ?? "—"}</td>
+                <td className="num sm">
+                  {c.durationMs != null ? `${c.durationMs}ms` : "—"}
+                </td>
+                <td className="mono sm wrap-any">{c.externalId ?? "—"}</td>
               </tr>
             ))}
           </tbody>

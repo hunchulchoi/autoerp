@@ -23,7 +23,11 @@ export function clientIp(req: Request): string {
   return req.headers.get("x-forwarded-for")?.split(",")[0].trim() ?? "unknown";
 }
 
-export function rateLimited(ip: string, maxPerHour = 60): boolean {
+export function rateLimited(
+  ip: string,
+  scope = "default",
+  maxPerHour = 60,
+): boolean {
   const max = Number(process.env.DEMO_RUN_MAX_PER_HOUR ?? maxPerHour);
   if (!Number.isFinite(max) || max < 1) return false;
   const now = Date.now();
@@ -34,9 +38,28 @@ export function rateLimited(ip: string, maxPerHour = 60): boolean {
       else hits.delete(k);
     }
   }
-  const ts = (hits.get(ip) ?? []).filter((t) => now - t < WINDOW_MS);
+  const ts = (hits.get(`${scope}:${ip}`) ?? []).filter(
+    (t) => now - t < WINDOW_MS,
+  );
   if (ts.length >= max) return true;
   ts.push(now);
-  hits.set(ip, ts);
+  hits.set(`${scope}:${ip}`, ts);
   return false;
+}
+
+/** 잔여 한도·초기화 시각 — 429 응답에 실어 보낸다 */
+export function rateLimitRemaining(
+  ip: string,
+  scope: string,
+  maxPerHour = 60,
+): { remaining: number; resetAt: string } {
+  const now = Date.now();
+  const ts = (hits.get(`${scope}:${ip}`) ?? []).filter(
+    (t) => now - t < WINDOW_MS,
+  );
+  const oldest = ts[0] ?? now;
+  return {
+    remaining: Math.max(0, maxPerHour - ts.length),
+    resetAt: new Date(oldest + WINDOW_MS).toISOString(),
+  };
 }

@@ -1,6 +1,6 @@
 import { schema, type Db } from "../db";
 import type { ExternalCallResult, ExternalProvider } from "../db/schema";
-import { classifyError, withRetry, type RetryOptions } from "./retry";
+import { classifyError, ExternalHttpError, withRetry, type RetryOptions } from "./retry";
 
 export interface ExternalCallMeta<T = unknown> {
   orderId?: string | null;
@@ -36,6 +36,7 @@ export async function runExternalCall<T>(
     result: ExternalCallResult,
     responseSummary?: unknown,
     externalId?: string | null,
+    telemetry?: { statusCode?: number | null; durationMs?: number | null },
   ) =>
     db.insert(schema.externalCalls).values({
       orderId: meta.orderId ?? null,
@@ -50,6 +51,8 @@ export async function runExternalCall<T>(
       attempt: attempt + (meta.attemptOffset ?? 0),
       result,
       externalId: externalId ?? null,
+      statusCode: telemetry?.statusCode ?? null,
+      durationMs: telemetry?.durationMs ?? null,
     });
 
   const safeRecord = async (
@@ -57,27 +60,52 @@ export async function runExternalCall<T>(
     result: ExternalCallResult,
     summary?: unknown,
     externalId?: string | null,
+    telemetry?: { statusCode?: number | null; durationMs?: number | null },
   ) => {
     try {
-      await record(attempt, result, summary, externalId);
+      await record(attempt, result, summary, externalId, telemetry);
     } catch (err) {
       // 이력 기록 실패는 외부 호출 흐름을 깨지 않는다
       console.warn("external_calls 기록 실패", meta.correlationId, err);
     }
   };
 
+  // 호출 시각·소요시간·HTTP 코드를 시도별로 추적 — 호출 이력 화면의 근거
+  const telemetries: { statusCode?: number | null; durationMs?: number | null }[] = [];
+
   let attempt = 0;
   const out = await withRetry(
     async () => {
       attempt += 1;
-      return fn();
+      const t0 = performance.now();
+      try {
+        const out = await fn();
+        telemetries[attempt - 1] = {
+          statusCode: 200, // 어댑터는 실패를 던지므로 반환 = 성공
+          durationMs: Math.round(performance.now() - t0),
+        };
+        return out;
+      } catch (e) {
+        telemetries[attempt - 1] = {
+          statusCode:
+            e instanceof ExternalHttpError ? e.status : null,
+          durationMs: Math.round(performance.now() - t0),
+        };
+        throw e;
+      }
     },
     {
       ...retry,
       onAttemptFailed: async (a, e) => {
-        await safeRecord(a, classifyError(e), {
-          error: String(summarize(String(e))),
-        });
+        await safeRecord(
+          a,
+          classifyError(e),
+          {
+            error: String(summarize(String(e))),
+          },
+          undefined,
+          telemetries[a - 1],
+        );
         await retry.onAttemptFailed?.(a, e);
       },
     },
@@ -88,6 +116,7 @@ export async function runExternalCall<T>(
     "success",
     summarize(out),
     safeExtract(meta, out),
+    telemetries[attempt - 1],
   );
   return out;
 }

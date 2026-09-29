@@ -7,7 +7,7 @@
  *   - 재고 스냅샷 7일치 (역산의 원천), 월 판매 엑셀 임포트 1건
  *   - 프로모션 협의 요청 1건 (가산분 근거 표시용)
  */
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import { requestPromotion } from "./order-judgment";
 
@@ -38,17 +38,17 @@ interface SeedItem {
 const SEED_ITEMS: SeedItem[] = [
   // deficit 품목은 수요≫재고의 큰 마진으로 설계 — 시연 중 누적되는 기발주
   // (결재 대기 상태의 발주량이 판정값을 밀어올림)에도 대상이 유지된다.
-  { deficit: true, sku: "DEMO-01", name: "스니커즈 어퍼", factory: "DEMOF", dailySales: 150, available: 500, coefficient: 1.1, minOrderQty: 100, orderUnit: 50, unitCost: 8500 },
+  { deficit: true, sku: "DEMO-01", name: "스니커즈 어퍼", factory: "DEMOF", dailySales: 420, available: 500, coefficient: 1.1, minOrderQty: 100, orderUnit: 50, unitCost: 8500 },
   { sku: "DEMO-02", name: "캔버스 토트 원단", factory: "DEMOF", dailySales: 10, available: 500, coefficient: 1.0, minOrderQty: 100, orderUnit: 50, unitCost: 3200 },
-  { deficit: true, sku: "DEMO-03", name: "등산화 아웃솔", factory: "DEMOF", dailySales: 120, available: 800, coefficient: 1.2, minOrderQty: 200, orderUnit: 50, unitCost: 5400 },
+  { deficit: true, sku: "DEMO-03", name: "등산화 아웃솔", factory: "DEMOF", dailySales: 380, available: 800, coefficient: 1.2, minOrderQty: 200, orderUnit: 50, unitCost: 5400 },
   { sku: "DEMO-04", name: "지퍼 슬라이더 5호", factory: "DEMOF", dailySales: 5, available: 600, coefficient: 1.1, minOrderQty: 500, orderUnit: 100, unitCost: 800 },
-  { deficit: true, sku: "DEMO-05", name: "방수 안감 원단", factory: "DEMOF", dailySales: 160, available: 600, coefficient: 1.0, minOrderQty: 100, orderUnit: 25, unitCost: 12000 },
+  { deficit: true, sku: "DEMO-05", name: "방수 안감 원단", factory: "DEMOF", dailySales: 430, available: 600, coefficient: 1.0, minOrderQty: 100, orderUnit: 25, unitCost: 12000 },
   { sku: "DEMO-06", name: "메쉬 라이닝", factory: "DEMOF", dailySales: 8, available: 400, coefficient: 1.15, minOrderQty: 50, orderUnit: 25, unitCost: 2100 },
-  { deficit: true, sku: "DEMO-07", name: "슬링백 버클", factory: "DEMOC", dailySales: 140, available: 700, coefficient: 1.2, minOrderQty: 150, orderUnit: 50, unitCost: 4300 },
+  { deficit: true, sku: "DEMO-07", name: "슬링백 버클", factory: "DEMOC", dailySales: 400, available: 700, coefficient: 1.2, minOrderQty: 150, orderUnit: 50, unitCost: 4300 },
   { sku: "DEMO-08", name: "에어 쿠션 미드솔", factory: "DEMOC", dailySales: 12, available: 800, coefficient: 1.0, minOrderQty: 100, orderUnit: 50, unitCost: 6700 },
-  { deficit: true, sku: "DEMO-09", name: "재귀반사 웨빙", factory: "DEMOC", dailySales: 130, available: 550, coefficient: 1.1, minOrderQty: 200, orderUnit: 100, unitCost: 9800 },
+  { deficit: true, sku: "DEMO-09", name: "재귀반사 웨빙", factory: "DEMOC", dailySales: 390, available: 550, coefficient: 1.1, minOrderQty: 200, orderUnit: 100, unitCost: 9800 },
   { sku: "DEMO-10", name: "EVA 인솔", factory: "DEMOC", dailySales: 15, available: 550, coefficient: 1.05, minOrderQty: 100, orderUnit: 50, unitCost: 1500 },
-  { deficit: true, sku: "DEMO-11", name: "니트 칼라 립", factory: "DEMOC", dailySales: 110, available: 450, coefficient: 1.25, minOrderQty: 100, orderUnit: 50, unitCost: 7600 },
+  { deficit: true, sku: "DEMO-11", name: "니트 칼라 립", factory: "DEMOC", dailySales: 370, available: 450, coefficient: 1.25, minOrderQty: 100, orderUnit: 50, unitCost: 7600 },
   { sku: "DEMO-12", name: "TPU 힐카운터", factory: "DEMOC", dailySales: 22, available: 700, coefficient: 1.0, minOrderQty: 150, orderUnit: 50, unitCost: 5600 },
 ];
 
@@ -167,9 +167,15 @@ export async function ensureDemoSeed(db: Db): Promise<DemoSeedResult> {
         minOrderQty: i.minOrderQty,
         orderUnit: i.orderUnit,
         unitCost: i.unitCost,
+        warehouseId: i.factory === "DEMOF" ? whHcm.id : whSzx.id,
       })),
     )
-    .onConflictDoNothing();
+    .onConflictDoUpdate({
+      target: schema.items.sku,
+      set: {
+        warehouseId: sql`excluded.warehouse_id`,
+      },
+    });
   // onConflictDoNothing().returning()은 기존 행을 돌려주지 않으므로 재조회
   const seededItems = await db
     .select()
@@ -238,9 +244,22 @@ export async function ensureDemoSeed(db: Db): Promise<DemoSeedResult> {
       SEED_ITEMS.map((i) => ({
         importId: imp.id,
         itemId: itemBySku.get(i.sku)!,
-        qty: i.dailySales * 30 + (i.sku === "DEMO-05" ? 800 : 0),
+        qty: i.dailySales * 30 + (i.sku === "DEMO-05" ? 1600 : 0),
       })),
     );
+  } else {
+    // 시드 설계값이 바뀌면 기존 엑셀도 교정 — 낡은 수량이 대사를 망가뜨린다
+    for (const i of SEED_ITEMS) {
+      await db
+        .update(schema.salesImportLines)
+        .set({ qty: i.dailySales * 30 + (i.sku === "DEMO-05" ? 1600 : 0) })
+        .where(
+          and(
+            eq(schema.salesImportLines.importId, existingImport.id),
+            eq(schema.salesImportLines.itemId, itemBySku.get(i.sku)!),
+          ),
+        );
+    }
   }
 
   // 가산분 근거 표시용 프로모션 협의 — DEMO-05(대사 차이 품목)에 1건
@@ -283,4 +302,21 @@ export async function ensureDemoSeed(db: Db): Promise<DemoSeedResult> {
     items: SEED_ITEMS.length,
     snapshots: snapValues.length,
   };
+}
+
+/**
+ * 데모 데이터 리셋 (운영자 전용) — 미종결 데모 발주를 전부 CANCELED로
+ * 정리해 기발주 누적을 원점으로 되돌린다. 이력(종결 건 포함)은 지우지
+ * 않는다 — 최근 이력·감사 로그는 그대로 남는다.
+ */
+export async function resetDemoData(db: Db): Promise<{ canceled: number }> {
+  const res = await db.execute(sql`
+    update purchase_orders po set status = 'CANCELED', updated_at = now()
+    from factories f
+    where po.factory_id = f.id and f.code in ('DEMOF','DEMOC')
+      and not (po.status = any ('{CLOSED,CANCELED}'))
+    returning po.id
+  `);
+  await ensureDemoSeed(db); // 스냅샷·기준정보는 설계값으로 복원
+  return { canceled: res.length };
 }
