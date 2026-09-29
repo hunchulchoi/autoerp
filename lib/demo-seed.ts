@@ -61,28 +61,6 @@ export interface DemoSeedResult {
 }
 
 export async function ensureDemoSeed(db: Db): Promise<DemoSeedResult> {
-  // 선금 슬롯 카운터 재계산 — 취소·삭제·테스트 잔재로 먹힌 슬롯이
-  // 배정을 수십 일씩 미루는 오염을, 살아있는 발주 기준으로 되돌린다.
-  // (이 DB는 데모 전용 — 실운영 송금 쿼터가 아니다)
-  await db.execute(sql`
-    delete from advance_request_dates ad
-    where not exists (
-      select 1 from purchase_orders po
-      where po.advance_request_date = ad.request_date
-        and not (po.status = any ('{CLOSED,CANCELED}'))
-    )
-  `);
-  await db.execute(sql`
-    update advance_request_dates ad set used_count = least(sub.c, 4)
-    from (
-      select advance_request_date d, count(*)::int c
-      from purchase_orders
-      where advance_request_date is not null
-        and not (status = any ('{CLOSED,CANCELED}'))
-      group by 1
-    ) sub
-    where ad.request_date = sub.d and ad.used_count <> sub.c
-  `);
   // DEMOF 부재만으로 전체를 건너뛰면 과거 실행 잔재(공장만 있고 품목 없는
   // 상태 등)를 복구할 수 없다 — 기준정보는 항상 upsert하고, 이력성 데이터
   // (스냅샷·판매·프로모션)만 존재 여부를 따로 본다.
@@ -332,6 +310,29 @@ export async function ensureDemoSeed(db: Db): Promise<DemoSeedResult> {
  * 않는다 — 최근 이력·감사 로그는 그대로 남는다.
  */
 export async function resetDemoData(db: Db): Promise<{ canceled: number }> {
+  // 취소될 건의 선금 슬롯을 먼저 반납한다 — 취소된 발주가 일 4건 한도를
+  // 계속 먹으면 배정이 수십 일씩 밀린다(N4). 스위프가 아니라 해당 건의
+  // 일자만 정확히 감소시키므로 카운터 정합(drift 감시)을 깨지 않는다
+  const slots = (await db.execute(sql`
+    select po.advance_request_date::text d, count(*)::int n
+    from purchase_orders po
+    join factories f on po.factory_id = f.id
+    where f.code in ('DEMOF','DEMOC')
+      and po.advance_request_date is not null
+      and not (po.status = any ('{CLOSED,CANCELED}'))
+    group by po.advance_request_date
+  `)) as { d: string; n: number }[];
+  for (const s of slots) {
+    await db.execute(sql`
+      update advance_request_dates
+      set used_count = greatest(0, used_count - ${s.n})
+      where request_date = ${s.d}::date
+    `);
+    await db.execute(sql`
+      delete from advance_request_dates
+      where request_date = ${s.d}::date and used_count <= 0
+    `);
+  }
   const res = await db.execute(sql`
     update purchase_orders po set status = 'CANCELED', updated_at = now()
     from factories f
