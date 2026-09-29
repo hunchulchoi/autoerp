@@ -252,9 +252,13 @@ describe.skipIf(!hasDb)("데모 API — 역할·조치·조회 라우트 (실DB)
     });
     expect(reRej.status).toBe(409);
     expect((await reRej.json()).error).toContain("이미 반려된 문서");
-    // CANCELED 건 재실행 — 409
-    const { resetDemoData } = await import("../lib/demo-seed");
-    await resetDemoData(db);
+    // CANCELED 건 재실행 — 409. 전체 리셋은 병렬 테스트의 진행 건을
+    // 취소하므로 이 건만 취소한다
+    const { eq: eqOp } = await import("drizzle-orm");
+    await db
+      .update(schema.purchaseOrders)
+      .set({ status: "CANCELED" })
+      .where(eqOp(schema.purchaseOrders.id, s.orderId));
     const resume = await post({ orderId: s.orderId, action: "resume" });
     expect(resume.status).toBe(409);
     expect((await resume.json()).error).toContain("취소된 발주");
