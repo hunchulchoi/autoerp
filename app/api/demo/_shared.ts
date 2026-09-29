@@ -23,12 +23,20 @@ export function clientIp(req: Request): string {
   return req.headers.get("x-forwarded-for")?.split(",")[0].trim() ?? "unknown";
 }
 
+/** 스코프별 한도 — DEMO_RUN_MAX_PER_HOUR은 run 라우트에만 적용된다 */
+function resolveMax(scope: string, maxPerHour: number): number {
+  const env =
+    scope === "run" ? process.env.DEMO_RUN_MAX_PER_HOUR : undefined;
+  const n = Number(env ?? maxPerHour);
+  return Number.isFinite(n) && n >= 1 ? n : maxPerHour;
+}
+
 export function rateLimited(
   ip: string,
   scope = "default",
   maxPerHour = 60,
 ): boolean {
-  const max = Number(process.env.DEMO_RUN_MAX_PER_HOUR ?? maxPerHour);
+  const max = resolveMax(scope, maxPerHour);
   if (!Number.isFinite(max) || max < 1) return false;
   const now = Date.now();
   if (hits.size > 10_000) {
@@ -58,8 +66,9 @@ export function rateLimitRemaining(
     (t) => now - t < WINDOW_MS,
   );
   const oldest = ts[0] ?? now;
+  const max = resolveMax(scope, maxPerHour);
   return {
-    remaining: Math.max(0, maxPerHour - ts.length),
+    remaining: Math.max(0, max - ts.length),
     resetAt: new Date(oldest + WINDOW_MS).toISOString(),
   };
 }

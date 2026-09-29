@@ -29,7 +29,7 @@ export async function GET(req: Request) {
     try {
       await recordOrphanAudit(db, {
         actorId: null,
-        action: "callback.rejected",
+        action: "file.download_denied",
         detail: {
           reason: "file_download_denied",
           role,

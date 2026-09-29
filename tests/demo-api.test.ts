@@ -12,7 +12,11 @@ import { hasDb } from "./env";
 const post = (ip = "127.0.0.1", body?: unknown) =>
   new Request("http://test/api/demo/run", {
     method: "POST",
-    headers: { "x-forwarded-for": ip, "content-type": "application/json" },
+    headers: {
+      "x-forwarded-for": ip,
+      "content-type": "application/json",
+      cookie: "demo_role=cost_admin",
+    },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
 

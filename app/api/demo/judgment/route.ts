@@ -6,7 +6,7 @@ import {
 } from "@/lib/demo-query";
 import { ensureDemoSeed } from "@/lib/demo-seed";
 import { clientIp, demoStorage, rateLimited, rateLimitRemaining } from "../_shared";
-import { maskedJson } from "../_role";
+import { getDemoRole, maskedJson } from "../_role";
 
 export const dynamic = "force-dynamic";
 
@@ -59,6 +59,16 @@ export async function POST(req: Request) {
         finalQty: preview.finalQty,
         errors: preview.errors,
       });
+    }
+    if (!new Set(["cost_admin", "order_manager"]).has(getDemoRole(req))) {
+      return Response.json(
+        {
+          ok: false,
+          error:
+            "일반(열람 전용) 역할은 발주를 확정할 수 없습니다 — 운영자·구매 담당으로 전환하세요",
+        },
+        { status: 403 },
+      );
     }
     const result = await confirmJudgedItem(db, demoStorage(), {
       itemId: body.itemId,

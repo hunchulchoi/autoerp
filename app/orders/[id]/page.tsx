@@ -82,8 +82,13 @@ export default async function OrderPage({
           );
 
   // 첨부 파일 메타 — 크기·SHA-256을 실제 저장소에서 계산
+  // 비원가 역할에는 s3Key가 마스킹되어 null — 메타 계산은 원본을 사용
   const fileMetas = (
-    await Promise.all(d.files.map((f) => fileMeta(demoStorage(), f)))
+    await Promise.all(
+      detail.files
+        .filter((f) => f.s3Key)
+        .map((f) => fileMeta(demoStorage(), f as { id: string; s3Key: string; fileName: string })),
+    )
   ).filter((x) => x != null);
 
   return (
@@ -312,7 +317,7 @@ export default async function OrderPage({
                 <li key={f.id}>
                   {fileKindLabel(f.kind)}: {f.fileName}
                   {meta && ` (${meta.sizeKb}KB, sha256:${meta.sha256_12})`} —{" "}
-                  {costOk ? (
+                  {costOk && f.s3Key ? (
                     <a href={`/api/demo/file?key=${encodeURIComponent(f.s3Key)}`}>
                       다운로드
                     </a>

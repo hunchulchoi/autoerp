@@ -712,14 +712,14 @@ export async function reconcileView(db: DbLike): Promise<ReconcileView> {
 // ── 외부 호출 이력 ──
 
 export async function recentCalls(db: DbLike, orderId?: string) {
+  const DEMO_SCOPE = sql`${schema.externalCalls.orderId} in (select po.id from purchase_orders po join factories f on po.factory_id = f.id where f.code in ('DEMOF','DEMOC'))`;
   const q = db
     .select()
     .from(schema.externalCalls)
     .orderBy(desc(schema.externalCalls.createdAt))
     .limit(50);
+  // orderId를 줘도 데모 공장 스코프는 유지 — 비데모 건 호출 이력은 보이지 않는다
   return orderId
-    ? q.where(eq(schema.externalCalls.orderId, orderId))
-    : q.where(
-        sql`${schema.externalCalls.orderId} in (select po.id from purchase_orders po join factories f on po.factory_id = f.id where f.code in ('DEMOF','DEMOC'))`,
-      );
+    ? q.where(and(eq(schema.externalCalls.orderId, orderId), DEMO_SCOPE))
+    : q.where(DEMO_SCOPE);
 }

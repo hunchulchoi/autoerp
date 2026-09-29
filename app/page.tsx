@@ -91,7 +91,7 @@ export default async function Page() {
         </p>
       </header>
 
-      <DemoRunner />
+      <DemoRunner canAct={canAct} />
       <PendingPanel pending={pending} canAct={canAct} />
       <JudgmentTable rows={masked(grid)} canViewCost={costOk} canAct={canAct} />
       <ReconcileTable data={recon} />

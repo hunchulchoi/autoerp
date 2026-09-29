@@ -162,11 +162,30 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
       .values({ orderId, kind, s3Key, fileName: `${kind}.pdf` });
   }
 
-  /** 실제 기안을 한 번 돌려 연결된 attempt를 만든다 */
-  async function drafted(
-    docType: "order" | "pi_seal" | "advance",
-    remoteStatus = "progress",
-  ) {
+  /** 문서 상태 조회 응답을 mutable로 — 상신 후 결례로 바뀌는 흐름을 표현 */
+  function mutableRemote(remote: { status: string }) {
+    return (call: FetchCall) => {
+      if (call.url.includes("/notify")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (call.init?.method === "GET" || !call.init?.method) {
+        return new Response(
+          JSON.stringify({ approval_id: "AID-1", status: remote.status }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          approval_key: "KEY-X",
+          approval_id: `AID-${randomUUID().slice(0, 6)}`,
+          login_url: "http://mock.test/popup",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+  }
+
+  async function setupOrder(docType: "order" | "pi_seal" | "advance") {
     const setup = {
       order: async () => {
         const o = await makeOrder("PDF_READY");
@@ -189,7 +208,15 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
         return o;
       },
     }[docType];
-    const o = await setup();
+    return setup();
+  }
+
+  /** 실제 기안을 한 번 돌려 연결된 attempt를 만든다 */
+  async function drafted(
+    docType: "order" | "pi_seal" | "advance",
+    remoteStatus = "progress",
+  ) {
+    const o = await setupOrder(docType);
     const hiworks = makeHiworks(remoteHandler(remoteStatus));
     await draftApproval(db, storage, hiworks, o.id, docType, opts, ids.user);
     const attempt = await db
@@ -200,6 +227,34 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
       .limit(1)
       .then((r) => r[0]);
     return { order: o, attempt };
+  }
+
+  /** 기안 + 상신(progress 콜백)까지 진행 — 결례 이벤트 테스트의 시작점.
+   *  반환된 hiworks의 원격 상태는 finalStatus로 바뀌어 있다 */
+  async function submitted(
+    docType: "order" | "pi_seal" | "advance",
+    finalStatus: string,
+  ) {
+    const o = await setupOrder(docType);
+    const remote = { status: "progress" };
+    const calls: FetchCall[] = [];
+    const hiworks = makeHiworks(mutableRemote(remote), calls);
+    await draftApproval(db, storage, hiworks, o.id, docType, opts, ids.user);
+    const attempt = await db
+      .select()
+      .from(schema.approvalAttempts)
+      .where(eq(schema.approvalAttempts.orderId, o.id))
+      .orderBy(desc(schema.approvalAttempts.attemptNo))
+      .limit(1)
+      .then((r) => r[0]);
+    await handleApprovalCallback(
+      db,
+      hiworks,
+      cbQuery(o, attempt, "progress"),
+      { stateSecret: SECRET },
+    );
+    remote.status = finalStatus;
+    return { order: o, attempt, hiworks, calls };
   }
 
   function stateFor(orderId: string, attempt: { id: string; stateNonce: string; stateExpiresAt: Date }) {
@@ -329,7 +384,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
   });
 
   it("complete 콜백: 재조회 대조 후 MAIL_PENDING + 승인 감사 + 알림 발송", async () => {
-    const { order, attempt } = await drafted("order", "complete");
+    const { order, attempt } = await submitted("order", "complete");
     const calls: FetchCall[] = [];
     const hiworks = makeHiworks(remoteHandler("complete"), calls);
 
@@ -350,7 +405,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
   });
 
   it("rejected 콜백: APPROVAL_REJECTED로 전이하고 ERP 전표는 유지한다", async () => {
-    const { order, attempt } = await drafted("order", "rejected");
+    const { order, attempt } = await submitted("order", "rejected");
     const hiworks = makeHiworks(remoteHandler("rejected"));
 
     const res = await handleApprovalCallback(
@@ -367,8 +422,44 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     expect(actions).toContain("approval.rejected");
   });
 
+  it("미상신(drafted) 시도에 결례 이벤트가 직접 도착해도 승인 전이되지 않는다", async () => {
+    // 기안만 된 문서에 complete 콜백 — 상신(progress)을 건너뛰는 우회 차단
+    const { order, attempt } = await drafted("order", "progress");
+    const hiworks = makeHiworks(remoteHandler("complete"));
+    const res = await handleApprovalCallback(
+      db,
+      hiworks,
+      cbQuery(order, attempt, "complete"),
+      { stateSecret: SECRET },
+    );
+    expect(res.accepted).toBe(true); // 수신·검증은 통과 — 스킵으로 처리
+    expect((await getAttempt(attempt.id)).status).toBe("drafted");
+    expect((await getOrder(order.id)).status).toBe("APPROVAL_DRAFTED");
+  });
+
+  it("승인된 시도에 뒤늦은 rejected 콜백 — 시도를 반려로 뒤집지 않는다", async () => {
+    const { order, attempt } = await submitted("order", "complete");
+    await handleApprovalCallback(
+      db,
+      makeHiworks(remoteHandler("complete")),
+      cbQuery(order, attempt, "complete"),
+      { stateSecret: SECRET },
+    );
+    expect((await getAttempt(attempt.id)).status).toBe("approved");
+
+    const res = await handleApprovalCallback(
+      db,
+      makeHiworks(remoteHandler("rejected")),
+      cbQuery(order, attempt, "rejected"),
+      { stateSecret: SECRET },
+    );
+    expect(res.accepted).toBe(true);
+    expect((await getAttempt(attempt.id)).status).toBe("approved");
+    expect((await getOrder(order.id)).status).toBe("MAIL_PENDING");
+  });
+
   it("반려된 시도에 뒤늦은 complete 콜백 — 시도·주문 모두 뒤집히지 않는다 (B1)", async () => {
-    const { order, attempt } = await drafted("order", "rejected");
+    const { order, attempt } = await submitted("order", "rejected");
     await handleApprovalCallback(
       db,
       makeHiworks(remoteHandler("rejected")),
@@ -391,7 +482,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
   });
 
   it("canceled 콜백: 재기안을 위해 APPROVAL_DRAFTED로 되돌린다", async () => {
-    const { order, attempt } = await drafted("order", "canceled");
+    const { order, attempt } = await submitted("order", "canceled");
     const hiworks = makeHiworks(remoteHandler("canceled"));
 
     const res = await handleApprovalCallback(
@@ -483,11 +574,20 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
 
     expect(res.accepted).toBe(false);
     expect((await getOrder(order.id)).status).toBe("APPROVAL_DRAFTED");
-    // 거부된 이벤트 행은 남기지 않아 나중에 진짜 complete가 처리된다
-    const hiworks2 = makeHiworks(remoteHandler("complete"));
+    // 상신을 거친 뒤 진짜 complete가 오면 처리된다 — draft 상태에서
+    // 결례 이벤트를 직접 받는 우회는 스킵된다(B1)
+    const remote = { status: "progress" };
+    const hw = makeHiworks(mutableRemote(remote));
+    await handleApprovalCallback(
+      db,
+      hw,
+      cbQuery(order, attempt, "progress"),
+      { stateSecret: SECRET },
+    );
+    remote.status = "complete";
     const r2 = await handleApprovalCallback(
       db,
-      hiworks2,
+      hw,
       cbQuery(order, attempt, "complete"),
       { stateSecret: SECRET },
     );
@@ -617,7 +717,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
   });
 
   it("progress 없이 complete가 와도 DRAFTED→IN_PROGRESS→MAIL_PENDING으로 수렴한다", async () => {
-    const { order, attempt } = await drafted("order", "complete");
+    const { order, attempt } = await submitted("order", "complete");
     const hiworks = makeHiworks(remoteHandler("complete"));
 
     const res = await handleApprovalCallback(
@@ -632,7 +732,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
   });
 
   it("pi_seal complete → ADVANCE_SCHEDULED, advance complete → CLOSED", async () => {
-    const pi = await drafted("pi_seal", "complete");
+    const pi = await submitted("pi_seal", "complete");
     const hi1 = makeHiworks(remoteHandler("complete"));
     await handleApprovalCallback(
       db,
@@ -642,7 +742,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     );
     expect((await getOrder(pi.order.id)).status).toBe("ADVANCE_SCHEDULED");
 
-    const adv = await drafted("advance", "complete");
+    const adv = await submitted("advance", "complete");
     const hi2 = makeHiworks(remoteHandler("complete"));
     await handleApprovalCallback(
       db,
@@ -655,7 +755,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
 
   it("pi_seal 승인 시 공장 선금비율·선금일로 요청액·요청일을 계산한다", async () => {
     await clearAdvanceDates(10);
-    const pi = await drafted("pi_seal", "complete");
+    const pi = await submitted("pi_seal", "complete");
     const hiworks = makeHiworks(remoteHandler("complete"));
     const res = await handleApprovalCallback(
       db,
@@ -992,7 +1092,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
   });
 
   it("알림 발송이 실패해도 전이·수신 결과는 유지된다", async () => {
-    const { order, attempt } = await drafted("order", "complete");
+    const { order, attempt } = await submitted("order", "complete");
     const handler = (call: FetchCall) => {
       if (call.url.includes("/notify")) {
         return new Response("notify down", { status: 500 });
@@ -1108,7 +1208,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
   });
 
   it("승인 후 원격 문서가 취소되면 재기안을 위해 APPROVAL_DRAFTED로 되돌린다", async () => {
-    const { order, attempt } = await drafted("order", "complete");
+    const { order, attempt } = await submitted("order", "complete");
     await handleApprovalCallback(
       db,
       makeHiworks(remoteHandler("complete")),
@@ -1130,7 +1230,7 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
   });
 
   it("재조회 실패 마커는 이미 진행된 주문 상태를 덮지 않는다", async () => {
-    const { order, attempt } = await drafted("order", "complete");
+    const { order, attempt } = await submitted("order", "complete");
     // 먼저 complete로 MAIL_PENDING까지 진행
     await handleApprovalCallback(
       db,
@@ -1161,7 +1261,17 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
   });
 
   it("비-최신 시도의 결과 이벤트는 알림을 보내지 않는다", async () => {
-    const { order, attempt } = await drafted("order", "complete");
+    // 반려된 시도1 → 재기안으로 시도2 — 옛 시도의 complete는 알림 없이 스킵
+    const { order, attempt, hiworks: hw1 } = await submitted(
+      "order",
+      "rejected",
+    );
+    await handleApprovalCallback(
+      db,
+      hw1,
+      cbQuery(order, attempt, "rejected"),
+      { stateSecret: SECRET },
+    );
     // 두 번째 기안으로 att1을 비-최신으로 만든다
     await db
       .update(schema.approvalAttempts)
@@ -1199,7 +1309,8 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     );
 
     expect(res.accepted).toBe(true);
-    expect((await getAttempt(attempt.id)).status).toBe("approved");
+    // 반려된 구 시도는 complete로 뒤집히지 않고(B1), 주문도 새 기안 대기를 유지
+    expect((await getAttempt(attempt.id)).status).toBe("rejected");
     expect((await getOrder(order.id)).status).toBe("APPROVAL_DRAFTED");
     // 주문이 전이되지 않았으므로 "승인되었습니다" 알림은 나가지 않는다
     expect(calls.some((c) => c.url.includes("/notify"))).toBe(false);

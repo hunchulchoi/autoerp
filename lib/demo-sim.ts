@@ -640,6 +640,11 @@ export async function decideApproval(
     );
   }
   if (att.status === "approved") {
+    if (decision === "reject") {
+      throw new ApprovalStateError(
+        "이미 승인된 문서는 반려할 수 없습니다",
+      );
+    }
     // 이미 승인된 문서에 승인 재요청 — 멱등 no-op (현 상태 반환)
     say("결재 승인", `${att.approvalId} — 이미 승인된 문서입니다 (멱등 무시)`);
     return {
@@ -680,8 +685,10 @@ export async function decideApproval(
   }
 
   const hiworks = mockHiworks(db, orderId, publicBaseUrl);
-  // hmac_fail 시나리오는 첫 승인 시도를 위변조로 만든다 (일회성)
-  const tamper = opts.tamper ?? consumeFlag(orderId, "hmac_fail");
+  // hmac_fail 시나리오는 첫 승인 시도를 위변조로 만든다 — 플래그는
+  // 명시적 tamper=false 호출에서도 소비해 잔여 플래그가 남지 않게 한다
+  const flagHit = consumeFlag(orderId, "hmac_fail");
+  const tamper = opts.tamper ?? flagHit;
 
   // Mock 문서 상태 전환 후 결례 콜백 — 상신(progress)은 상신 단계에서 완료
   const docEvent = decision === "approve" ? "complete" : "rejected";
@@ -714,7 +721,9 @@ export async function decideApproval(
   if (decision === "approve") {
     say(
       "결재 승인",
-      `${att.approvalId} — 시도 #${att.attemptNo}, HMAC·state 검증 통과, 콜백 수렴`,
+      cb.transitioned
+        ? `${att.approvalId} — 시도 #${att.attemptNo}, HMAC·state 검증 통과, 콜백 수렴`
+        : `${att.approvalId} — 콜백 수신됐으나 전이 스킵 (이미 처리됐거나 상태 불일치)`,
     );
   } else {
     say(
@@ -738,8 +747,19 @@ export async function redraftDemoOrder(
   if (!order) throw new Error(`order not found: ${orderId}`);
   await assertDemoOrder(db, orderId);
   const docType = DRAFTED_DOC[order.status as OrderStatus];
-  if (!docType || !(order.status as string).endsWith("_REJECTED")) {
-    throw new Error(`반려 상태가 아닙니다: ${order.status}`);
+  const isRejected = (order.status as string).endsWith("_REJECTED");
+  if (!docType) {
+    throw new Error(`반려·기안 상태가 아닙니다: ${order.status}`);
+  }
+  if (!isRejected) {
+    // 취소·삭제 콜백으로 *_DRAFTED에 되돌아온 건 — 최신 시도가 종결됐을
+    // 때만 새 기안을 허용한다 (진행 중 시도가 있으면 재기안 불가)
+    const att = await latestAttempt(db, orderId, docType);
+    if (att && !["canceled", "deleted", "rejected"].includes(att.status)) {
+      throw new Error(
+        `진행 중인 결재 시도가 있습니다 (시도 상태: ${att.status}) — 상신/결재하세요`,
+      );
+    }
   }
   const publicBaseUrl = opts.publicBaseUrl ?? process.env.APP_BASE_URL ?? "https://app.demo";
   await draftApproval(
@@ -831,6 +851,19 @@ export async function createDemoOrder(
     .where(sql`${schema.items.sku} ~ '^DEMO-[0-9]{2}$'`);
   if (!itemRows.length) throw new Error("데모 품목이 없습니다 — 시드 먼저");
 
+  // 품목별 최신 프로모션 — 수락된 건만 가산 근거가 된다 (요청 단계는
+  // 아직 협의 중이라 발주에 반영하지 않는다). 명시 가산분이 없으면
+  // 수락된 프로모션 수량이 자동 반영된다
+  const promoRows = await db
+    .select()
+    .from(schema.promotionRequests)
+    .where(eq(schema.promotionRequests.status, "accepted"))
+    .orderBy(desc(schema.promotionRequests.createdAt));
+  const promoByItem = new Map<string, (typeof promoRows)[number]>();
+  for (const pr of promoRows) {
+    if (!promoByItem.has(pr.itemId)) promoByItem.set(pr.itemId, pr);
+  }
+
   let picked:
     | {
         item: typeof schema.items.$inferSelect;
@@ -841,15 +874,22 @@ export async function createDemoOrder(
   let avail = 0;
   let openQty = 0;
   let monthlyAvg = 0;
+  let effAdj = 0; // 확정 품목에 실제 반영된 가산분 — 라인·감사에 일관 기록
   for (const row of itemRows) {
     const input = await computeJudgmentInput(db, row.item.id, w);
+    // 가산분은 명시 선택 품목에만 적용 — 자동 선택(run)은 건드리지 않는다.
+    // 명시 가산분이 없으면 살아있는 프로모션 수량이 근거 겸 가산분이 된다
+    const adjFor =
+      opts.itemId === row.item.id
+        ? (opts.adjustmentQty ?? promoByItem.get(row.item.id)?.qty ?? 0)
+        : 0;
     const jj = judge({
       ...input,
       coefficient: row.item.coefficient,
       minOrderQty: row.item.minOrderQty,
       orderUnit: row.item.orderUnit,
       unitCost: row.item.unitCost,
-      adjustmentQty: opts.itemId === row.item.id ? opts.adjustmentQty : 0,
+      adjustmentQty: adjFor,
     });
     const better =
       opts.itemId != null
@@ -861,25 +901,16 @@ export async function createDemoOrder(
       avail = input.availableQty;
       openQty = input.openOrderQty;
       monthlyAvg = input.monthlyAvgSales;
+      effAdj = adjFor;
     }
   }
   if (!picked || !j) throw new Error("판정할 품목을 찾지 못했습니다");
   if (j.errors.length) return { orderId: "", errors: j.errors };
 
-  // 수요 근거 — 수동 가산분 또는 살아있는 프로모션 요청(requested/accepted).
+  // 수요 근거 — 수동 가산분 또는 수락된 프로모션 수량(effAdj에 이미 반영됨).
   // 비대상 품목은 근거 없이 확정될 수 없고, 최종 수량 0도 채번되지 않는다(B2).
-  const [promo] = await db
-    .select()
-    .from(schema.promotionRequests)
-    .where(
-      and(
-        eq(schema.promotionRequests.itemId, picked.item.id),
-        sql`${schema.promotionRequests.status} in ('requested','accepted')`,
-      ),
-    )
-    .orderBy(desc(schema.promotionRequests.createdAt))
-    .limit(1);
-  const adjBasis = (opts.adjustmentQty ?? 0) > 0 || (promo?.qty ?? 0) > 0;
+  const promo = promoByItem.get(picked.item.id);
+  const adjBasis = effAdj > 0;
   if (j.finalQty <= 0 || (!j.isTarget && !adjBasis)) {
     return {
       orderId: "",
@@ -889,67 +920,73 @@ export async function createDemoOrder(
     };
   }
 
-  const [order] = await db
-    .insert(schema.purchaseOrders)
-    .values({
-      factoryId: picked.factory.id,
-      orderDate,
-      idempotencyKey: randomUUID(),
-      status: "PENDING_CONFIRM",
-      currency: "KRW",
-      totalAmount: j.lineAmount,
-      deliveryDate: kstToday(20),
-      warehouseId: picked.item.warehouseId ?? null,
-    })
-    .returning();
-  const [line] = await db.insert(schema.orderLines).values({
-    orderId: order.id,
-    itemId: picked.item.id,
-    availableQty: avail,
-    openOrderQty: openQty,
-    monthlyAvgSales: monthlyAvg,
-    coefficient: picked.item.coefficient,
-    baseQty: j.baseQty,
-    adjustmentQty: opts.adjustmentQty ?? 0,
-    finalQty: j.finalQty,
-    unitCost: picked.item.unitCost,
-    lineAmount: j.lineAmount,
-  }).returning();
-  // 프로모션 근거가 있으면 건에 연결 — 상세 화면에서 가산 근거로 표시
-  if (promo) {
-    await db
-      .update(schema.promotionRequests)
-      .set({ orderId: order.id, orderLineId: line.id })
-      .where(eq(schema.promotionRequests.id, promo.id));
-  }
-  await recordAudit(db, {
-    orderId: order.id,
-    actorId: user.id,
-    action: "order.judged",
-    detail: {
-      sku: picked.item.sku,
+  // 발주·라인·프로모션 연결·감사는 한 트랜잭션 — 중간 실패로
+  // 라인 없는 고아 발주가 남지 않게 한다 (M7)
+  const { order } = await db.transaction(async (tx) => {
+    const [order] = await tx
+      .insert(schema.purchaseOrders)
+      .values({
+        factoryId: picked.factory.id,
+        orderDate,
+        idempotencyKey: randomUUID(),
+        status: "PENDING_CONFIRM",
+        currency: "KRW",
+        totalAmount: j.lineAmount,
+        deliveryDate: kstToday(20),
+        warehouseId: picked.item.warehouseId ?? null,
+      })
+      .returning();
+    const [line] = await tx.insert(schema.orderLines).values({
+      orderId: order.id,
+      itemId: picked.item.id,
       availableQty: avail,
       openOrderQty: openQty,
       monthlyAvgSales: monthlyAvg,
       coefficient: picked.item.coefficient,
-      balance: j.balance,
       baseQty: j.baseQty,
-      adjustmentQty: opts.adjustmentQty ?? 0,
+      adjustmentQty: effAdj,
       finalQty: j.finalQty,
-    },
-  });
-  if ((opts.adjustmentQty ?? 0) !== 0) {
-    await recordAudit(db, {
+      unitCost: picked.item.unitCost,
+      lineAmount: j.lineAmount,
+    }).returning();
+    // 프로모션 근거가 있으면 건에 연결 — 상세 화면에서 가산 근거로 표시
+    if (promo) {
+      await tx
+        .update(schema.promotionRequests)
+        .set({ orderId: order.id, orderLineId: line.id })
+        .where(eq(schema.promotionRequests.id, promo.id));
+    }
+    await recordAudit(tx, {
       orderId: order.id,
       actorId: user.id,
-      action: "line.adjusted",
+      action: "order.judged",
       detail: {
         sku: picked.item.sku,
-        adjustmentQty: opts.adjustmentQty,
+        availableQty: avail,
+        openOrderQty: openQty,
+        monthlyAvgSales: monthlyAvg,
+        coefficient: picked.item.coefficient,
+        balance: j.balance,
+        baseQty: j.baseQty,
+        adjustmentQty: effAdj,
         finalQty: j.finalQty,
       },
     });
-  }
+    if (effAdj !== 0) {
+      await recordAudit(tx, {
+        orderId: order.id,
+        actorId: user.id,
+        action: "line.adjusted",
+        detail: {
+          sku: picked.item.sku,
+          adjustmentQty: effAdj,
+          finalQty: j.finalQty,
+          promoId: promo?.id ?? null,
+        },
+      });
+    }
+    return { order, line };
+  });
   say(
     "발주 판정",
     `${picked.item.sku}: 가용 ${avail} + 기발주 ${openQty} − 월평균 ${monthlyAvg} × ${picked.item.coefficient} = ${j.balance} → ` +
@@ -1014,7 +1051,12 @@ export async function startDemoOrder(
 
   let result = await advanceDemo(db, storage, order.id, steps, opts);
   if (opts.autoApprove) {
+    let guard = 0;
     while (result.awaiting) {
+      if (++guard > 12) {
+        say("자동 승인 중단", "수렴하지 않는 결재 루프 — 수동으로 진행하세요");
+        break;
+      }
       // 상신 → 승인 — 각 단계가 로그에 별도로 남는다
       const docType = result.awaiting.docType;
       result = await submitApproval(db, storage, order.id, docType, {

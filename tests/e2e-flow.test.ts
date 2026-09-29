@@ -290,6 +290,18 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     };
   }
 
+  /** 상신(progress) 콜백 — 결례 이벤트(complete/rejected)는 상신 후에만 수렴한다 */
+  async function submitCb(orderId: string, att: Parameters<typeof cbQuery>[1]) {
+    docStatus.set(att.approvalId!, "progress");
+    const res = await handleApprovalCallback(
+      db,
+      hiworks,
+      cbQuery(orderId, att, "progress"),
+      { stateSecret: SECRET },
+    );
+    expect(res.accepted).toBe(true);
+  }
+
   const auditActions = (orderId: string) =>
     db
       .select({ action: schema.auditLogs.action })
@@ -333,6 +345,7 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     await draftApproval(db, storage, hiworks, o.id, "order", draftOpts, ids.user);
     expect((await getOrder(o.id)).status).toBe("APPROVAL_DRAFTED");
     const att1 = await latestAttempt(o.id, "order");
+    await submitCb(o.id, att1);
     docStatus.set(att1.approvalId!, "complete");
     const cb1 = await handleApprovalCallback(
       db,
@@ -386,6 +399,7 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     );
     expect((await getOrder(o.id)).status).toBe("SEAL_DRAFTED");
     const att2 = await latestAttempt(o.id, "pi_seal");
+    await submitCb(o.id, att2);
     docStatus.set(att2.approvalId!, "complete");
     const cb2 = await handleApprovalCallback(
       db,
@@ -426,6 +440,7 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
     );
     expect((await getOrder(o.id)).status).toBe("ADVANCE_DRAFTED");
     const att3 = await latestAttempt(o.id, "advance");
+    await submitCb(o.id, att3);
     docStatus.set(att3.approvalId!, "complete");
     const cb3 = await handleApprovalCallback(
       db,
@@ -496,7 +511,9 @@ describe.skipIf(!hasDb)("E2E 전체 파이프라인 (실DB)", () => {
       .where(eq(schema.auditLogs.action, "callback.rejected"));
     expect(rejectedAfter.length).toBe(rejectedBefore.length + 1);
 
-    // 정당한 콜백은 이어서 처리된다 — 위변조 시도가 흐름을 깨지 않는다
+    // 정당한 콜백은 이어서 처리된다 — 위변조 시도가 흐름을 깨지 않는다.
+    // 단, 결례는 상신(progress) 경유 후에만 수렴한다
+    await submitCb(o.id, att);
     docStatus.set(att.approvalId!, "complete");
     const ok = await handleApprovalCallback(
       db,

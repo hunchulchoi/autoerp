@@ -39,6 +39,7 @@ services:
       DEMO_STORAGE_DIR: ${DEMO_STORAGE_DIR:-/app/data/demo-out}
       # 메일 다운로드 링크 서명 키 — 미설정 시 데모 기본값(공개 데모 전용)
       DEMO_LINK_SECRET: ${DEMO_LINK_SECRET:-}
+      DEMO_CALLBACK_SECRET: ${DEMO_CALLBACK_SECRET:-demo-state-secret}
     volumes:
       - demo-files:/app/data/demo-out
     init: true

@@ -30,6 +30,7 @@ export const AUDIT_ACTIONS = [
   "advance.scheduled", // 선금 요청일 배정 (일 4건 분산)
   "ops.alert", // 운영 감시 알림 발송 — dedupe fingerprint를 detail에 보존
   "role.switch", // 데모 역할 전환 (운영자/일반 로그인 버튼)
+  "file.download_denied", // 파일 다운로드 거부 — 역할·서명 검증 실패
 ] as const;
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];

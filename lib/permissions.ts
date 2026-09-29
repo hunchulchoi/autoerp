@@ -35,6 +35,10 @@ export const COST_FIELD_NAMES = [
   "line_amount",
   "total_amount",
   "advance_amount",
+  // 원가 정보가 실린 자원 — 비열람 역할에는 식별자 자체를 내리지 않는다
+  "downloadLink", // 메일 발주서 링크 (서명된 PDF 경로)
+  "s3Key", // 파일 저장소 키
+  "contents", // 결재 문서 본문 — 문자열 안에 단가·합계가 포함
 ] as const;
 
 export type CostFieldName = (typeof COST_FIELD_NAMES)[number];

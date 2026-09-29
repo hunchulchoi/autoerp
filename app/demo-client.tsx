@@ -108,7 +108,7 @@ interface RunResult {
   steps: { label: string; detail: string }[];
 }
 
-export function DemoRunner() {
+export function DemoRunner({ canAct }: { canAct: boolean }) {
   const router = useRouter();
   const [running, setRunning] = useState(false);
   const [scenario, setScenario] = useState("normal");
@@ -175,7 +175,16 @@ export function DemoRunner() {
           />
           <span>자동 승인으로 시연 (결과만 보는 원클릭 모드)</span>
         </label>
-        <button className="primary" onClick={run} disabled={running}>
+        <button
+          className="primary"
+          onClick={run}
+          disabled={running || !canAct}
+          title={
+            canAct
+              ? undefined
+              : "일반(열람 전용) 역할은 실행할 수 없습니다 — 운영자·구매 담당으로 로그인하세요"
+          }
+        >
           {running ? "실행 중…" : "새 발주 데모 실행"}
         </button>
       </div>
@@ -461,12 +470,14 @@ export function JudgmentTable({
   /** 확인 버튼 활성 조건 — 대상이거나, 가산 근거(입력 가산분·살아있는 프로모션)가 있어야 한다 */
   const confirmable = (r: JudgmentRow) => {
     const adjQty = Number(adj[r.itemId] ?? 0);
+    // 서버 계약과 동일 — 수락된 프로모션만 근거(요청 단계는 협의 중)
     const promoBasis =
-      r.promotion && r.promotion.status !== "rejected" && r.promotion.qty > 0;
+      r.promotion?.status === "accepted" && r.promotion.qty > 0;
+    const effAdj = adjQty > 0 ? adjQty : promoBasis ? r.promotion!.qty : 0;
     const shown =
-      previewed[r.itemId] ?? (adjQty > 0 ? r.finalQty + adjQty : r.finalQty);
+      previewed[r.itemId] ?? (effAdj > 0 ? r.finalQty + effAdj : r.finalQty);
     if (shown === 0) return false;
-    return r.isTarget || adjQty > 0 || !!promoBasis;
+    return r.isTarget || effAdj > 0;
   };
 
   const confirm = async (itemId: string) => {
@@ -610,11 +621,18 @@ export function JudgmentTable({
                     <span className="badge badge-on">{done[r.itemId]}</span>
                   ) : (
                     <button
-                      disabled={busy === r.itemId || !!errs[r.itemId] || !confirmable(r)}
+                      disabled={
+                        busy === r.itemId ||
+                        !!errs[r.itemId] ||
+                        !confirmable(r) ||
+                        !canAct
+                      }
                       title={
-                        confirmable(r)
-                          ? undefined
-                          : "발주 대상이 아니거나 최종 수량이 0 — 가산분 또는 프로모션 근거가 필요합니다"
+                        !canAct
+                          ? "일반(열람 전용) 역할은 확정할 수 없습니다 — 운영자·구매 담당으로 로그인하세요"
+                          : confirmable(r)
+                            ? undefined
+                            : "발주 대상이 아니거나 최종 수량이 0 — 가산분 또는 프로모션 근거가 필요합니다"
                       }
                       onClick={() => confirm(r.itemId)}
                     >

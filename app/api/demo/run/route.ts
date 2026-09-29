@@ -1,7 +1,7 @@
 import { createDb } from "@/db";
 import { startDemoOrder, type DemoScenario } from "@/lib/demo-sim";
 import { clientIp, demoStorage, rateLimited, rateLimitRemaining } from "../_shared";
-import { maskedJson } from "../_role";
+import { getDemoRole, maskedJson } from "../_role";
 
 export const dynamic = "force-dynamic";
 
@@ -54,6 +54,16 @@ export async function POST(req: Request) {
     : "normal";
 
   active += 1;
+  if (!new Set(["cost_admin", "order_manager"]).has(getDemoRole(req))) {
+    return Response.json(
+      {
+        ok: false,
+        error:
+          "일반(열람 전용) 역할은 실행할 수 없습니다 — 운영자·구매 담당으로 전환하세요",
+      },
+      { status: 403 },
+    );
+  }
   try {
     const db = createDb();
     const result = await startDemoOrder(db, demoStorage(), {

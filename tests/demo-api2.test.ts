@@ -1,6 +1,8 @@
 import { mkdtempSync } from "fs";
+import { randomUUID } from "crypto";
 import { tmpdir } from "os";
 import { join } from "path";
+import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { createDb, schema } from "../db";
 import { createLocalFileStorage } from "../lib/order-pdf";
@@ -104,6 +106,7 @@ describe.skipIf(!hasDb)("데모 API — 역할·조치·조회 라우트 (실DB)
           adjustmentQty: 50,
           confirm: true,
         }),
+        role: "cost_admin",
       }),
     );
     const body = await ok.json();
@@ -276,9 +279,10 @@ describe.skipIf(!hasDb)("데모 API — 역할·조치·조회 라우트 (실DB)
     );
     expect(bad.status).toBe(403);
 
-    const good = await fileGET(req(`${link.pathname}${link.search}`), {
-      params: Promise.resolve(params),
-    });
+    const good = await fileGET(
+      req(`${link.pathname}${link.search}`, { role: "cost_admin" }),
+      { params: Promise.resolve(params) },
+    );
     expect(good.status).toBe(200);
     expect(good.headers.get("content-type")).toBe("application/pdf");
     const buf = Buffer.from(await good.arrayBuffer());
@@ -323,11 +327,72 @@ describe.skipIf(!hasDb)("데모 API — 역할·조치·조회 라우트 (실DB)
           adjustmentQty: 0,
           confirm: true,
         }),
+        role: "cost_admin",
       }),
     );
     expect(res.status).toBe(400);
     const b = await res.json();
     expect(b.ok).toBe(false);
     expect(b.errors.join()).toContain("확정할 수 없습니다");
+  });
+});
+
+describe("데모 API — 프로모션·리셋 라우트 (실DB)", () => {
+  it("POST /api/demo/promotion — 응답·중복응답 409·비권한 403·비데모 404", async () => {
+    const db = createDb(process.env.DATABASE_URL!);
+    const { POST } = await import("../app/api/demo/promotion/route");
+    const post = (b: unknown, role = "cost_admin") =>
+      POST(
+        req("/api/demo/promotion", {
+          method: "POST",
+          body: JSON.stringify(b),
+          role,
+        }),
+      );
+
+    // 테스트 전용 프로모션 요청 — 시드 건의 상태와 무관하게 동작한다
+    const { requestPromotion } = await import("../lib/order-judgment");
+    const { ensureDemoSeed } = await import("../lib/demo-seed");
+    await ensureDemoSeed(db);
+    const [item] = await db
+      .select()
+      .from(schema.items)
+      .where(eq(schema.items.sku, "DEMO-02"));
+    const [user] = await db.select().from(schema.users).limit(1);
+    const promo = await requestPromotion(db, {
+      itemId: item.id,
+      requestedBy: user.id,
+      qty: 50,
+      message: "테스트 협의",
+    });
+    const pid = promo.id;
+
+    // 권한 없음 → 403
+    expect((await post({ id: pid, action: "accept" }, "sales")).status).toBe(403);
+    // 존재하지 않는 id → 404
+    expect(
+      (await post({ id: randomUUID(), action: "accept" })).status,
+    ).toBe(404);
+    // 정상 수락 → 200, 재응답 → 409
+    const ok = await post({ id: pid, action: "accept", note: "승인합니다" });
+    expect(ok.status).toBe(200);
+    const ob = await ok.json();
+    expect(ob.promotion.status).toBe("accepted");
+    expect((await post({ id: pid, action: "reject" })).status).toBe(409);
+  });
+
+  it("POST /api/demo/reset — sales 403, 운영자 200 + 미종결 건 정리", async () => {
+    const { POST } = await import("../app/api/demo/reset/route");
+    expect(
+      (await POST(req("/api/demo/reset", { method: "POST", role: "sales" })))
+        .status,
+    ).toBe(403);
+    const res = await POST(
+      req("/api/demo/reset", { method: "POST", role: "cost_admin" }),
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(typeof body.result.canceled).toBe("number");
   });
 });

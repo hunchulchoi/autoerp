@@ -2,6 +2,8 @@ import { createDb, schema } from "@/db";
 import { eq } from "drizzle-orm";
 import { verifyDownloadLink } from "@/lib/factory-mail";
 import { demoStorage } from "@/app/api/demo/_shared";
+import { getDemoRole } from "@/app/api/demo/_role";
+import { canViewCost } from "@/lib/permissions";
 
 export const dynamic = "force-dynamic";
 
@@ -27,6 +29,13 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const { id } = await params;
+  // 발주서·PI는 원가 문서 — 비원가 역할·무인증은 서명 링크라도 차단
+  if (!canViewCost(getDemoRole(req))) {
+    return htmlError(
+      "원가 열람 권한이 필요합니다",
+      "이 문서에는 단가와 금액이 포함되어 있습니다. 데모 홈에서 운영자(원가 열람) 역할로 전환한 뒤 다시 여세요.",
+    );
+  }
   const url = new URL(req.url);
   const e = url.searchParams.get("e") ?? "";
   const s = url.searchParams.get("s") ?? "";

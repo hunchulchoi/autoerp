@@ -11,7 +11,7 @@
  *   (order-verify.ts)이 공고의 POST→GET 플로우를 연결한다.
  */
 import { randomUUID } from "crypto";
-import { and, asc, count, eq, isNull } from "drizzle-orm";
+import { and, asc, count, eq, isNull, sql, sum } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import { recordAudit } from "./audit";
 import type { EcountAdapter } from "./ecount";
@@ -112,6 +112,14 @@ export async function confirmOrder(
     throw new Error(
       `확인 불가 — 발주 라인이 0건이거나 전표 한도 ${MAX_SLIP_LINES}건 초과: ${c}건`,
     );
+  }
+  // 총수량 0 건도 차단 — 라인은 있어도 수량이 전부 0이면 전표 단계에서 고착된다
+  const [{ qtyTotal }] = await db
+    .select({ qtyTotal: sum(schema.orderLines.finalQty) })
+    .from(schema.orderLines)
+    .where(eq(schema.orderLines.orderId, orderId));
+  if (Number(qtyTotal ?? 0) <= 0) {
+    throw new Error("확인 불가 — 발주 총수량이 0입니다");
   }
 
   return db.transaction(async (tx) => {

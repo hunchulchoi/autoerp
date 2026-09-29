@@ -545,14 +545,27 @@ export async function handleApprovalCallback(
     // 시도 상태는 원격 진실을 반영한다 — 늦게 온 과거 이벤트(순위가 낮은
     // 것)는 되돌리지 않되, 종결 후 다른 종결(승인 후 취소 등)은 원격
     // 상태를 추적하게 같은 순위의 다른 값도 반영한다.
-    // 단, 종결된 시도(반려·취소·삭제)를 승인으로 뒤집는 complete는
-    // 반영하지 않는다 — 반려→승인 역행은 반드시 재기안(새 시도)을 거쳐야 한다
+    // 단, 세 가지 역행은 반영하지 않는다:
+    //  ① 미상신(drafted) 시도에 결례 이벤트(complete/rejected/취소·삭제)가
+    //    도착 — 상신(progress) 경유 없이 승인될 수 없다
+    //  ② 종결 시도(반려·취소·삭제)를 승인으로 뒤집는 complete — 반려→승인은
+    //    반드시 재기안(새 시도)을 거쳐야 한다
+    //  ③ 승인·반려 상호 역행 — 둘은 상호 배타적 종결이라 늦게 온 반대
+    //    이벤트로 덮어쓰지 않는다
     const nextAttemptStatus = EVENT_ATTEMPT_STATUS[event];
     const terminalRevival =
       nextAttemptStatus === "approved" &&
       ["rejected", "canceled", "deleted"].includes(curAttempt.status);
+    const premature =
+      curAttempt.status === "drafted" &&
+      (nextAttemptStatus === "approved" || nextAttemptStatus === "rejected");
+    const mutuallyExclusive =
+      (curAttempt.status === "approved" && nextAttemptStatus === "rejected") ||
+      (curAttempt.status === "rejected" && nextAttemptStatus === "approved");
     const eventStale =
       terminalRevival ||
+      premature ||
+      mutuallyExclusive ||
       ATTEMPT_RANK[nextAttemptStatus] < ATTEMPT_RANK[curAttempt.status];
     const attemptAdvanced =
       !eventStale && curAttempt.status !== nextAttemptStatus;
@@ -710,9 +723,11 @@ export async function handleApprovalCallback(
         detail.skipped = "already_at_target";
       }
     }
+    // 스킵된 이벤트(구 시도·stale·반려 부활 차단)는 "수신" 감사로만 남겨
+    // 'approval.completed' 같은 결과 액션이 실제 전이로 오독되지 않게 한다
     await recordAudit(tx, {
       orderId,
-      action: EVENT_AUDIT[event],
+      action: detail.skipped ? "callback.received" : EVENT_AUDIT[event],
       detail,
     });
     // 이벤트 처리 완료 표시 — 이후 같은 (시도, 이벤트) 재전송만 dedup 성공

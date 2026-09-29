@@ -108,9 +108,16 @@ export async function POST(req: Request) {
     if (e instanceof ApprovalStateError) {
       return Response.json({ ok: false, error: e.message }, { status: 409 });
     }
-    return Response.json(
-      { ok: false, error: e instanceof Error ? e.message : String(e) },
-      { status: 500 },
-    );
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.startsWith("order not found")) {
+      return Response.json(
+        { ok: false, error: "발주 건을 찾을 수 없습니다" },
+        { status: 404 },
+      );
+    }
+    if (msg.includes("데모 발주")) {
+      return Response.json({ ok: false, error: msg }, { status: 403 });
+    }
+    return Response.json({ ok: false, error: msg }, { status: 500 });
   }
 }
