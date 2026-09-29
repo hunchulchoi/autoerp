@@ -66,8 +66,9 @@
 - 반려 후 재기안을 위해 `*_REJECTED → *_DRAFTED` 전이를 추가
   (`lib/order-state.ts` TRANSITIONS + `lib/approval-draft.ts` DOC_DEFS allowedFrom)
 - 기안(drafted)과 상신(in_progress)을 분리 — 기안된 문서는 상신 전까지
-  승인·반려 불가. 반려 상태 건에 도착한 `complete` 콜백은 콜백 계층에서도
-  주문을 되살리지 않음(`skipped: order_rejected`)
+  승인·반려 불가. 콜백 계층의 세 가지 역행 가드: 미상신 결례 이벤트 스킵,
+  종결→승인 부활 차단, 승인↔반려 상호 역행 차단. 반려 건의 `complete`는
+  `skipped: order_rejected`로만 기록
 
 ## 스키마 변경 (마이그레이션 0019~0020)
 
@@ -80,7 +81,7 @@
 
 ## 검증
 
-- `npm test` 502 통과 (demo-sim 21, demo-api2 14 포함 — B1·B2·B4 회귀 테스트)
+- `npm test` 507 통과 (B1·B2·B4·콜백 역행·promotion/reset 라우트 회귀 테스트 포함)
 - `npm run build` 통과
 - 라이브: 실행→기안→상신→승인→날인 기안, 미상신 승인 409, 반려→승인 409,
   일반 역할 조치 403, 파일 역할 게이트, 비대상 확정 400, 대사 DEMO-05만 표시,
