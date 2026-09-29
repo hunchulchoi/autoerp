@@ -48,10 +48,32 @@ export default async function MockApprovalPage({
       </main>
     );
   }
-  const [order] = await db
-    .select()
+  // 데모 공장 건만 — 비데모 발주의 결재 문서는 Mock 페이지에 노출하지 않는다
+  const [orderRow] = await db
+    .select({ order: schema.purchaseOrders, factory: schema.factories })
     .from(schema.purchaseOrders)
+    .innerJoin(
+      schema.factories,
+      eq(schema.purchaseOrders.factoryId, schema.factories.id),
+    )
     .where(eq(schema.purchaseOrders.id, att.orderId));
+  const isDemo =
+    orderRow?.factory.code === "DEMOF" || orderRow?.factory.code === "DEMOC";
+  if (!orderRow || !isDemo) {
+    return (
+      <main>
+        <div className="card">
+          <h1>하이웍스 결재 (Mock)</h1>
+          <p className="err">
+            문서 {aid}는 데모 대상이 아닙니다 — Mock 결재 페이지는 데모
+            발주 문서만 열립니다.
+          </p>
+          <p><Link href="/">← 데모 홈으로</Link></p>
+        </div>
+      </main>
+    );
+  }
+  const order = orderRow.order;
   const lines = await db
     .select()
     .from(schema.orderLines)

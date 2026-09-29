@@ -367,6 +367,29 @@ describe.skipIf(!hasDb)("handleApprovalCallback (실DB)", () => {
     expect(actions).toContain("approval.rejected");
   });
 
+  it("반려된 시도에 뒤늦은 complete 콜백 — 시도·주문 모두 뒤집히지 않는다 (B1)", async () => {
+    const { order, attempt } = await drafted("order", "rejected");
+    await handleApprovalCallback(
+      db,
+      makeHiworks(remoteHandler("rejected")),
+      cbQuery(order, attempt, "rejected"),
+      { stateSecret: SECRET },
+    );
+    expect((await getAttempt(attempt.id)).status).toBe("rejected");
+
+    // 반려 후 도착한 승인 콜백 — 서명·state는 유효해도 시도를 뒤집으면 안 된다
+    const hiworks2 = makeHiworks(remoteHandler("complete"));
+    const res = await handleApprovalCallback(
+      db,
+      hiworks2,
+      cbQuery(order, attempt, "complete"),
+      { stateSecret: SECRET },
+    );
+    expect(res.accepted).toBe(true); // 서명·검증 자체는 통과 — 수신은 인정
+    expect((await getAttempt(attempt.id)).status).toBe("rejected"); // 시도 유지
+    expect((await getOrder(order.id)).status).toBe("APPROVAL_REJECTED"); // 주문 유지
+  });
+
   it("canceled 콜백: 재기안을 위해 APPROVAL_DRAFTED로 되돌린다", async () => {
     const { order, attempt } = await drafted("order", "canceled");
     const hiworks = makeHiworks(remoteHandler("canceled"));

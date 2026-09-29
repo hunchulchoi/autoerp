@@ -544,9 +544,15 @@ export async function handleApprovalCallback(
 
     // 시도 상태는 원격 진실을 반영한다 — 늦게 온 과거 이벤트(순위가 낮은
     // 것)는 되돌리지 않되, 종결 후 다른 종결(승인 후 취소 등)은 원격
-    // 상태를 추적하게 같은 순위의 다른 값도 반영한다
+    // 상태를 추적하게 같은 순위의 다른 값도 반영한다.
+    // 단, 종결된 시도(반려·취소·삭제)를 승인으로 뒤집는 complete는
+    // 반영하지 않는다 — 반려→승인 역행은 반드시 재기안(새 시도)을 거쳐야 한다
     const nextAttemptStatus = EVENT_ATTEMPT_STATUS[event];
+    const terminalRevival =
+      nextAttemptStatus === "approved" &&
+      ["rejected", "canceled", "deleted"].includes(curAttempt.status);
     const eventStale =
+      terminalRevival ||
       ATTEMPT_RANK[nextAttemptStatus] < ATTEMPT_RANK[curAttempt.status];
     const attemptAdvanced =
       !eventStale && curAttempt.status !== nextAttemptStatus;

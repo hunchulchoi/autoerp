@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { createDb, schema } from "@/db";
 import { recordAudit, recordOrphanAudit } from "@/lib/audit";
 import { clientIp, rateLimited, rateLimitRemaining } from "../_shared";
@@ -43,16 +43,26 @@ export async function POST(req: Request) {
     );
   }
   const db = createDb();
-  const [promo] = await db
-    .select()
+  // 데모 공장 품목의 요청만 — 비데모 프로모션은 응답할 수 없다
+  const [row] = await db
+    .select({ promo: schema.promotionRequests, factory: schema.factories })
     .from(schema.promotionRequests)
+    .innerJoin(
+      schema.items,
+      eq(schema.promotionRequests.itemId, schema.items.id),
+    )
+    .innerJoin(
+      schema.factories,
+      eq(schema.items.factoryId, schema.factories.id),
+    )
     .where(eq(schema.promotionRequests.id, body.id));
-  if (!promo) {
+  if (!row || (row.factory.code !== "DEMOF" && row.factory.code !== "DEMOC")) {
     return Response.json(
       { ok: false, error: "프로모션 요청을 찾을 수 없습니다" },
       { status: 404 },
     );
   }
+  const promo = row.promo;
   if (promo.status !== "requested") {
     return Response.json(
       { ok: false, error: `이미 응답된 요청입니다 (${promo.status})` },
@@ -60,6 +70,7 @@ export async function POST(req: Request) {
     );
   }
   const status = body.action === "accept" ? "accepted" : "rejected";
+  // 동시 응답 경합 방지 — requested 상태에서만 전이되도록 조건 갱신
   const [updated] = await db
     .update(schema.promotionRequests)
     .set({
@@ -67,8 +78,19 @@ export async function POST(req: Request) {
       responseNote: body.note ?? null,
       respondedAt: new Date(),
     })
-    .where(eq(schema.promotionRequests.id, promo.id))
+    .where(
+      and(
+        eq(schema.promotionRequests.id, promo.id),
+        eq(schema.promotionRequests.status, "requested"),
+      ),
+    )
     .returning();
+  if (!updated) {
+    return Response.json(
+      { ok: false, error: "이미 응답된 요청입니다" },
+      { status: 409 },
+    );
+  }
   const auditEntry = {
     actorId: null,
     action: "promotion.responded" as const,
