@@ -246,6 +246,7 @@ export interface PendingItem {
   failedStep: string | null;
   lastError: string | null;
   rejectReason: string | null;
+  manualNonTarget: boolean;
   awaiting: {
     docType: string;
     approvalId: string;
@@ -320,6 +321,9 @@ export function PendingPanel({
               <code className="code-sm">{p.status}</code>
               {p.failedStep && (
                 <span className="badge badge-err">실패: {stepLabel(p.failedStep)}</span>
+              )}
+              {p.manualNonTarget && (
+                <span className="badge badge-warn">비대상 수동 발주</span>
               )}
             </div>
             {p.awaiting && (
@@ -550,6 +554,7 @@ export function JudgmentTable({
       <h2>③ 발주 판정 그리드</h2>
       <p className="muted">
         판정값 = 가용재고 + 기발주 − 월평균판매 × 가산지수. 음수면 발주 대상.
+        기발주는 진행 중(미완료) 발주만 합산 — 완료(CLOSED)·취소 건은 제외.
         가산분을 입력해 최종 수량을 조정한 뒤 「담당자 확인」을 누르면 발주번호가
         채번되고 파이프라인이 시작됩니다.
       </p>

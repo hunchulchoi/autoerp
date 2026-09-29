@@ -2,7 +2,7 @@ import { mkdtempSync } from "fs";
 import { randomUUID } from "crypto";
 import { tmpdir } from "os";
 import { join } from "path";
-import { eq } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { createDb, schema } from "../db";
 import { createLocalFileStorage } from "../lib/order-pdf";
@@ -515,5 +515,75 @@ describe("데모 API — 프로모션·리셋 라우트 (실DB)", () => {
     const res = await post({ orderId: s.orderId, action: "resume" });
     expect(res.status).toBe(409);
     expect((await res.json()).error).toContain("재기안");
+  });
+});
+
+describe("데모 API — 메일 실패 문구 정제 (N19′, 실DB)", () => {
+  it("mail_fail 시나리오 — 저장값은 원시, 화면 표시는 한국어", async () => {
+    const db = createDb(process.env.DATABASE_URL!);
+    const storage = createLocalFileStorage(
+      mkdtempSync(join(tmpdir(), "autoerp-mail-")),
+    );
+    process.env.DEMO_STORAGE_DIR = (storage as { root?: string }).root ?? process.env.DEMO_STORAGE_DIR;
+    const { POST } = await import("../app/api/demo/action/route");
+    const s = await startDemoOrder(db, storage, {
+      scenario: "mail_fail",
+      autoApprove: true,
+    });
+    expect(s.status).toBe("MAIL_PENDING");
+
+    // 저장된 lastError·감사 detail은 원시(운영자 근거용), 표시는 정제
+    const [o] = await db
+      .select()
+      .from(schema.purchaseOrders)
+      .where(eq(schema.purchaseOrders.id, s.orderId));
+    expect(o.lastError).toContain("mail gateway");
+    const { sanitizeError, sanitizeDetail } = await import(
+      "../lib/error-text"
+    );
+    const shown = sanitizeError(o.lastError!);
+    expect(shown).toBe("메일 게이트웨이 오류(HTTP 500) — 재실행으로 다시 발송하세요");
+    expect(shown).not.toContain("mail gateway");
+    expect(shown).not.toContain("<경로>");
+
+    // mail.failed 감사 detail 정제
+    const [a] = await db
+      .select()
+      .from(schema.auditLogs)
+      .where(eq(schema.auditLogs.orderId, s.orderId))
+      .orderBy(desc(schema.auditLogs.createdAt));
+    const dd = sanitizeDetail(a.detail);
+    expect(JSON.stringify(dd)).not.toContain("mail gateway");
+    expect(JSON.stringify(dd)).not.toContain("<경로>");
+
+    // 재실행으로 복구 — MAIL_PENDING은 재실행 가능 상태
+    const resume = await POST(
+      req("/api/demo/action", {
+        method: "POST",
+        body: JSON.stringify({ orderId: s.orderId, action: "resume" }),
+        role: "cost_admin",
+      }),
+    );
+    expect(resume.status).toBe(200);
+  }, 60000);
+
+  it("POST /api/demo/judgment — 음수 가산분은 confirm과 같은 문구로 거절 (N26)", async () => {
+    const db = createDb(process.env.DATABASE_URL!);
+    const { ensureDemoSeed } = await import("../lib/demo-seed");
+    await ensureDemoSeed(db);
+    const [item] = await db
+      .select()
+      .from(schema.items)
+      .where(eq(schema.items.sku, "DEMO-01"));
+    const { POST } = await import("../app/api/demo/judgment/route");
+    const res = await POST(
+      req("/api/demo/judgment", {
+        method: "POST",
+        body: JSON.stringify({ itemId: item.id, adjustmentQty: -100 }),
+        role: "order_manager",
+      }),
+    );
+    const b = await res.json();
+    expect(b.errors?.[0]).toBe("가산분은 0 이상으로 입력하세요");
   });
 });

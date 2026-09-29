@@ -430,7 +430,7 @@ export async function advanceDemo(
       } catch (e) {
         say(
           "공장 메일",
-          `발송 실패 → 실패 단계: 공장 메일 발송 — "재실행"으로 복구 (${e instanceof Error ? e.message : e})`,
+          `발송 실패 → 실패 단계: 공장 메일 발송 — "재실행"으로 복구. 메일 게이트웨이 오류(HTTP 500) — 원문은 외부 호출 이력 참조`,
         );
         break;
       }

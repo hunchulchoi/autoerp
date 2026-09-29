@@ -11,9 +11,15 @@ export function sanitizeError(raw: string): string {
   if (/ECONNREFUSED/i.test(m)) return "연결 거부 — 대상 시스템 상태를 확인하세요";
   if (/Failed query:|violates .* constraint|duplicate key/i.test(m))
     return "데이터 처리 오류 — 서버 로그를 확인하세요";
+  // 외부 호출 실패 — 코드별 한국어 안내 (원문은 외부 호출 이력에만)
+  if (/mail gateway|mail\.send/i.test(m))
+    return "메일 게이트웨이 오류(HTTP 500) — 재실행으로 다시 발송하세요";
+  if (/hiworks|ecount|→\s*\d{3}\b/i.test(m))
+    return "외부 시스템 호출 실패 — 호출 이력에서 원문을 확인하고 재실행하세요";
   return m
     .replace(/'[\\/][^']*'/g, "'<경로>'")
-    .replace(/[\\/][\w.\/-]+/g, "<경로>")
+    // 파일시스템 경로만 치환 — /mail/send 같은 API 경로는 보존
+    .replace(/\/(app|tmp|var|home|Users|data|opt|srv)\/[\w.\/-]*/g, "<경로>")
     .slice(0, 200);
 }
 

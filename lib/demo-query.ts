@@ -2,7 +2,7 @@
  * 데모 화면용 조회 모델 — 판정 그리드·발주 상세·대기 목록·기준정보·
  * 재고/판매 대사·외부 호출 이력. 읽기 전용 쿼리 모음.
  */
-import { asc, and, desc, eq, sql } from "drizzle-orm";
+import { asc, and, desc, eq, inArray, sql } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import { judge } from "./order-judgment";
 import { reconcileImport } from "./sales";
@@ -193,6 +193,17 @@ export async function previewAdjustment(
   if (!item) throw new Error(`item not found: ${itemId}`);
   if (!/^DEMO-\d{2}$/.test(item.sku)) {
     throw new Error("데모 품목(DEMO-NN)만 판정할 수 있습니다");
+  }
+  // 음수 가산분은 confirm 경로와 같은 문구로 먼저 거절 (N26)
+  if (adjustmentQty < 0) {
+    return {
+      balance: 0,
+      baseQty: 0,
+      finalQty: 0,
+      lineAmount: 0,
+      isTarget: false,
+      errors: ["가산분은 0 이상으로 입력하세요"],
+    };
   }
   const input = await computeJudgmentInput(db, itemId);
   const j = judge({
@@ -525,6 +536,8 @@ export interface PendingItem {
   rejectReason: string | null;
   awaiting: DemoAwaiting | null;
   createdAt: Date;
+  /** 비대상 수동 발주 여부 — order.judged 감사의 manualNonTarget */
+  manualNonTarget: boolean;
   /** 결재 카드에 표시할 첨부 파일 메타 (이름·크기·해시) */
   attachments: {
     fileName: string;
@@ -572,6 +585,33 @@ export async function pendingWork(
     )
     .orderBy(desc(schema.purchaseOrders.createdAt))
     .limit(20);
+  // 비대상 수동 발주 플래그를 한 번의 쿼리로 가져온다
+  const judgedRows = rows.length
+    ? await db
+        .select({
+          orderId: schema.auditLogs.orderId,
+          detail: schema.auditLogs.detail,
+        })
+        .from(schema.auditLogs)
+        .where(
+          and(
+            inArray(
+              schema.auditLogs.orderId,
+              rows.map((r) => r.purchase_orders.id),
+            ),
+            eq(schema.auditLogs.action, "order.judged"),
+          ),
+        )
+    : [];
+  const manualSet = new Set(
+    judgedRows
+      .filter(
+        (r) =>
+          (r.detail as { manualNonTarget?: boolean } | null)?.manualNonTarget,
+      )
+      .map((r) => r.orderId),
+  );
+
   const out: PendingItem[] = [];
   for (const { purchase_orders: o } of rows) {
     const st = o.status as OrderStatus;
@@ -648,6 +688,7 @@ export async function pendingWork(
       rejectReason,
       awaiting,
       createdAt: o.createdAt,
+      manualNonTarget: manualSet.has(o.id),
       attachments,
     });
   }

@@ -149,6 +149,19 @@ export default async function OrderPage({
                 })()}
             </div>
           )}
+          {d.auditLogs.some(
+            (a) =>
+              a.action === "order.judged" &&
+              (a.detail as { manualNonTarget?: boolean } | null)
+                ?.manualNonTarget,
+          ) && (
+            <div>
+              <span>발주 유형</span>
+              <b className="badge badge-warn">
+                비대상 수동 발주 (가산분 근거)
+              </b>
+            </div>
+          )}
           {o.failedStep && (
             <div><span>실패 단계</span><b className="err">{stepLabel(o.failedStep)}</b></div>
           )}
@@ -326,7 +339,7 @@ export default async function OrderPage({
                 {m.result === "success" ? "발송 성공" : m.result === "failed" ? "발송 실패" : "발송 중"}
               </span>{" "}
               → {m.toAddress} · {kst(m.sentAt ?? m.createdAt)}
-              {m.error && <span className="err sm"> {m.error}</span>}
+              {m.error && <span className="err sm"> {sanitizeError(m.error)}</span>}
             </p>
             {m.downloadLink && (
               <p className="sm wrap-any">
