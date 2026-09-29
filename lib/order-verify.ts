@@ -346,13 +346,17 @@ export async function verifySlip(
   const verdict = compareSlipDto(dto, stored);
   const target = verdict.ok ? "ERP_VERIFIED" : "ERP_VERIFICATION_FAILED";
   const action = verdict.ok ? "erp.verified" : "erp.verification_failed";
+  // 재조회 저장본 원본을 감사에 함께 둔다 — external_calls의
+  // responseSummary는 lines 같은 배열이 요약 문자열로 잘려 화면 대조표가
+  // 거짓 '누락'을 표시할 수 있다(N1). 감사의 원본이 대조표 기준이 된다
   const detail = verdict.ok
-    ? { slipNo }
+    ? { slipNo, stored }
     : {
         slipNo,
         missingFields: verdict.missingFields,
         mismatches: verdict.mismatches,
         request: dto,
+        stored,
       };
 
   const updated = await db.transaction(async (tx) => {

@@ -8,7 +8,7 @@
  * (결재 문서 상태·전표 저장소·오류 주입 플래그)는 모듈 레벨 맵으로
  * 유지해 요청 간·재시작 없이 공유된다.
  */
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { randomUUID } from "crypto";
 import { schema, type Db } from "../db";
 import { confirmOrder, registerSlip } from "./order-register";
@@ -471,9 +471,13 @@ export async function advanceDemo(
     }
     if (st === "ADVANCE_SCHEDULED") {
       const cur = await getOrder(db, orderId);
+      const [factory] = await db
+        .select({ advanceDays: schema.factories.advanceDays })
+        .from(schema.factories)
+        .where(eq(schema.factories.id, cur.factoryId));
       say(
         "선금 스케줄",
-        `요청일 ${cur.advanceRequestDate} 배정 — PI 접수일 +30일 이내, 일 4건 한도 분산 (금액은 상세에서 확인)`,
+        `요청일 ${cur.advanceRequestDate} 배정 — PI 접수일 +${factory?.advanceDays ?? "?"}일(공장 조건), 일 4건 한도 분산 (금액은 상세에서 확인)`,
       );
       await draftApproval(db, storage, hiworks, orderId, "advance", draftOpts(publicBaseUrl), user.id);
       say("선금 지급 요청 기안", "→ ADVANCE_DRAFTED (승인 대기)");
@@ -506,6 +510,7 @@ function cbQuery(
   },
   event: string,
   tamper: boolean,
+  rejectReason?: string,
 ): CallbackQuery {
   return {
     office_id: "OFF-1",
@@ -522,6 +527,7 @@ function cbQuery(
       tamper ? "wrong-secret" : SECRET,
     ),
     request_hash: `rh-${randomUUID().slice(0, 8)}`,
+    ...(rejectReason ? { reject_reason: rejectReason } : {}),
   };
 }
 
@@ -696,7 +702,7 @@ export async function decideApproval(
   const cb = await handleApprovalCallback(
     db,
     hiworks,
-    cbQuery(orderId, att, docEvent, tamper),
+    cbQuery(orderId, att, docEvent, tamper, decision === "reject" ? opts.reason : undefined),
     { stateSecret: SECRET },
   );
 
@@ -857,7 +863,12 @@ export async function createDemoOrder(
   const promoRows = await db
     .select()
     .from(schema.promotionRequests)
-    .where(eq(schema.promotionRequests.status, "accepted"))
+    .where(
+      and(
+        eq(schema.promotionRequests.status, "accepted"),
+        isNull(schema.promotionRequests.orderId),
+      ),
+    )
     .orderBy(desc(schema.promotionRequests.createdAt));
   const promoByItem = new Map<string, (typeof promoRows)[number]>();
   for (const pr of promoRows) {
@@ -881,7 +892,9 @@ export async function createDemoOrder(
     // 명시 가산분이 없으면 살아있는 프로모션 수량이 근거 겸 가산분이 된다
     const adjFor =
       opts.itemId === row.item.id
-        ? (opts.adjustmentQty ?? promoByItem.get(row.item.id)?.qty ?? 0)
+        ? (opts.adjustmentQty && opts.adjustmentQty > 0
+            ? opts.adjustmentQty
+            : (promoByItem.get(row.item.id)?.qty ?? 0))
         : 0;
     const jj = judge({
       ...input,

@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { verifyDownloadLink } from "@/lib/factory-mail";
 import { demoStorage } from "@/app/api/demo/_shared";
 import { getDemoRole } from "@/app/api/demo/_role";
-import { canViewCost } from "@/lib/permissions";
+import { recordOrphanAudit } from "@/lib/audit";
 
 export const dynamic = "force-dynamic";
 
@@ -29,18 +29,25 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const { id } = await params;
-  // 발주서·PI는 원가 문서 — 비원가 역할·무인증은 서명 링크라도 차단
-  if (!canViewCost(getDemoRole(req))) {
-    return htmlError(
-      "원가 열람 권한이 필요합니다",
-      "이 문서에는 단가와 금액이 포함되어 있습니다. 데모 홈에서 운영자(원가 열람) 역할로 전환한 뒤 다시 여세요.",
-    );
-  }
   const url = new URL(req.url);
   const e = url.searchParams.get("e") ?? "";
   const s = url.searchParams.get("s") ?? "";
+  // 서명 링크 자체가 접근 권한 — 메일 수신자(공장)는 쿠키·역할 없이
+  // 유효 서명만으로 받는다. 비원가 역할에게는 downloadLink 자체가
+  // 마스킹돼 응답에 실리지 않으므로 누수 경로가 없다
   const v = verifyDownloadLink(DEMO_LINK_SECRET, id, e, s);
   if (!v.ok) {
+    // 검증 실패 감사 — 서명 위변조 시도 추적용
+    try {
+      const db = createDb();
+      await recordOrphanAudit(db, {
+        actorId: null,
+        action: "file.download_denied",
+        detail: { fileId: id, reason: v.reason, role: getDemoRole(req) },
+      });
+    } catch {
+      // 감사 실패가 응답을 막으면 안 된다
+    }
     return htmlError(
       v.reason === "expired" ? "링크가 만료되었습니다" : "서명이 유효하지 않습니다",
       v.reason === "expired"

@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { notFound } from "next/navigation";
 import { desc, eq } from "drizzle-orm";
 import { createDb, schema } from "@/db";
 import { fileMeta } from "@/lib/demo-files";
@@ -36,17 +37,7 @@ export default async function MockApprovalPage({
     .orderBy(desc(schema.approvalAttempts.attemptNo))
     .limit(1);
   if (!att) {
-    return (
-      <main>
-        <div className="card">
-          <h1>하이웍스 결재 (Mock)</h1>
-          <p className="err">
-            문서 {aid}를 찾을 수 없습니다 — 삭제되었거나 잘못된 링크입니다.
-          </p>
-          <p><Link href="/">← 데모 홈으로</Link></p>
-        </div>
-      </main>
-    );
+    notFound(); // 없는 문서는 404 — 한국어 안내는 app/not-found.tsx가 담당
   }
   // 데모 공장 건만 — 비데모 발주의 결재 문서는 Mock 페이지에 노출하지 않는다
   const [orderRow] = await db
@@ -60,23 +51,13 @@ export default async function MockApprovalPage({
   const isDemo =
     orderRow?.factory.code === "DEMOF" || orderRow?.factory.code === "DEMOC";
   if (!orderRow || !isDemo) {
-    return (
-      <main>
-        <div className="card">
-          <h1>하이웍스 결재 (Mock)</h1>
-          <p className="err">
-            문서 {aid}는 데모 대상이 아닙니다 — Mock 결재 페이지는 데모
-            발주 문서만 열립니다.
-          </p>
-          <p><Link href="/">← 데모 홈으로</Link></p>
-        </div>
-      </main>
-    );
+    notFound();
   }
   const order = orderRow.order;
   const lines = await db
-    .select()
+    .select({ line: schema.orderLines, sku: schema.items.sku })
     .from(schema.orderLines)
+    .innerJoin(schema.items, eq(schema.orderLines.itemId, schema.items.id))
     .where(eq(schema.orderLines.orderId, att.orderId));
   const [drafter] = await db
     .select()
@@ -124,9 +105,9 @@ export default async function MockApprovalPage({
             <tr><th>품목</th><th>수량</th><th>납기</th></tr>
           </thead>
           <tbody>
-            {lines.map((l) => (
+            {lines.map(({ line: l, sku }) => (
               <tr key={l.id}>
-                <td className="mono sm">{l.itemId.slice(0, 8)}</td>
+                <td className="mono sm">{sku}</td>
                 <td className="num">{fmt(l.finalQty)}</td>
                 <td>{order?.deliveryDate ?? "—"}</td>
               </tr>

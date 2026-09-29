@@ -600,6 +600,11 @@ export async function handleApprovalCallback(
       approvalId,
       event,
     };
+    // 반려 사유는 콜백 페이로드에서 회수 — 상세·대기 화면의 "사유" 표시용
+    const rejectReason = query.reject_reason;
+    if (event === "rejected" && typeof rejectReason === "string" && rejectReason) {
+      detail.reason = rejectReason;
+    }
     // 반려 상태 건에 도착한 승인 콜백은 주문을 되살리지 않는다 —
     // 반려→완료의 다중 홉 경로가 전이표에 있어도(재기안 복귀용) 이 이벤트로
     // 건너면 안 된다. 다시 진행하려면 재기안(새 시도) 후 승인돼야 한다.

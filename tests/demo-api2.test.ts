@@ -287,6 +287,13 @@ describe.skipIf(!hasDb)("데모 API — 역할·조치·조회 라우트 (실DB)
     expect(good.headers.get("content-type")).toBe("application/pdf");
     const buf = Buffer.from(await good.arrayBuffer());
     expect(buf.subarray(0, 5).toString()).toBe("%PDF-");
+
+    // 공장 수신자는 쿠키·역할 없이 유효 서명만으로 받는다 (N2 회귀 —
+    // B4 게이트가 메일 링크까지 차단했던 부작용 수정)
+    const factory = await fileGET(req(`${link.pathname}${link.search}`), {
+      params: Promise.resolve(params),
+    });
+    expect(factory.status).toBe(200);
   });
 
   it("GET /api/demo/file — 비원가 역할 403 / cost_admin 200 PDF (B4)", async () => {
@@ -315,8 +322,8 @@ describe.skipIf(!hasDb)("데모 API — 역할·조치·조회 라우트 (실DB)
       await judgmentGET(req("/api/demo/judgment", { role: "cost_admin" }))
     ).json();
     const nonTarget = j.rows.find(
-      (r: { isTarget: boolean; finalQty: number }) =>
-        !r.isTarget && r.finalQty === 0,
+      (r: { isTarget: boolean; finalQty: number; effectiveAdj: number }) =>
+        !r.isTarget && r.finalQty === 0 && r.effectiveAdj === 0,
     );
     if (!nonTarget) return; // 전부 대상이면 스킵 (데이터 조건부)
     const res = await judgmentPOST(

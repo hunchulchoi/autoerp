@@ -18,8 +18,20 @@ export async function GET(req: Request) {
     const rows = await judgmentGrid(db);
     return maskedJson(req, { ok: true, rows });
   } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.startsWith("item not found")) {
+      return Response.json(
+        { ok: false, error: "품목을 찾을 수 없습니다" },
+        { status: 404 },
+      );
+    }
+    if (msg.includes("데모 품목")) {
+      return Response.json({ ok: false, error: msg }, { status: 403 });
+    }
+    // 내부 오류는 SQL·스택을 그대로 노출하지 않는다
+    console.error("judgment route error:", e);
     return Response.json(
-      { ok: false, error: e instanceof Error ? e.message : String(e) },
+      { ok: false, error: "처리 중 오류가 발생했습니다" },
       { status: 500 },
     );
   }
@@ -48,6 +60,16 @@ export async function POST(req: Request) {
   }
   if (!body.itemId) {
     return Response.json({ ok: false, error: "itemId 필수" }, { status: 400 });
+  }
+  if (
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      body.itemId,
+    )
+  ) {
+    return Response.json(
+      { ok: false, error: "itemId 형식이 올바르지 않습니다" },
+      { status: 400 },
+    );
   }
   try {
     const db = createDb();
@@ -86,8 +108,20 @@ export async function POST(req: Request) {
       result.errors.length ? { status: 400 } : undefined,
     );
   } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.startsWith("item not found")) {
+      return Response.json(
+        { ok: false, error: "품목을 찾을 수 없습니다" },
+        { status: 404 },
+      );
+    }
+    if (msg.includes("데모 품목")) {
+      return Response.json({ ok: false, error: msg }, { status: 403 });
+    }
+    // 내부 오류는 SQL·스택을 그대로 노출하지 않는다
+    console.error("judgment route error:", e);
     return Response.json(
-      { ok: false, error: e instanceof Error ? e.message : String(e) },
+      { ok: false, error: "처리 중 오류가 발생했습니다" },
       { status: 500 },
     );
   }

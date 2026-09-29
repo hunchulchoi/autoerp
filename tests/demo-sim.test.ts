@@ -234,7 +234,8 @@ describe.skipIf(!hasDb)("데모 조회 모델 (실DB)", () => {
     expect(ok.status).toBe("APPROVAL_DRAFTED");
   });
 
-  it("orderDetail — 타임라인·호출 이력·결재·메일·파일을 한 번에 반환", async () => {
+  it("orderDetail — 타임라인·호출 이력·결재·메일·파일을 한 번에 반환", { timeout: 60000 }, async () => {
+    // 원격 DB 지연 대비 — 전체 파이프라인(autoApprove)을 돌리므로 상향
     const s = await startDemoOrder(db, storage, { autoApprove: true });
     const d = await orderDetail(db, s.orderId);
     expect(d.order.orderNo).toBeTruthy();
@@ -345,7 +346,8 @@ describe.skipIf(!hasDb)("수량 0·비대상 확정 차단 — B2 회귀 (실DB)
     await ensureDemoSeed(db);
     const grid = await judgmentGrid(db);
     const nonTarget = grid.find(
-      (r) => !r.isTarget && r.finalQty === 0,
+      // 수락 프로모션이 붙은 행은 근거가 있어 다른 오류 경로를 탄다 — 제외
+      (r) => !r.isTarget && r.finalQty === 0 && r.effectiveAdj === 0,
     )!;
     expect(nonTarget).toBeTruthy();
     const countLines = () =>
@@ -373,7 +375,8 @@ describe.skipIf(!hasDb)("수량 0·비대상 확정 차단 — B2 회귀 (실DB)
     await ensureDemoSeed(db);
     const grid = await judgmentGrid(db);
     const nonTarget = grid.find(
-      (r) => !r.isTarget && r.finalQty === 0,
+      // 수락 프로모션이 붙은 행은 근거가 있어 다른 오류 경로를 탄다 — 제외
+      (r) => !r.isTarget && r.finalQty === 0 && r.effectiveAdj === 0,
     )!;
     const res = await confirmJudgedItem(db, storage, {
       itemId: nonTarget.itemId,

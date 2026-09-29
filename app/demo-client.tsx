@@ -18,6 +18,20 @@ import { kst } from "./time";
 
 type Json = Record<string, unknown> | null;
 
+/** 서버 원시 오류에서 경로·시스템 토큰을 걸러 사용자용 문구로 정제한다 */
+function sanitizeError(raw: string): string {
+  let m = raw;
+  if (/EACCES|permission denied/i.test(m))
+    return "파일 저장 권한 오류 — 저장소 설정을 확인하세요";
+  if (/ENOENT|no such file/i.test(m)) return "파일을 찾을 수 없습니다";
+  if (/ETIMEDOUT|timed? ?out/i.test(m)) return "호출 시간 초과 — 재실행하세요";
+  if (/ECONNREFUSED/i.test(m)) return "연결 거부 — 대상 시스템 상태를 확인하세요";
+  return m
+    .replace(/'[\\/][^']*'/g, "'<경로>'")
+    .replace(/[\\/][\w.\/-]+/g, "<경로>")
+    .slice(0, 200);
+}
+
 async function post(url: string, body: unknown) {
   const res = await fetch(url, {
     method: "POST",
@@ -242,6 +256,7 @@ export interface PendingItem {
   status: string;
   failedStep: string | null;
   lastError: string | null;
+  rejectReason: string | null;
   awaiting: {
     docType: string;
     approvalId: string;
@@ -338,7 +353,12 @@ export function PendingPanel({
                 ))}
               </p>
             )}
-            {p.lastError && <p className="err sm">{p.lastError}</p>}
+            {p.rejectReason && (
+              <p className="err sm">반려 사유: {p.rejectReason}</p>
+            )}
+            {p.lastError && (
+              <p className="err sm">{sanitizeError(p.lastError)}</p>
+            )}
             {!canAct && (
               <p className="muted sm">일반(열람 전용) 역할 — 조치하려면 운영자·구매 담당으로 로그인하세요.</p>
             )}
@@ -413,6 +433,9 @@ export interface JudgmentRow {
   isTarget: boolean;
   baseQty: number;
   finalQty: number;
+  effectiveAdj: number;
+  effectiveFinalQty: number;
+  effectiveErrors: string[];
   lineAmount: number | null;
   promotion: {
     id: string;
@@ -470,14 +493,14 @@ export function JudgmentTable({
   /** 확인 버튼 활성 조건 — 대상이거나, 가산 근거(입력 가산분·살아있는 프로모션)가 있어야 한다 */
   const confirmable = (r: JudgmentRow) => {
     const adjQty = Number(adj[r.itemId] ?? 0);
-    // 서버 계약과 동일 — 수락된 프로모션만 근거(요청 단계는 협의 중)
-    const promoBasis =
-      r.promotion?.status === "accepted" && r.promotion.qty > 0;
-    const effAdj = adjQty > 0 ? adjQty : promoBasis ? r.promotion!.qty : 0;
+    // 서버와 동일한 실효 가산분 — 입력 가산분 우선, 없으면 수락 프로모션
+    const eff = adjQty > 0 ? adjQty : r.effectiveAdj;
     const shown =
-      previewed[r.itemId] ?? (effAdj > 0 ? r.finalQty + effAdj : r.finalQty);
+      previewed[r.itemId] ??
+      (adjQty > 0 ? r.finalQty + adjQty : r.effectiveFinalQty);
     if (shown === 0) return false;
-    return r.isTarget || effAdj > 0;
+    if (!adjQty && r.effectiveErrors.length) return false; // 프로모션 수량이 규칙 위반
+    return r.isTarget || eff > 0;
   };
 
   const confirm = async (itemId: string) => {
@@ -559,6 +582,12 @@ export function JudgmentTable({
                   />
                   {errs[r.itemId] && (
                     <div className="err sm">{errs[r.itemId]}</div>
+                  )}
+                  {r.effectiveErrors.length > 0 && (
+                    <div className="err sm">
+                      프로모션 수량 {r.effectiveAdj}개가 규칙 위반:{" "}
+                      {r.effectiveErrors.join(" / ")}
+                    </div>
                   )}
                   {r.promotion && (
                     <details className="promo">
@@ -670,6 +699,7 @@ export function ReconcileTable({
     fileName: string | null;
     periodMonth: string | null;
     window: { from: string; to: string };
+    daily: { sku: string; baseDate: string; qty: number }[];
     rows: ReconcileRow[];
   };
 }) {
@@ -680,6 +710,28 @@ export function ReconcileTable({
         일별 재고 스냅샷({data.window.from}~{data.window.to}, 7일치 일별 수집)에서
         판매량을 역산하고 월 환산(×30/관측일)한 뒤, 업로드된 판매
         엑셀({data.fileName ?? "없음"})과 대조합니다. |차이율| &gt; 10%이면 표시합니다.
+      </p>
+      <p className="muted sm">
+        엑셀 업로드는 실서비스 전용 — 데모는 시드 엑셀이 자동 로드됩니다.
+        <details className="sm">
+          <summary>일별 원자료 보기 (스냅샷 {data.daily.length}행)</summary>
+          <div className="table-scroll">
+            <table className="grid sm">
+              <thead>
+                <tr><th>품목</th><th>기준일</th><th>재고+입고예정</th></tr>
+              </thead>
+              <tbody>
+                {data.daily.map((d) => (
+                  <tr key={`${d.sku}-${d.baseDate}`}>
+                    <td className="mono">{d.sku}</td>
+                    <td className="mono">{d.baseDate}</td>
+                    <td className="num">{d.qty.toLocaleString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
       </p>
       <div className="table-scroll">
         <table className="grid">

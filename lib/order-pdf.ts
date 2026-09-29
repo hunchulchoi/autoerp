@@ -179,6 +179,12 @@ export function renderOrderPdf(
     };
 
     // 머리글
+    // 데모 문서임을 문서 자체에 표기 — 클라이언트 검수용 시연 파일임을 명시
+    doc
+      .fontSize(9)
+      .fillColor("#b42318")
+      .text("DEMO — 시연용 문서", { align: "right" })
+      .fillColor("#000");
     doc.fontSize(22).text(model.title, { align: "center" });
     doc.moveDown(0.5);
     doc.fontSize(10).text(`문서번호: ${model.orderNo}`, { align: "right" });

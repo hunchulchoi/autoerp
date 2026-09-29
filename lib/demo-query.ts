@@ -2,7 +2,7 @@
  * 데모 화면용 조회 모델 — 판정 그리드·발주 상세·대기 목록·기준정보·
  * 재고/판매 대사·외부 호출 이력. 읽기 전용 쿼리 모음.
  */
-import { and, desc, eq, sql } from "drizzle-orm";
+import { asc, and, desc, eq, sql } from "drizzle-orm";
 import { schema, type Db } from "../db";
 import { judge } from "./order-judgment";
 import { reconcileImport } from "./sales";
@@ -41,6 +41,12 @@ export interface JudgmentRow {
   baseQty: number;
   finalQty: number;
   lineAmount: number;
+  /** 실효 가산분 — 미연결 수락 프로모션 수량(가산분 미입력 시 자동 적용) */
+  effectiveAdj: number;
+  /** 실효 가산분 적용 후 최종량 */
+  effectiveFinalQty: number;
+  /** 실효 가산분 적용 시 판정 오류 — 프로모션 수량이 MOQ·단위 위반이면 버튼 비활성 */
+  effectiveErrors: string[];
   /** 이 품목의 최신 프로모션 협의 (가산분 근거) */
   promotion: {
     id: string;
@@ -92,6 +98,23 @@ export async function judgmentGrid(db: DbLike): Promise<JudgmentRow[]> {
       unitCost: item.unitCost,
     });
     const promo = promoByItem.get(item.id);
+    // 서버와 같은 실효 가산분 — 아직 발주에 연결 안 된 수락 프로모션은
+    // 가산분 미입력 시 자동 반영된다. 그 경우의 최종량·오류도 미리 계산해
+    // 확인 버튼 활성 여부가 서버 판정과 어긋나지 않게 한다(N12)
+    const effAdj =
+      promo && promo.status === "accepted" && !promo.orderId
+        ? promo.qty
+        : 0;
+    const je = effAdj
+      ? judge({
+          ...input,
+          coefficient: item.coefficient,
+          minOrderQty: item.minOrderQty,
+          orderUnit: item.orderUnit,
+          unitCost: item.unitCost,
+          adjustmentQty: effAdj,
+        })
+      : j;
     out.push({
       itemId: item.id,
       sku: item.sku,
@@ -110,6 +133,9 @@ export async function judgmentGrid(db: DbLike): Promise<JudgmentRow[]> {
       baseQty: j.baseQty,
       finalQty: j.finalQty,
       lineAmount: j.lineAmount,
+      effectiveAdj: effAdj,
+      effectiveFinalQty: je.finalQty,
+      effectiveErrors: effAdj ? je.errors : [],
       promotion: promo
         ? {
             id: promo.id,
@@ -150,6 +176,9 @@ export async function previewAdjustment(
     .from(schema.items)
     .where(eq(schema.items.id, itemId));
   if (!item) throw new Error(`item not found: ${itemId}`);
+  if (!/^DEMO-\d{2}$/.test(item.sku)) {
+    throw new Error("데모 품목(DEMO-NN)만 판정할 수 있습니다");
+  }
   const input = await computeJudgmentInput(db, itemId);
   const j = judge({
     ...input,
@@ -345,9 +374,14 @@ export async function orderDetail(
   const registerCall = externalCalls.filter((c) => c.operation === "erp.registerSlip").at(-1) ?? null;
   const verifyCall = externalCalls.filter((c) => c.operation === "erp.verifySlip").at(-1) ?? null;
   const reqDto = order.slipRequest as Record<string, unknown> | null;
+  // 저장본은 검증 감사의 원본을 우선 사용 — external_calls의 요약본은
+  // 배열이 "[N items]"로 잘려 라인 대조가 거짓 '누락'이 된다(N1)
   const storedData =
+    (verdict?.detail as { stored?: Record<string, unknown> } | undefined)
+      ?.stored ??
     (verifyCall?.responseSummary as { Data?: Record<string, unknown> } | null)
-      ?.Data ?? null;
+      ?.Data ??
+    null;
   const erpFields = reqDto
     ? compareForDisplay(reqDto, storedData)
     : null;
@@ -469,6 +503,7 @@ export interface PendingItem {
   status: OrderStatus;
   failedStep: string | null;
   lastError: string | null;
+  rejectReason: string | null;
   awaiting: DemoAwaiting | null;
   createdAt: Date;
   /** 결재 카드에 표시할 첨부 파일 메타 (이름·크기·해시) */
@@ -523,6 +558,25 @@ export async function pendingWork(
     const st = o.status as OrderStatus;
     const needsWork = PENDING_STATUSES.includes(st) || o.failedStep != null;
     if (!needsWork) continue;
+    // 취소된 건은 조치 대상이 아니다 — 실패 단계가 남아 있어도 제외
+    if (st === "CANCELED") continue;
+    // 반려 사유는 approval.rejected 감사의 최신 reason
+    let rejectReason: string | null = null;
+    if (st.endsWith("_REJECTED")) {
+      const [rej] = await db
+        .select({ detail: schema.auditLogs.detail })
+        .from(schema.auditLogs)
+        .where(
+          and(
+            eq(schema.auditLogs.orderId, o.id),
+            eq(schema.auditLogs.action, "approval.rejected"),
+          ),
+        )
+        .orderBy(desc(schema.auditLogs.createdAt))
+        .limit(1);
+      rejectReason =
+        (rej?.detail as { reason?: string } | null)?.reason ?? null;
+    }
     const docType = AWAITING_DOC[st];
     let awaiting: PendingItem["awaiting"] = null;
     if (docType) {
@@ -572,6 +626,7 @@ export async function pendingWork(
       status: st,
       failedStep: o.failedStep,
       lastError: o.lastError,
+      rejectReason,
       awaiting,
       createdAt: o.createdAt,
       attachments,
@@ -630,6 +685,12 @@ export interface ReconcileView {
   fileName: string | null;
   periodMonth: string | null;
   window: { from: string; to: string };
+  /** 일별 원자료 — 스냅샷의 재고+입고예정 합 (역산의 입력) */
+  daily: {
+    sku: string;
+    baseDate: string;
+    qty: number;
+  }[];
   rows: {
     sku: string;
     name: string;
@@ -656,6 +717,7 @@ export async function reconcileView(db: DbLike): Promise<ReconcileView> {
       fileName: null,
       periodMonth: null,
       window,
+      daily: [],
       rows: [],
     };
   }
@@ -663,6 +725,26 @@ export async function reconcileView(db: DbLike): Promise<ReconcileView> {
     from: window.from,
     to: window.to,
   });
+  // 일별 원자료 — 데모 품목의 창별 스냅샷 합계를 날짜별로 펼친다
+  const dailyRaw = await db
+    .select({
+      sku: schema.items.sku,
+      baseDate: schema.inventorySnapshots.baseDate,
+      qty: schema.inventorySnapshots.qty,
+    })
+    .from(schema.inventorySnapshots)
+    .innerJoin(
+      schema.items,
+      eq(schema.inventorySnapshots.itemId, schema.items.id),
+    )
+    .where(
+      and(
+        sql`${schema.items.sku} ~ '^DEMO-[0-9]{2}$'`,
+        sql`${schema.inventorySnapshots.baseDate} >= ${window.from}`,
+        sql`${schema.inventorySnapshots.baseDate} <= ${window.to}`,
+      ),
+    )
+    .orderBy(asc(schema.items.sku), asc(schema.inventorySnapshots.baseDate));
   const names = new Map(
     (
       await db
@@ -680,11 +762,19 @@ export async function reconcileView(db: DbLike): Promise<ReconcileView> {
         86_400_000,
     ),
   );
+  const dailyMap = new Map<string, number>();
+  for (const d of dailyRaw) {
+    dailyMap.set(`${d.sku}|${d.baseDate}`, (dailyMap.get(`${d.sku}|${d.baseDate}`) ?? 0) + d.qty);
+  }
   return {
     importId: imp.id,
     fileName: imp.fileName,
     periodMonth: imp.periodMonth,
     window,
+    daily: [...dailyMap].map(([k, qty]) => {
+      const [sku, baseDate] = k.split("|");
+      return { sku, baseDate, qty };
+    }),
     rows: rows.map((r) => {
       const derivedMonthly = Math.round((r.derivedQty * 30) / days);
       const diff = r.excelQty - derivedMonthly;

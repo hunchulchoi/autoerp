@@ -297,9 +297,17 @@ export default async function OrderPage({
             {m.downloadLink && (
               <p className="sm wrap-any">
                 발주서 링크:{" "}
-                <a href={m.downloadLink} target="_blank" rel="noreferrer">
-                  {m.downloadLink}
-                </a>
+                {/localhost|mock\.test/.test(m.downloadLink) ? (
+                  // 구버전 시뮬레이터가 기록한 내부 링크 — 클릭해도 열리지
+                  // 않으므로 텍스트로만 보존한다
+                  <span className="muted">
+                    {m.downloadLink} (구버전 기록 — 열리지 않는 링크)
+                  </span>
+                ) : (
+                  <a href={m.downloadLink} target="_blank" rel="noreferrer">
+                    {m.downloadLink}
+                  </a>
+                )}
                 {m.linkExpiresAt && (
                   <span className="muted">
                     {" "}(만료 {kst(m.linkExpiresAt)})
@@ -372,7 +380,7 @@ export default async function OrderPage({
               {a.detail != null && (
                 <details className="sm">
                   <summary>상세</summary>
-                  <pre className="wrap-any">{JSON.stringify(a.detail, null, 2)}</pre>
+                  <pre className="wrap-any">{JSON.stringify(a.detail)}</pre>
                 </details>
               )}
             </li>
