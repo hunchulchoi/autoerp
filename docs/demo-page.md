@@ -34,7 +34,8 @@
 | POST | `/api/demo/role` | `{role: cost_admin|order_manager|sales}` → 쿠키 + role.switch 감사 |
 | GET | `/api/demo/file?key=` | 발주서/PI 다운로드 — **원가 열람 역할(cost_admin)만**, 그 외는 403 한국어 안내 + 감사 기록. 파일 유실 시 "파일이 유실되었습니다" 안내 페이지 |
 | POST | `/api/demo/promotion` | `{id, action: accept|reject, note?}` — 프로모션 응답(구매 담당·운영자) |
-| POST | `/api/demo/reset` | 데모 초기화(운영자만) — 미종결 데모 건 CANCELL 정리 + Mock 저장소 초기화. 종결 건·이력·감사는 유지 |
+| POST | `/api/demo/reset` | 데모 초기화(운영자만) — 미종결 데모 건 CANCELED 정리 + Mock 저장소 초기화. 종결 건·이력·감사는 유지 |
+| — | 선금 슬롯 자기치유 | `ensureDemoSeed`가 `advance_request_dates` 카운터를 살아있는 발주 기준으로 재계산 — 취소·잔재 오염으로 요청일이 수십 일 밀리지 않음(일 4건 상한 클램프) |
 | GET | `/files/{fileId}?e=&s=` | 메일 발주서 링크 — HMAC 서명·만료 검증 (`verifyDownloadLink`). **서명 자체가 접근 권한** — 공장 수신자는 쿠키 없이 받는다. 검증 실패는 `file.download_denied` 감사 |
 
 ## 시나리오
