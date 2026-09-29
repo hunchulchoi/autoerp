@@ -73,7 +73,7 @@ export async function ensureDemoSeed(db: Db): Promise<DemoSeedResult> {
     )
   `);
   await db.execute(sql`
-    update advance_request_dates ad set used_count = sub.c
+    update advance_request_dates ad set used_count = least(sub.c, 4)
     from (
       select advance_request_date d, count(*)::int c
       from purchase_orders
