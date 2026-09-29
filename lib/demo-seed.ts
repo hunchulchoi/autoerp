@@ -75,7 +75,7 @@ export async function ensureDemoSeed(db: Db): Promise<DemoSeedResult> {
   await db.execute(sql`
     update advance_request_dates ad set used_count = sub.c
     from (
-      select advance_request_date d, count(*) c
+      select advance_request_date d, count(*)::int c
       from purchase_orders
       where advance_request_date is not null
         and not (status = any ('{CLOSED,CANCELED}'))
