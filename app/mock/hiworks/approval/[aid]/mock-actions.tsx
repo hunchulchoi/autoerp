@@ -56,8 +56,13 @@ export function MockDocActions({
           </button>
         </>
       )}
-      {(attemptStatus === "approved" || attemptStatus === "rejected") && (
-        <span className="badge">이미 결재 완료된 문서입니다</span>
+      {attemptStatus === "approved" && (
+        <span className="badge">이미 승인된 문서입니다</span>
+      )}
+      {attemptStatus === "rejected" && (
+        <span className="badge badge-err">
+          반려된 문서입니다 — 재기안 후 다시 결재하세요
+        </span>
       )}
       {msg && <span className="sm warn"> {msg}</span>}
     </div>

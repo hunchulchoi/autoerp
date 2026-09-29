@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState, useTransition } from "react";
+import { useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import {
   SCENARIOS,
@@ -12,6 +12,7 @@ import {
   promoStatusLabel,
   providerLabel,
   statusLabel,
+  stepLabel,
   attemptStatusLabel,
 } from "./labels";
 import { kst } from "./time";
@@ -318,7 +319,7 @@ export function PendingPanel({
               <span className="badge">{statusLabel(p.status)}</span>
               <code className="code-sm">{p.status}</code>
               {p.failedStep && (
-                <span className="badge badge-err">실패: {p.failedStep}</span>
+                <span className="badge badge-err">실패: {stepLabel(p.failedStep)}</span>
               )}
             </div>
             {p.awaiting && (
@@ -458,22 +459,37 @@ export function JudgmentTable({
   const [adj, setAdj] = useState<Record<string, string>>({});
   const [errs, setErrs] = useState<Record<string, string>>({});
   const [previewed, setPreviewed] = useState<Record<string, number>>({});
+  const seqRef = useRef<Record<string, number>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [done, setDone] = useState<Record<string, string>>({});
 
   const check = async (itemId: string) => {
     const v = Number(adj[itemId] ?? 0);
+    // 요청 순서가 뒤바뀌어도 마지막 입력만 반영 (빠른 연속 입력 대응)
+    const seq = (seqRef.current[itemId] = (seqRef.current[itemId] ?? 0) + 1);
     if (!adj[itemId]) {
       setErrs((e) => ({ ...e, [itemId]: "" }));
       setPreviewed((p) => ({ ...p, [itemId]: undefined as unknown as number }));
+      return;
+    }
+    if (v < 0) {
+      // 음수 가산분은 별도 안내 — 수량 규칙 오류와 혼동하지 않게 (N22)
+      setErrs((e) => ({ ...e, [itemId]: "가산분은 0 이상으로 입력하세요" }));
+      setPreviewed((p) => ({ ...p, [itemId]: 0 }));
       return;
     }
     const r = await post("/api/demo/judgment", {
       itemId,
       adjustmentQty: v,
     });
+    if (seqRef.current[itemId] !== seq) return; // 늦게 온 응답은 버린다
     setErrs((e) => ({ ...e, [itemId]: (r.errors ?? []).join(" / ") }));
-    if (r.finalQty) setPreviewed((p) => ({ ...p, [itemId]: r.finalQty }));
+    // 오류가 있으면 최종량은 표시하지 않는다 — 이전 유효값이 남아
+    // 문구와 칸이 모순되는 것을 막는다
+    setPreviewed((p) => ({
+      ...p,
+      [itemId]: (r.errors?.length ? 0 : r.finalQty) as number,
+    }));
   };
 
   const respondPromo = async (id: string, action: "accept" | "reject") => {
@@ -499,7 +515,18 @@ export function JudgmentTable({
     return r.isTarget || eff > 0;
   };
 
-  const confirm = async (itemId: string) => {
+  const confirm = async (itemId: string, row: JudgmentRow) => {
+    if (!row.isTarget) {
+      const okGo = window.confirm(
+        `${row.sku}는 판정 대상이 아닙니다 (판정값 ${row.balance}).
+` +
+          "수동 발주로 진행하시겠습니까? 가산분이 근거로 기록됩니다.",
+      );
+      if (!okGo) return;
+    }
+    await doConfirm(itemId);
+  };
+  const doConfirm = async (itemId: string) => {
     setBusy(itemId);
     try {
       const r = await post("/api/demo/judgment", {
@@ -628,9 +655,11 @@ export function JudgmentTable({
                   )}
                 </td>
                 <td className="num">
-                  {adj[r.itemId] && previewed[r.itemId]
-                    ? previewed[r.itemId]
-                    : r.finalQty}
+                  {errs[r.itemId]
+                    ? "—"
+                    : adj[r.itemId] && previewed[r.itemId]
+                      ? previewed[r.itemId]
+                      : r.finalQty}
                 </td>
                 {canViewCost && <td className="num">{fmt(r.unitCost)}</td>}
                 <td className="num sm">
@@ -661,7 +690,7 @@ export function JudgmentTable({
                             ? undefined
                             : "발주 대상이 아니거나 최종 수량이 0 — 가산분 또는 프로모션 근거가 필요합니다"
                       }
-                      onClick={() => confirm(r.itemId)}
+                      onClick={() => confirm(r.itemId, r)}
                     >
                       담당자 확인
                     </button>

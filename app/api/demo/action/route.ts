@@ -97,7 +97,10 @@ export async function POST(req: Request) {
     }
     if (action === "resume") {
       const [ord] = await db
-        .select({ status: schema.purchaseOrders.status })
+        .select({
+          status: schema.purchaseOrders.status,
+          failedStep: schema.purchaseOrders.failedStep,
+        })
         .from(schema.purchaseOrders)
         .where(eq(schema.purchaseOrders.id, orderId))
         .limit(1);
@@ -112,6 +115,26 @@ export async function POST(req: Request) {
           {
             ok: false,
             error: `${ord.status === "CANCELED" ? "취소된" : "완료된"} 발주는 재실행할 수 없습니다`,
+          },
+          { status: 409 },
+        );
+      }
+      // 재실행은 실패 단계가 있거나 중간 상태에서만 의미가 있다 —
+      // 반려(결재 대기) 건은 재실행이 아니라 재기안이 필요하다 (N24)
+      const RESUMABLE = new Set([
+        "PENDING_CONFIRM",
+        "ERP_REGISTERING",
+        "ERP_VERIFICATION_FAILED",
+        "MAIL_PENDING",
+        "PI_WAITING",
+        "ADVANCE_SCHEDULED",
+      ]);
+      if (ord.failedStep == null && !RESUMABLE.has(ord.status)) {
+        return Response.json(
+          {
+            ok: false,
+            error:
+              "재실행할 실패 단계가 없습니다 — 반려 건은 재기안하세요",
           },
           { status: 409 },
         );

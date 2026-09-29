@@ -32,7 +32,8 @@ describe.skipIf(!hasDb)("데모 시드 (실DB)", () => {
     expect(b.created).toBe(false); // 두 번째는 변경 없음
 
     const items = await db.select().from(schema.items);
-    const demo = items.filter((i) => i.sku.startsWith("DEMO-"));
+    // DEMO-<ts> 레거시 시드 품목은 제외 — 데모 설계 품목은 DEMO-NN만
+    const demo = items.filter((i) => /^DEMO-\d{2}$/.test(i.sku));
     expect(demo.length).toBeGreaterThanOrEqual(10);
     const factories = new Set(demo.map((i) => i.factoryId));
     expect(factories.size).toBe(2);

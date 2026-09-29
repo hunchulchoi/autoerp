@@ -23,6 +23,23 @@ export function sanitizeError(raw: string): string {
  * APP_BASE_URL이 있으면 현재 운영 호스트와 다른 링크를 모두 레거시로,
  * 없으면(클라이언트 번들) 알려진 레거시 호스트만 걸러낸다.
  */
+/**
+ * 감사 로그 detail JSON을 재귀 순회해 오류 필드(error·lastError)의
+ * 원시 메시지를 정제한다 — 서버 경로·errno가 모든 역할에 노출되지 않게 (N3″)
+ */
+export function sanitizeDetail<T>(v: T): T {
+  if (v == null || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map((x) => sanitizeDetail(x)) as T;
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    out[k] =
+      typeof val === "string" && /error|lastError|reason/i.test(k)
+        ? sanitizeError(val)
+        : sanitizeDetail(val);
+  }
+  return out as T;
+}
+
 const LEGACY_HOST_RE = /^(mock\.test|app\.demo|localhost|127\.0\.0\.1)(:\d+)?$/;
 
 export function isLegacyLink(href: string): boolean {

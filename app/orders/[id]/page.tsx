@@ -6,7 +6,7 @@ import { orderDetail } from "@/lib/demo-query";
 import { maskCostFields, canViewCost } from "@/lib/permissions";
 import { demoStorage } from "@/app/api/demo/_shared";
 import { fileMeta } from "@/lib/demo-files";
-import { sanitizeError, isLegacyLink } from "@/lib/error-text";
+import { sanitizeError, sanitizeDetail, isLegacyLink } from "@/lib/error-text";
 import { DEMO_ROLE_COOKIE } from "@/app/api/demo/_role";
 import {
   auditLabel,
@@ -416,7 +416,7 @@ export default async function OrderPage({
               {a.detail != null && (
                 <details className="sm">
                   <summary>상세</summary>
-                  <pre className="wrap-any">{JSON.stringify(a.detail)}</pre>
+                  <pre className="wrap-any">{JSON.stringify(sanitizeDetail(a.detail))}</pre>
                 </details>
               )}
             </li>

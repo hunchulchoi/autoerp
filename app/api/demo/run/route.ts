@@ -49,9 +49,30 @@ export async function POST(req: Request) {
   } catch {
     // 빈 body 허용 — 기본값으로 실행
   }
-  const scenario = SCENARIOS.includes(body.scenario as DemoScenario)
-    ? (body.scenario as DemoScenario)
-    : "normal";
+  // 알 수 없는 scenario는 조용한 기본값 대체가 아니라 400 — 오타 한 글자로
+  // 되돌릴 수 없는 전표가 생기는 걸 막는다 (N20)
+  if (
+    body.scenario !== undefined &&
+    !SCENARIOS.includes(body.scenario as DemoScenario)
+  ) {
+    return Response.json(
+      {
+        ok: false,
+        error: `알 수 없는 시나리오입니다 (${SCENARIOS.join("|")})`,
+      },
+      { status: 400 },
+    );
+  }
+  if (
+    body.autoApprove !== undefined &&
+    typeof body.autoApprove !== "boolean"
+  ) {
+    return Response.json(
+      { ok: false, error: "autoApprove는 true/false만 가능합니다" },
+      { status: 400 },
+    );
+  }
+  const scenario = (body.scenario as DemoScenario | undefined) ?? "normal";
 
   active += 1;
   if (!new Set(["cost_admin", "order_manager"]).has(getDemoRole(req))) {

@@ -57,8 +57,29 @@ export default async function Page() {
   ]);
   const masked = <T,>(v: T) => maskCostFields(v, role);
 
+  // 링크 호스트 설정 이상 경고 — 운영 배포가 Mock 호스트(localhost·app.demo·
+  // mock.test)로 링크를 만들면 수신자가 열 수 없다. 기동 경고로 노출한다
+  const badBaseUrl = (() => {
+    const b = process.env.APP_BASE_URL;
+    if (!b) return null;
+    try {
+      const h = new URL(b).host;
+      return /^(localhost|127\.0\.0\.1|mock\.test|app\.demo)(:\d+)?$/.test(h)
+        ? b
+        : null;
+    } catch {
+      return b;
+    }
+  })();
+
   return (
     <main>
+      {badBaseUrl && (
+        <div className="banner-err">
+          ⚠ APP_BASE_URL이 Mock 호스트({badBaseUrl})로 설정돼 있습니다 — 메일·
+          결재 링크가 수신자에게 열리지 않습니다. 운영 도메인으로 바꾸세요.
+        </div>
+      )}
       <header className="hero">
         <div className="hero-top">
           <div>

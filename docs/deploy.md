@@ -63,3 +63,11 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 - `DEMO_LINK_SECRET`·`DEMO_CALLBACK_SECRET` — 링크/콜백 서명 키 (미설정 시 데모 기본값)
 - Dockerfile은 Next.js 기준 템플릿. 다른 스택이면 수정 필요
 - `Dockerfile`이 `COPY /app/public`과 `COPY /app/assets`를 하므로 `public/`·`assets/` 디렉터리는 git에 파일이 있어야 한다 (현재 `robots.txt`, `fonts/NanumGothic.ttf`)
+
+
+## 테스트 DB 분리 (운영 오염 방지)
+
+- 테스트는 `TEST_DATABASE_URL`을 우선 사용한다. 미설정 시 `DATABASE_URL`로 떨어지며, 비로컬 호스트면 stderr 경고를 낸다.
+- 로컬 테스트 DB: `docker run -d --name autoerp-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=autoerp -p 127.0.0.1:5434:5432 postgres:17-alpine` 후 `DATABASE_URL=postgresql://postgres:dev@127.0.0.1:5434/autoerp npx drizzle-kit migrate`.
+- 운영 데모 DB(공유 dev.devfor.link/autoerp)에 실증 데이터를 넣으면 안 된다 — 운영 실증은 배포된 앱의 공개 API(`/api/demo/run`)만 사용한다.
+- `APP_BASE_URL`이 mock 호스트(localhost/app.demo/mock.test)면 홈 상단에 빨간 경고 배너가 뜬다.

@@ -461,4 +461,59 @@ describe("데모 API — 프로모션·리셋 라우트 (실DB)", () => {
     expect(body.ok).toBe(true);
     expect(typeof body.result.canceled).toBe("number");
   });
+
+  it("POST /api/demo/run — 알 수 없는 scenario는 400, 발주 생성 없음 (N20)", async () => {
+    const db = createDb(process.env.DATABASE_URL!);
+    const { POST } = await import("../app/api/demo/run/route");
+    const before = await db
+      .select({ id: schema.purchaseOrders.id })
+      .from(schema.purchaseOrders);
+    const res = await POST(
+      req("/api/demo/run", {
+        method: "POST",
+        body: JSON.stringify({ scenario: "bogus" }),
+        role: "cost_admin",
+      }),
+    );
+    expect(res.status).toBe(400);
+    const b = await res.json();
+    expect(b.error).toContain("알 수 없는 시나리오");
+    const after = await db
+      .select({ id: schema.purchaseOrders.id })
+      .from(schema.purchaseOrders);
+    expect(after.length).toBe(before.length); // 발주가 생기지 않았다
+    // autoApprove 비boolean도 400
+    const badBool = await POST(
+      req("/api/demo/run", {
+        method: "POST",
+        body: JSON.stringify({ autoApprove: "yes" }),
+        role: "cost_admin",
+      }),
+    );
+    expect(badBool.status).toBe(400);
+  });
+
+  it("POST /api/demo/action — 반려 건 resume은 409 '재기안하세요' (N24)", async () => {
+    const db = createDb(process.env.DATABASE_URL!);
+    const storage = createLocalFileStorage(
+      mkdtempSync(join(tmpdir(), "autoerp-test-")),
+    );
+    const { POST } = await import("../app/api/demo/action/route");
+    const s = await startDemoOrder(db, storage, {});
+    const post = (body: unknown) =>
+      POST(
+        req("/api/demo/action", {
+          method: "POST",
+          body: JSON.stringify(body),
+          role: "cost_admin",
+        }),
+      );
+    await post({ orderId: s.orderId, action: "submit", docType: "order" });
+    await post({
+      orderId: s.orderId, action: "reject", docType: "order", reason: "x",
+    });
+    const res = await post({ orderId: s.orderId, action: "resume" });
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toContain("재기안");
+  });
 });

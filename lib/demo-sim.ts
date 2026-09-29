@@ -430,7 +430,7 @@ export async function advanceDemo(
       } catch (e) {
         say(
           "공장 메일",
-          `발송 실패 → failedStep=MAIL_SEND — "재실행"으로 복구 (${e instanceof Error ? e.message : e})`,
+          `발송 실패 → 실패 단계: 공장 메일 발송 — "재실행"으로 복구 (${e instanceof Error ? e.message : e})`,
         );
         break;
       }
@@ -926,6 +926,10 @@ export async function createDemoOrder(
     }
   }
   if (!picked || !j) throw new Error("판정할 품목을 찾지 못했습니다");
+  // 음수 가산분은 명시 오류 — 규칙 위반 메시지와 혼동되지 않게 한다
+  if (opts.adjustmentQty != null && opts.adjustmentQty < 0) {
+    return { orderId: "", errors: ["가산분은 0 이상으로 입력하세요"] };
+  }
   if (j.errors.length) return { orderId: "", errors: j.errors };
 
   // 수요 근거 — 수동 가산분 또는 수락된 프로모션 수량(effAdj에 이미 반영됨).
@@ -991,6 +995,8 @@ export async function createDemoOrder(
         baseQty: j.baseQty,
         adjustmentQty: effAdj,
         finalQty: j.finalQty,
+        // 비대상 수동 발주 표시 — 가산 근거로 만든 건은 감사에 남긴다
+        manualNonTarget: j.isTarget ? undefined : true,
       },
     });
     if (effAdj !== 0) {
