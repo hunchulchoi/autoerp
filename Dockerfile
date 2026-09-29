@@ -19,6 +19,9 @@ COPY --from=build --chown=node:node /app/public ./public
 COPY --from=build --chown=node:node /app/assets ./assets
 COPY --from=build --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/package.json ./package.json
+# 데모 생성 파일 저장소 — named volume(autoerp-demo-files)이 마운트된다.
+# 미리 node 소유로 만들어두면 빈 볼륨 초기화 시 소유권이 복사된다
+RUN mkdir -p /app/data/demo-out && chown -R node:node /app/data
 USER node
 EXPOSE 3000
 CMD ["sh", "-c", "exec ./node_modules/.bin/next start"]
