@@ -61,6 +61,28 @@ export interface DemoSeedResult {
 }
 
 export async function ensureDemoSeed(db: Db): Promise<DemoSeedResult> {
+  // 선금 슬롯 카운터 재계산 — 취소·삭제·테스트 잔재로 먹힌 슬롯이
+  // 배정을 수십 일씩 미루는 오염을, 살아있는 발주 기준으로 되돌린다.
+  // (이 DB는 데모 전용 — 실운영 송금 쿼터가 아니다)
+  await db.execute(sql`
+    delete from advance_request_dates ad
+    where not exists (
+      select 1 from purchase_orders po
+      where po.advance_request_date = ad.request_date
+        and not (po.status = any ('{CLOSED,CANCELED}'))
+    )
+  `);
+  await db.execute(sql`
+    update advance_request_dates ad set used_count = sub.c
+    from (
+      select advance_request_date d, count(*) c
+      from purchase_orders
+      where advance_request_date is not null
+        and not (status = any ('{CLOSED,CANCELED}'))
+      group by 1
+    ) sub
+    where ad.request_date = sub.d and ad.used_count <> sub.c
+  `);
   // DEMOF 부재만으로 전체를 건너뛰면 과거 실행 잔재(공장만 있고 품목 없는
   // 상태 등)를 복구할 수 없다 — 기준정보는 항상 upsert하고, 이력성 데이터
   // (스냅샷·판매·프로모션)만 존재 여부를 따로 본다.
