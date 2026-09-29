@@ -135,12 +135,20 @@ export default async function MockApprovalPage({
           <ul className="sm">
             {events
               .sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime())
-              .map((e) => (
-                <li key={e.id}>
-                  {kst(e.receivedAt)} — {callbackEventLabel(e.event)}
-                  {e.processedAt ? " 처리됨" : " 처리 전"}
-                </li>
-              ))}
+              .map((e) => {
+                const reason = (
+                  e.payload as { reject_reason?: string } | null
+                )?.reject_reason;
+                return (
+                  <li key={e.id}>
+                    {kst(e.receivedAt)} — {callbackEventLabel(e.event)}
+                    {e.processedAt ? " 처리됨" : " 처리 전"}
+                    {reason && (
+                      <span className="err sm"> · 반려 사유: {reason}</span>
+                    )}
+                  </li>
+                );
+              })}
           </ul>
         )}
 

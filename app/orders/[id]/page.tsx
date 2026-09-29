@@ -6,6 +6,7 @@ import { orderDetail } from "@/lib/demo-query";
 import { maskCostFields, canViewCost } from "@/lib/permissions";
 import { demoStorage } from "@/app/api/demo/_shared";
 import { fileMeta } from "@/lib/demo-files";
+import { sanitizeError, isLegacyLink } from "@/lib/error-text";
 import { DEMO_ROLE_COOKIE } from "@/app/api/demo/_role";
 import {
   auditLabel,
@@ -13,6 +14,7 @@ import {
   callResultLabel,
   callbackEventLabel,
   docTypeLabel,
+  stepLabel,
   fileKindLabel,
   operationLabel,
   promoStatusLabel,
@@ -43,6 +45,12 @@ export default async function OrderPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
+  // 비UUID id는 바로 404 — DB 쿼리가 500로 새지 않게 한다
+  if (
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+  ) {
+    notFound();
+  }
   const jar = await cookies();
   const role = jar.get(DEMO_ROLE_COOKIE)?.value ?? "sales";
   const costOk = canViewCost(role);
@@ -119,18 +127,33 @@ export default async function OrderPage({
                   : `${fmt(o.advanceAmount)}원`}{" "}
                 {o.advanceRequestDate && `(${o.advanceRequestDate} 요청)`}
               </b>
-              {o.advanceRequestDate && (
-                <div className="muted sm">
-                  요청일 = PI 접수일 +30일 이내, 일 4건 한도로 자동 분산
-                </div>
-              )}
+              {o.advanceRequestDate &&
+                (() => {
+                  // 한도 초과 순연 여부 — 콜백 감사의 advanceRequestBase가
+                  // 실제 배정일과 다르면 일 4건 한도에 밀린 것이다
+                  const base = d.auditLogs
+                    .map((a) => (a.detail as { advanceRequestBase?: string } | null)?.advanceRequestBase)
+                    .filter(Boolean)
+                    .at(-1);
+                  return (
+                    <div className="muted sm">
+                      요청일 = PI 접수일 +{d.factory?.advanceDays ?? "?"}일
+                      이내(공장 조건), 일 4건 한도로 자동 분산
+                      {base && base !== o.advanceRequestDate && (
+                        <span className="badge badge-warn">
+                          {" "}한도 초과로 {base} → {o.advanceRequestDate} 순연
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
             </div>
           )}
           {o.failedStep && (
-            <div><span>실패 단계</span><b className="err">{o.failedStep}</b></div>
+            <div><span>실패 단계</span><b className="err">{stepLabel(o.failedStep)}</b></div>
           )}
           {o.lastError && (
-            <div><span>마지막 오류</span><b className="err sm wrap-any">{o.lastError}</b></div>
+            <div><span>마지막 오류</span><b className="err sm wrap-any">{sanitizeError(o.lastError)}</b></div>
           )}
         </div>
         <OrderActions
@@ -263,20 +286,31 @@ export default async function OrderPage({
               <span className="badge">{attemptStatusLabel(a.status)}</span>
               <code className="code-sm">시도 #{a.attemptNo}</code>
               {a.approvalId && <code className="code-sm">{a.approvalId}</code>}
-              {a.popupUrl && (
-                <a className="sm" href={a.popupUrl} target="_blank" rel="noreferrer">
-                  결재 문서 열기(Mock)
-                </a>
-              )}
+              {a.popupUrl &&
+                (isLegacyLink(a.popupUrl) ? (
+                  <span className="muted sm">결재 문서 (구버전 링크)</span>
+                ) : (
+                  <a className="sm" href={a.popupUrl} target="_blank" rel="noreferrer">
+                    결재 문서 열기(Mock)
+                  </a>
+                ))}
             </div>
             {a.events.length > 0 && (
               <ul className="sm">
-                {a.events.map((e) => (
-                  <li key={e.id}>
-                    {kst(e.receivedAt)} — {callbackEventLabel(e.event)} 콜백
-                    {e.processedAt ? " 처리됨" : " 처리 전"}
-                  </li>
-                ))}
+                {a.events.map((e) => {
+                  const reason = (
+                    e.payload as { reject_reason?: string } | null
+                  )?.reject_reason;
+                  return (
+                    <li key={e.id}>
+                      {kst(e.receivedAt)} — {callbackEventLabel(e.event)} 콜백
+                      {e.processedAt ? " 처리됨" : " 처리 전"}
+                      {reason && (
+                        <span className="err sm"> · 사유: {reason}</span>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>
@@ -297,7 +331,7 @@ export default async function OrderPage({
             {m.downloadLink && (
               <p className="sm wrap-any">
                 발주서 링크:{" "}
-                {/localhost|mock\.test/.test(m.downloadLink) ? (
+                {isLegacyLink(m.downloadLink) ? (
                   // 구버전 시뮬레이터가 기록한 내부 링크 — 클릭해도 열리지
                   // 않으므로 텍스트로만 보존한다
                   <span className="muted">
@@ -325,7 +359,9 @@ export default async function OrderPage({
                 <li key={f.id}>
                   {fileKindLabel(f.kind)}: {f.fileName}
                   {meta && ` (${meta.sizeKb}KB, sha256:${meta.sha256_12})`} —{" "}
-                  {costOk && f.s3Key ? (
+                  {f.s3Key && !meta ? (
+                    <span className="badge badge-err">파일 유실 — 재실행으로 재생성</span>
+                  ) : costOk && f.s3Key ? (
                     <a href={`/api/demo/file?key=${encodeURIComponent(f.s3Key)}`}>
                       다운로드
                     </a>

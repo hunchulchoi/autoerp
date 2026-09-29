@@ -155,7 +155,9 @@ export function renderOrderPdf(
       doc.fontSize(9);
       cells.forEach((cell, i) => {
         doc.text(cell, x, y, {
-          width: TABLE_COL_WIDTHS[i],
+          // 우정렬 셀은 너비 끝까지 쓰면 다음 열 머리글과 붙어 보인다 —
+          // 우측에 6pt 패딩을 둔다 (금액|비고 붙음 방지)
+          width: TABLE_COL_WIDTHS[i] - (RIGHT_ALIGNED.has(i) ? 6 : 0),
           align: RIGHT_ALIGNED.has(i) ? "right" : "left",
         });
         x += TABLE_COL_WIDTHS[i];

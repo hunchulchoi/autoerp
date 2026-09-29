@@ -1,0 +1,44 @@
+/**
+ * 서버 원시 오류 메시지를 사용자용 한국어 문구로 정제한다.
+ * 파일 경로·errno·SQL 조각이 화면에 노출되지 않게 한다 (N3′).
+ */
+export function sanitizeError(raw: string): string {
+  const m = raw;
+  if (/EACCES|permission denied/i.test(m))
+    return "파일 저장 권한 오류 — 저장소 설정을 확인하세요";
+  if (/ENOENT|no such file/i.test(m)) return "파일을 찾을 수 없습니다";
+  if (/ETIMEDOUT|timed? ?out/i.test(m)) return "호출 시간 초과 — 재실행하세요";
+  if (/ECONNREFUSED/i.test(m)) return "연결 거부 — 대상 시스템 상태를 확인하세요";
+  if (/Failed query:|violates .* constraint|duplicate key/i.test(m))
+    return "데이터 처리 오류 — 서버 로그를 확인하세요";
+  return m
+    .replace(/'[\\/][^']*'/g, "'<경로>'")
+    .replace(/[\\/][\w.\/-]+/g, "<경로>")
+    .slice(0, 200);
+}
+
+/**
+ * 레거시 링크 판별 — 과거 Mock이 기록한 mock.test·app.demo·localhost
+ * 링크는 클릭해도 열리지 않으므로 비활성 처리 대상이다 (N13′).
+ * APP_BASE_URL이 있으면 현재 운영 호스트와 다른 링크를 모두 레거시로,
+ * 없으면(클라이언트 번들) 알려진 레거시 호스트만 걸러낸다.
+ */
+const LEGACY_HOST_RE = /^(mock\.test|app\.demo|localhost|127\.0\.0\.1)(:\d+)?$/;
+
+export function isLegacyLink(href: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(href);
+  } catch {
+    return false; // 상대 경로·파싱 불가는 현행 링크로 취급
+  }
+  const base = process.env.APP_BASE_URL;
+  if (base) {
+    try {
+      return u.host !== new URL(base).host;
+    } catch {
+      return LEGACY_HOST_RE.test(u.host);
+    }
+  }
+  return LEGACY_HOST_RE.test(u.host);
+}

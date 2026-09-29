@@ -52,16 +52,19 @@ export function OrderActions({
     }
   };
 
+  // 취소·종결 건은 failedStep이 남아 있어도 재실행 불가 (서버도 409로 거부)
   const resumable =
-    failedStep != null ||
-    [
-      "PENDING_CONFIRM",
-      "ERP_REGISTERING",
-      "ERP_VERIFICATION_FAILED",
-      "MAIL_PENDING",
-      "PI_WAITING",
-      "ADVANCE_SCHEDULED",
-    ].includes(status);
+    status !== "CANCELED" &&
+    status !== "CLOSED" &&
+    (failedStep != null ||
+      [
+        "PENDING_CONFIRM",
+        "ERP_REGISTERING",
+        "ERP_VERIFICATION_FAILED",
+        "MAIL_PENDING",
+        "PI_WAITING",
+        "ADVANCE_SCHEDULED",
+      ].includes(status));
 
   return (
     <div className="order-actions">

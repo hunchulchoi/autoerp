@@ -203,6 +203,61 @@ describe.skipIf(!hasDb)("데모 API — 역할·조치·조회 라우트 (실DB)
       "sales",
     );
     expect(denied.status).toBe(403);
+
+    // 비UUID orderId — SQL이 아니라 400 (N9′)
+    const badId = await post({
+      orderId: "nope", action: "approve", docType: "order",
+    });
+    expect(badId.status).toBe(400);
+    const badBody = await badId.json();
+    expect(badBody.error).toContain("형식");
+    expect(JSON.stringify(badBody)).not.toContain("Failed query");
+
+    // 없는 UUID → 404
+    const ghost = await post({
+      orderId: "00000000-0000-4000-8000-000000000000",
+      action: "approve", docType: "order",
+    });
+    expect(ghost.status).toBe(404);
+
+    // 시도가 아직 없는 docType → 404 "문서가 아직 없습니다" (N9′)
+    // (pi_seal은 이미 기안됐으므로 409가 정상 — advance는 아직 없음)
+    const noAttempt = await post({
+      orderId: s.orderId, action: "approve", docType: "advance",
+    });
+    expect(noAttempt.status).toBe(404);
+    expect((await noAttempt.json()).error).toContain("결재 문서가 아직 없습니다");
+  });
+
+  it("POST /api/demo/action — CANCELED 건 재실행은 409, 반려 문서 재반려는 사유 맞는 문구 (N6′·N16)", async () => {
+    const { POST } = await import("../app/api/demo/action/route");
+    const s = await startDemoOrder(db, storage, {});
+    const post = (body: unknown) =>
+      POST(
+        req("/api/demo/action", {
+          method: "POST",
+          body: JSON.stringify(body),
+          role: "cost_admin",
+        }),
+      );
+    // 상신 → 반려 → 같은 문서에 재반려는 "이미 반려" 문구
+    await post({ orderId: s.orderId, action: "submit", docType: "order" });
+    const rej = await post({
+      orderId: s.orderId, action: "reject", docType: "order",
+      reason: "테스트 반려 사유",
+    });
+    expect((await rej.json()).result.status).toBe("APPROVAL_REJECTED");
+    const reRej = await post({
+      orderId: s.orderId, action: "reject", docType: "order",
+    });
+    expect(reRej.status).toBe(409);
+    expect((await reRej.json()).error).toContain("이미 반려된 문서");
+    // CANCELED 건 재실행 — 409
+    const { resetDemoData } = await import("../lib/demo-seed");
+    await resetDemoData(db);
+    const resume = await post({ orderId: s.orderId, action: "resume" });
+    expect(resume.status).toBe(409);
+    expect((await resume.json()).error).toContain("취소된 발주");
   });
 
   it("POST /api/demo/action — 반려 건 approve는 409 + 상태 유지 (B1)", async () => {

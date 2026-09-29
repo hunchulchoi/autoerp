@@ -1,4 +1,5 @@
-import { createDb } from "@/db";
+import { createDb, schema } from "@/db";
+import { eq } from "drizzle-orm";
 import {
   ApprovalStateError,
   decideApproval,
@@ -51,6 +52,16 @@ export async function POST(req: Request) {
       { status: 400 },
     );
   }
+  if (
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      orderId,
+    )
+  ) {
+    return Response.json(
+      { ok: false, error: "orderId 형식이 올바르지 않습니다" },
+      { status: 400 },
+    );
+  }
   if (!ACTION_ROLES.has(role)) {
     return Response.json(
       {
@@ -85,6 +96,26 @@ export async function POST(req: Request) {
       return maskedJson(req, { ok: true, result });
     }
     if (action === "resume") {
+      const [ord] = await db
+        .select({ status: schema.purchaseOrders.status })
+        .from(schema.purchaseOrders)
+        .where(eq(schema.purchaseOrders.id, orderId))
+        .limit(1);
+      if (!ord) {
+        return Response.json(
+          { ok: false, error: "발주 건을 찾을 수 없습니다" },
+          { status: 404 },
+        );
+      }
+      if (ord.status === "CANCELED" || ord.status === "CLOSED") {
+        return Response.json(
+          {
+            ok: false,
+            error: `${ord.status === "CANCELED" ? "취소된" : "완료된"} 발주는 재실행할 수 없습니다`,
+          },
+          { status: 409 },
+        );
+      }
       return maskedJson(req, {
         ok: true,
         result: await resumeDemoOrder(db, storage, orderId, {
@@ -118,6 +149,17 @@ export async function POST(req: Request) {
     if (msg.includes("데모 발주")) {
       return Response.json({ ok: false, error: msg }, { status: 403 });
     }
-    return Response.json({ ok: false, error: msg }, { status: 500 });
+    if (msg.startsWith("결재 시도를 찾을 수 없습니다")) {
+      return Response.json(
+        { ok: false, error: "해당 결재 문서가 아직 없습니다" },
+        { status: 404 },
+      );
+    }
+    // 내부 오류는 SQL·스택을 노출하지 않는다
+    console.error("action route error:", e);
+    return Response.json(
+      { ok: false, error: "처리 중 오류가 발생했습니다" },
+      { status: 500 },
+    );
   }
 }

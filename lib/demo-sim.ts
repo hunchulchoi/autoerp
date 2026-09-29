@@ -642,7 +642,9 @@ export async function decideApproval(
       },
     });
     throw new ApprovalStateError(
-      "반려된 결재는 승인할 수 없습니다. 재기안 후 다시 결재하세요.",
+      decision === "reject"
+        ? "이미 반려된 문서입니다. 재기안 후 다시 결재하세요."
+        : "반려된 결재는 승인할 수 없습니다. 재기안 후 다시 결재하세요.",
     );
   }
   if (att.status === "approved") {
@@ -777,7 +779,13 @@ export async function redraftDemoOrder(
     draftOpts(publicBaseUrl),
     (await getManager(db)).id,
   );
-  steps.push({ label: "재기안", detail: `${docType} 문서 재기안 → 결재 대기` });
+  const dtLabel =
+    docType === "order"
+      ? "발주 품의"
+      : docType === "pi_seal"
+        ? "PI 명판 날인"
+        : "선금 지급 요청";
+  steps.push({ label: "재기안", detail: `${dtLabel} 문서 재기안 → 결재 대기` });
   const cur = await getOrder(db, orderId);
   return {
     orderId,

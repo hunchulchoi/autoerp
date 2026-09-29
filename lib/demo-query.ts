@@ -57,6 +57,8 @@ export interface JudgmentRow {
     requestedByName: string | null;
     createdAt: Date;
     respondedAt: Date | null;
+    /** 이미 발주에 연결(소비)된 경우 발주번호 */
+    linkedOrderNo: string | null;
   } | null;
 }
 
@@ -69,22 +71,34 @@ export async function judgmentGrid(db: DbLike): Promise<JudgmentRow[]> {
     .where(sql`${schema.items.sku} ~ '^DEMO-[0-9]{2}$'`)
     .orderBy(schema.items.sku);
   const promos = await db
-    .select({ promo: schema.promotionRequests, requester: schema.users })
+    .select({
+      promo: schema.promotionRequests,
+      requester: schema.users,
+      orderNo: schema.purchaseOrders.orderNo,
+    })
     .from(schema.promotionRequests)
     .leftJoin(
       schema.users,
       eq(schema.promotionRequests.requestedBy, schema.users.id),
     )
+    .leftJoin(
+      schema.purchaseOrders,
+      eq(schema.promotionRequests.orderId, schema.purchaseOrders.id),
+    )
     .orderBy(desc(schema.promotionRequests.createdAt));
   const promoByItem = new Map<
     string,
-    (typeof promos)[number]["promo"] & { requesterName: string | null }
+    (typeof promos)[number]["promo"] & {
+      requesterName: string | null;
+      linkedOrderNo: string | null;
+    }
   >();
-  for (const { promo, requester } of promos)
+  for (const { promo, requester, orderNo } of promos)
     if (!promoByItem.has(promo.itemId))
       promoByItem.set(promo.itemId, {
         ...promo,
         requesterName: requester?.name ?? null,
+        linkedOrderNo: orderNo,
       });
 
   const out: JudgmentRow[] = [];
@@ -135,7 +149,7 @@ export async function judgmentGrid(db: DbLike): Promise<JudgmentRow[]> {
       lineAmount: j.lineAmount,
       effectiveAdj: effAdj,
       effectiveFinalQty: je.finalQty,
-      effectiveErrors: effAdj ? je.errors : [],
+      effectiveErrors: effAdj ? localizeQtyErrors(je.errors) : [],
       promotion: promo
         ? {
             id: promo.id,
@@ -146,6 +160,7 @@ export async function judgmentGrid(db: DbLike): Promise<JudgmentRow[]> {
             requestedByName: promo.requesterName,
             createdAt: promo.createdAt,
             respondedAt: promo.respondedAt,
+            linkedOrderNo: promo.linkedOrderNo ?? null,
           }
         : null,
     });
@@ -158,7 +173,7 @@ export function localizeQtyErrors(errors: string[]): string[] {
   return errors.map((e) => {
     let m = /not a multiple of orderUnit\((\d+)\)/.exec(e);
     if (m) return `최종 수량은 발주단위 ${m[1]}의 배수로 입력하세요`;
-    m = /finalQty\((\d+)\) < minOrderQty\((\d+)\)/.exec(e);
+    m = /finalQty\((-?\d+)\) < minOrderQty\((\d+)\)/.exec(e);
     if (m) return `최종 수량 ${m[1]}이 최소발주수량 ${m[2]} 미만입니다`;
     if (/must be an integer/.test(e)) return "가산 수량은 정수로 입력하세요";
     return e;
@@ -309,7 +324,7 @@ export async function orderDetail(
     .from(schema.approvalAttempts)
     .where(eq(schema.approvalAttempts.orderId, orderId))
     .orderBy(
-      schema.approvalAttempts.docType,
+      schema.approvalAttempts.createdAt,
       schema.approvalAttempts.attemptNo,
     );
   const events = attempts.length
@@ -423,7 +438,11 @@ export async function orderDetail(
       verify: verifyCall
         ? {
             request: verifyCall.requestSummary,
-            response: verifyCall.responseSummary,
+            // 저장본 원본이 감사에 있으면 요약본 대신 그걸 보여준다 —
+            // 요약본의 "[N items]"로는 대조표 근거를 눈으로 확인 못 함(N15)
+            response: storedData
+              ? { Data: storedData }
+              : verifyCall.responseSummary,
             calledAt: verifyCall.createdAt,
             statusCode: verifyCall.statusCode,
             durationMs: verifyCall.durationMs,

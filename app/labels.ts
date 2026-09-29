@@ -122,6 +122,11 @@ export const OPERATION_LABEL: Record<string, string> = {
   "approval.draft.pi_seal": "PI 날인 기안",
   "approval.draft.advance": "선금 기안",
   "mail.send": "공장 메일 발송",
+  "approval.notify": "결재 진행 통지",
+  "approval.callback_verify": "결재 콜백 검증",
+  "approval.status_refetch": "결재 상태 재조회",
+  "auth.zone": "ERP 인증(도메인)",
+  "auth.login": "ERP 인증(로그인)",
 };
 
 /** 외부 호출 결과 → 표시용 HTTP 코드/라벨 */

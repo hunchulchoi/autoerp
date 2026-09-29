@@ -15,22 +15,10 @@ import {
   attemptStatusLabel,
 } from "./labels";
 import { kst } from "./time";
+import { sanitizeError, isLegacyLink } from "@/lib/error-text";
 
 type Json = Record<string, unknown> | null;
 
-/** 서버 원시 오류에서 경로·시스템 토큰을 걸러 사용자용 문구로 정제한다 */
-function sanitizeError(raw: string): string {
-  let m = raw;
-  if (/EACCES|permission denied/i.test(m))
-    return "파일 저장 권한 오류 — 저장소 설정을 확인하세요";
-  if (/ENOENT|no such file/i.test(m)) return "파일을 찾을 수 없습니다";
-  if (/ETIMEDOUT|timed? ?out/i.test(m)) return "호출 시간 초과 — 재실행하세요";
-  if (/ECONNREFUSED/i.test(m)) return "연결 거부 — 대상 시스템 상태를 확인하세요";
-  return m
-    .replace(/'[\\/][^']*'/g, "'<경로>'")
-    .replace(/[\\/][\w.\/-]+/g, "<경로>")
-    .slice(0, 200);
-}
 
 async function post(url: string, body: unknown) {
   const res = await fetch(url, {
@@ -339,7 +327,14 @@ export function PendingPanel({
                 {attemptStatusLabel(p.awaiting.attemptStatus)} ·{" "}
                 문서 {p.awaiting.approvalId}
                 {p.awaiting.popupUrl && (
-                  <> · <a href={p.awaiting.popupUrl} target="_blank" rel="noreferrer">결재 문서 열기(Mock)</a></>
+                  <>
+                    {" "}·{" "}
+                    {isLegacyLink(p.awaiting.popupUrl) ? (
+                      <span className="muted sm">결재 문서 (구버전 링크)</span>
+                    ) : (
+                      <a href={p.awaiting.popupUrl} target="_blank" rel="noreferrer">결재 문서 열기(Mock)</a>
+                    )}
+                  </>
                 )}
               </p>
             )}
@@ -446,6 +441,7 @@ export interface JudgmentRow {
     requestedByName: string | null;
     createdAt: string | Date;
     respondedAt: string | Date | null;
+    linkedOrderNo: string | null;
   } | null;
 }
 
@@ -593,8 +589,10 @@ export function JudgmentTable({
                     <details className="promo">
                       <summary className="sm">
                         프로모션 +{fmt(r.promotion.qty)}{" "}
-                        <span className={`badge ${r.promotion.status === "accepted" ? "badge-on" : r.promotion.status === "rejected" ? "badge-err" : "badge-warn"}`}>
-                          {promoStatusLabel(r.promotion.status)}
+                        <span className={`badge ${r.promotion.status === "accepted" && !r.promotion.linkedOrderNo ? "badge-on" : r.promotion.status === "rejected" ? "badge-err" : "badge-warn"}`}>
+                          {r.promotion.linkedOrderNo
+                            ? `사용됨 — ${r.promotion.linkedOrderNo}`
+                            : promoStatusLabel(r.promotion.status)}
                         </span>
                       </summary>
                       <div className="sm">
