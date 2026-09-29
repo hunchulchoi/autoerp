@@ -34,8 +34,9 @@ export async function POST(req: Request) {
     resetDemoMocks();
     return Response.json({ ok: true, result });
   } catch (e) {
+    console.error("demo reset route error:", e);
     return Response.json(
-      { ok: false, error: e instanceof Error ? e.message : String(e) },
+      { ok: false, error: "처리 중 오류가 발생했습니다" },
       { status: 500 },
     );
   }

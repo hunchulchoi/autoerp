@@ -388,7 +388,12 @@ export function PendingPanel({
                   </button>
                 </>
               )}
-              {p.status.endsWith("_REJECTED") && (
+              {/* 재기안 — 반려 건 또는 취소·삭제로 종결된 시도가 있는 기안 상태 */}
+              {(p.status.endsWith("_REJECTED") ||
+                (p.awaiting &&
+                  ["canceled", "deleted"].includes(
+                    p.awaiting.attemptStatus,
+                  ))) && (
                 <button
                   disabled={busy != null || !canAct}
                   onClick={() => act(p.orderId, "redraft")}
@@ -396,10 +401,11 @@ export function PendingPanel({
                   재기안
                 </button>
               )}
+              {/* 재실행 — 서버와 같은 규칙: 비종결·비결재대기 상태 */}
               {(p.failedStep ||
-                ["PENDING_CONFIRM", "ERP_REGISTERING", "ERP_VERIFICATION_FAILED", "MAIL_PENDING", "PI_WAITING"].includes(
-                  p.status,
-                )) && (
+                !/_(DRAFTED|IN_PROGRESS|REJECTED)$/.test(p.status)) &&
+                p.status !== "CANCELED" &&
+                p.status !== "CLOSED" && (
                 <button
                   disabled={busy != null || !canAct}
                   onClick={() => act(p.orderId, "resume")}

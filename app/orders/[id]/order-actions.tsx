@@ -52,19 +52,11 @@ export function OrderActions({
     }
   };
 
-  // 취소·종결 건은 failedStep이 남아 있어도 재실행 불가 (서버도 409로 거부)
+  // 서버와 같은 규칙 — 비종결·비결재대기 상태거나 실패 단계가 있으면 재실행
   const resumable =
     status !== "CANCELED" &&
     status !== "CLOSED" &&
-    (failedStep != null ||
-      [
-        "PENDING_CONFIRM",
-        "ERP_REGISTERING",
-        "ERP_VERIFICATION_FAILED",
-        "MAIL_PENDING",
-        "PI_WAITING",
-        "ADVANCE_SCHEDULED",
-      ].includes(status));
+    (failedStep != null || !/_(DRAFTED|IN_PROGRESS|REJECTED)$/.test(status));
 
   return (
     <div className="order-actions">
@@ -102,7 +94,10 @@ export function OrderActions({
           </button>
         </>
       )}
-      {rejected && (
+      {/* 반려 또는 취소·삭제로 종결된 시도의 기안 상태 → 재기안 */}
+      {(rejected ||
+        (awaitingDoc != null &&
+          ["canceled", "deleted"].includes(attemptStatus ?? ""))) && (
         <button disabled={busy || !canAct} onClick={() => act("redraft")}>
           재기안
         </button>

@@ -4,8 +4,10 @@
  */
 import { asc, and, desc, eq, inArray, sql } from "drizzle-orm";
 import { schema, type Db } from "../db";
-import { judge } from "./order-judgment";
+import { judge, localizeQtyErrors } from "./order-judgment";
 import { reconcileImport } from "./sales";
+export { localizeQtyErrors };
+import { sanitizeDetail, sanitizeError } from "./error-text";
 import {
   advanceDemo,
   computeJudgmentInput,
@@ -166,18 +168,6 @@ export async function judgmentGrid(db: DbLike): Promise<JudgmentRow[]> {
     });
   }
   return out;
-}
-
-/** judge()의 기술적 오류 문구를 사용자용 한국어로 변환 */
-export function localizeQtyErrors(errors: string[]): string[] {
-  return errors.map((e) => {
-    let m = /not a multiple of orderUnit\((\d+)\)/.exec(e);
-    if (m) return `최종 수량은 발주단위 ${m[1]}의 배수로 입력하세요`;
-    m = /finalQty\((-?\d+)\) < minOrderQty\((\d+)\)/.exec(e);
-    if (m) return `최종 수량 ${m[1]}이 최소발주수량 ${m[2]} 미만입니다`;
-    if (/must be an integer/.test(e)) return "가산 수량은 정수로 입력하세요";
-    return e;
-  });
 }
 
 /** 가산분 입력 검증 — 저장 없이 judge() 결과만 돌려준다 */
@@ -413,7 +403,10 @@ export async function orderDetail(
     : null;
 
   return {
-    order,
+    order: {
+      ...order,
+      lastError: order.lastError ? sanitizeError(order.lastError) : null,
+    },
     lines: lines.map((l) => ({ ...l.line, sku: l.sku, itemName: l.itemName })),
     factory: factory ?? null,
     approvals: attempts.map((a) => ({
@@ -430,8 +423,15 @@ export async function orderDetail(
       events: eventsBy.get(a.id) ?? [],
     })),
     externalCalls,
-    auditLogs,
-    mails,
+    // 감사 detail의 오류 필드는 정제 — 서버 경로·errno가 API에 노출되지 않게
+    auditLogs: auditLogs.map((a) => ({
+      ...a,
+      detail: a.detail != null ? sanitizeDetail(a.detail) : a.detail,
+    })),
+    mails: mails.map((m) => ({
+      ...m,
+      error: m.error ? sanitizeError(m.error) : m.error,
+    })),
     files,
     promotions,
     verification,
@@ -617,8 +617,8 @@ export async function pendingWork(
     const st = o.status as OrderStatus;
     const needsWork = PENDING_STATUSES.includes(st) || o.failedStep != null;
     if (!needsWork) continue;
-    // 취소된 건은 조치 대상이 아니다 — 실패 단계가 남아 있어도 제외
-    if (st === "CANCELED") continue;
+    // 취소·종결 건은 조치 대상이 아니다 — 실패 단계가 남아 있어도 제외
+    if (st === "CANCELED" || st === "CLOSED") continue;
     // 반려 사유는 approval.rejected 감사의 최신 reason
     let rejectReason: string | null = null;
     if (st.endsWith("_REJECTED")) {
@@ -684,7 +684,8 @@ export async function pendingWork(
       orderNo: o.orderNo,
       status: st,
       failedStep: o.failedStep,
-      lastError: o.lastError,
+      // API 응답 단계에서도 정제 — JSON을 직접 읽는 호출자에게도 원문 미노출
+      lastError: o.lastError ? sanitizeError(o.lastError) : null,
       rejectReason,
       awaiting,
       createdAt: o.createdAt,

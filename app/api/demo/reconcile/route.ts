@@ -12,8 +12,9 @@ export async function GET(req: Request) {
     await ensureDemoSeed(db);
     return maskedJson(req, { ok: true, ...(await reconcileView(db)) });
   } catch (e) {
+    console.error("demo reconcile route error:", e);
     return Response.json(
-      { ok: false, error: e instanceof Error ? e.message : String(e) },
+      { ok: false, error: "처리 중 오류가 발생했습니다" },
       { status: 500 },
     );
   }

@@ -25,6 +25,8 @@ import {
   type CallbackQuery,
 } from "./approval-callback";
 import { sendFactoryMail } from "./factory-mail";
+import { sanitizeError } from "./error-text";
+import { localizeQtyErrors } from "./order-judgment";
 import { ingestPiMail } from "./pi-receive";
 import { HiworksAdapter } from "./hiworks";
 import { EcountAdapter } from "./ecount";
@@ -430,7 +432,7 @@ export async function advanceDemo(
       } catch (e) {
         say(
           "공장 메일",
-          `발송 실패 → 실패 단계: 공장 메일 발송 — "재실행"으로 복구. 메일 게이트웨이 오류(HTTP 500) — 원문은 외부 호출 이력 참조`,
+          `발송 실패 → 실패 단계: 공장 메일 발송 — "재실행"으로 복구. ${sanitizeError(e instanceof Error ? e.message : String(e))}`,
         );
         break;
       }
@@ -757,14 +759,14 @@ export async function redraftDemoOrder(
   const docType = DRAFTED_DOC[order.status as OrderStatus];
   const isRejected = (order.status as string).endsWith("_REJECTED");
   if (!docType) {
-    throw new Error(`반려·기안 상태가 아닙니다: ${order.status}`);
+    throw new ApprovalStateError(`반려·기안 상태가 아닙니다: ${order.status}`);
   }
   if (!isRejected) {
     // 취소·삭제 콜백으로 *_DRAFTED에 되돌아온 건 — 최신 시도가 종결됐을
     // 때만 새 기안을 허용한다 (진행 중 시도가 있으면 재기안 불가)
     const att = await latestAttempt(db, orderId, docType);
     if (att && !["canceled", "deleted", "rejected"].includes(att.status)) {
-      throw new Error(
+      throw new ApprovalStateError(
         `진행 중인 결재 시도가 있습니다 (시도 상태: ${att.status}) — 상신/결재하세요`,
       );
     }
@@ -1019,7 +1021,7 @@ export async function createDemoOrder(
     `${picked.item.sku}: 가용 ${avail} + 기발주 ${openQty} − 월평균 ${monthlyAvg} × ${picked.item.coefficient} = ${j.balance} → ` +
       (j.isTarget
         ? `발주 대상, 발주량=${j.finalQty}`
-        : `대상 아님 — 가산분 ${opts.adjustmentQty}으로 수동 발주, 발주량=${j.finalQty}`),
+        : `대상 아님 — 가산분 ${effAdj}으로 수동 발주, 발주량=${j.finalQty}`),
   );
   return { orderId: order.id, errors: [] };
 }
@@ -1055,7 +1057,7 @@ export async function startDemoOrder(
       steps,
       awaiting: null,
       rejected: true,
-      rejectionReason: created.errors.join("; "),
+      rejectionReason: localizeQtyErrors(created.errors).join("; "),
     };
   }
   const order = await getOrder(db, created.orderId);

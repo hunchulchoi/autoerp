@@ -42,6 +42,16 @@ export async function POST(req: Request) {
       { status: 400 },
     );
   }
+  if (
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      body.id,
+    )
+  ) {
+    return Response.json(
+      { ok: false, error: "id 형식이 올바르지 않습니다" },
+      { status: 400 },
+    );
+  }
   const db = createDb();
   // 데모 공장 품목의 요청만 — 비데모 프로모션은 응답할 수 없다
   const [row] = await db

@@ -119,31 +119,17 @@ export async function POST(req: Request) {
           { status: 409 },
         );
       }
-      // 재실행은 실패 단계가 있거나 중간 상태에서만 의미가 있다 —
-      // 반려(결재 대기) 건은 재실행이 아니라 재기안이 필요하다 (N24)
-      const RESUMABLE = new Set([
-        "PENDING_CONFIRM",
-        "ERP_REGISTERING",
-        "ERP_VERIFICATION_FAILED",
-        "MAIL_PENDING",
-        "PI_WAITING",
-        "ADVANCE_SCHEDULED",
-      ]);
-      if (ord.failedStep == null && !RESUMABLE.has(ord.status)) {
-        // 상태에 맞는 안내 — 반려는 재기안, 결재 대기는 결재 진행 안내
-        const hint =
-          ord.status === "APPROVAL_REJECTED"
-            ? "반려 건은 재기안하세요"
-            : ord.status.startsWith("APPROVAL") ||
-                ord.status === "SEAL_DRAFTED" ||
-                ord.status === "ADVANCE_DRAFTED"
-              ? "결재 진행 중입니다 — 결재 대기 카드에서 상신·승인하세요"
-              : "재실행할 단계가 없습니다";
+      // 결재 대기(_DRAFTED/_IN_PROGRESS)·반려 건은 재실행이 아니라
+      // 결재 조치/재기안이 필요하다 — 그 외 중간 상태는 재실행 가능 (N24)
+      if (
+        ord.failedStep == null &&
+        /_(DRAFTED|IN_PROGRESS|REJECTED)$/.test(ord.status)
+      ) {
+        const hint = ord.status.endsWith("_REJECTED")
+          ? "반려 건은 재기안하세요"
+          : "결재 진행 중입니다 — 결재 대기 카드에서 상신·승인하세요";
         return Response.json(
-          {
-            ok: false,
-            error: `재실행할 실패 단계가 없습니다 — ${hint}`,
-          },
+          { ok: false, error: `재실행할 실패 단계가 없습니다 — ${hint}` },
           { status: 409 },
         );
       }

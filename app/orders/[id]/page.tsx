@@ -368,11 +368,14 @@ export default async function OrderPage({
           <ul className="sm">
             {d.files.map((f) => {
               const meta = fileMetas.find((x) => x.fileId === f.id);
+              // 비마스킹 원본 기준 — 비원가 역할은 s3Key가 마스킹돼도
+              // 유실 여부는 표시한다
+              const hasKey = detail.files.find((x) => x.id === f.id)?.s3Key;
               return (
                 <li key={f.id}>
                   {fileKindLabel(f.kind)}: {f.fileName}
                   {meta && ` (${meta.sizeKb}KB, sha256:${meta.sha256_12})`} —{" "}
-                  {f.s3Key && !meta ? (
+                  {hasKey && !meta ? (
                     <span className="badge badge-err">파일 유실 — 재실행으로 재생성</span>
                   ) : costOk && f.s3Key ? (
                     <a href={`/api/demo/file?key=${encodeURIComponent(f.s3Key)}`}>

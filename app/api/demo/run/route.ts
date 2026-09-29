@@ -73,8 +73,28 @@ export async function POST(req: Request) {
     );
   }
   const scenario = (body.scenario as DemoScenario | undefined) ?? "normal";
+  if (
+    body.itemId !== undefined &&
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      body.itemId,
+    )
+  ) {
+    return Response.json(
+      { ok: false, error: "itemId 형식이 올바르지 않습니다" },
+      { status: 400 },
+    );
+  }
+  if (
+    body.adjustmentQty !== undefined &&
+    (typeof body.adjustmentQty !== "number" ||
+      !Number.isInteger(body.adjustmentQty))
+  ) {
+    return Response.json(
+      { ok: false, error: "adjustmentQty는 정수만 가능합니다" },
+      { status: 400 },
+    );
+  }
 
-  active += 1;
   if (!new Set(["cost_admin", "order_manager"]).has(getDemoRole(req))) {
     return Response.json(
       {
@@ -85,6 +105,7 @@ export async function POST(req: Request) {
       { status: 403 },
     );
   }
+  active += 1; // 역할 체크 통과 후에만 점유 — 403 early return의 카운터 누수 방지
   try {
     const db = createDb();
     const result = await startDemoOrder(db, demoStorage(), {
@@ -96,8 +117,9 @@ export async function POST(req: Request) {
     });
     return maskedJson(req, { ok: true, result });
   } catch (e) {
+    console.error("demo run error:", e);
     return Response.json(
-      { ok: false, error: e instanceof Error ? e.message : String(e) },
+      { ok: false, error: "처리 중 오류가 발생했습니다" },
       { status: 500 },
     );
   } finally {

@@ -11,8 +11,9 @@ export async function GET(req: Request) {
     const orders = await listDemoOrders(db, 10);
     return maskedJson(req, { ok: true, orders });
   } catch (e) {
+    console.error("demo orders route error:", e);
     return Response.json(
-      { ok: false, error: e instanceof Error ? e.message : String(e) },
+      { ok: false, error: "처리 중 오류가 발생했습니다" },
       { status: 500 },
     );
   }

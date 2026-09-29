@@ -127,6 +127,18 @@ export function applyAdjustment(
  * 빼면 재판정이 같은 물량을 중복 발주한다.
  * DRAFT·PENDING_CONFIRM은 아직 ERP에 전표가 없으므로 제외.
  */
+/** judge()의 기술적 오류 문구를 사용자용 한국어로 변환 */
+export function localizeQtyErrors(errors: string[]): string[] {
+  return errors.map((e) => {
+    let m = /not a multiple of orderUnit\((\d+)\)/.exec(e);
+    if (m) return `최종 수량은 발주단위 ${m[1]}의 배수로 입력하세요`;
+    m = /finalQty\((-?\d+)\) < minOrderQty\((\d+)\)/.exec(e);
+    if (m) return `최종 수량 ${m[1]}이 최소발주수량 ${m[2]} 미만입니다`;
+    if (/must be an integer/.test(e)) return "가산 수량은 정수로 입력하세요";
+    return e;
+  });
+}
+
 export const OPEN_ORDER_STATUSES: ReadonlySet<OrderStatus> = new Set([
   "CONFIRMED",
   "ERP_REGISTERING",
