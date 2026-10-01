@@ -149,12 +149,13 @@ export function DemoRunner({ canAct }: { canAct: boolean }) {
   };
 
   return (
-    <div className="card">
-      <h2>① 데모 발주 실행</h2>
+    <section className="card" id="run" aria-labelledby="run-title">
+      <p className="workspace-kicker">시연 시작</p>
+      <h2 id="run-title">새 발주를 실행하세요</h2>
       <p className="muted">
         품목 판정 → 확인·채번 → ERP 전표 → PDF → 결재 기안까지 진행 후{" "}
         <b>결재 대기에서 멈춥니다</b>. 이후는 아래 「결재 대기」카드나 발주
-        상세에서 승인·반려를 눌러 진행합니다.
+        상세에서 상신 후 승인·반려를 눌러 진행합니다.
       </p>
       <div className="run-controls">
         <label className="field">
@@ -196,7 +197,7 @@ export function DemoRunner({ canAct }: { canAct: boolean }) {
       </p>
       {error && <p className="err">실패: {error}</p>}
       {result && <RunResultCard result={result} />}
-    </div>
+    </section>
   );
 }
 
@@ -301,14 +302,14 @@ export function PendingPanel({
   if (!pending.length) {
     return (
       <div className="card" id="pending">
-        <h2>② 결재 대기·조치 필요</h2>
+        <h2>결재 대기·조치 필요</h2>
         <p className="muted">대기 중인 발주가 없습니다. 위에서 데모를 실행하세요.</p>
       </div>
     );
   }
   return (
     <div className="card" id="pending">
-      <h2>② 결재 대기·조치 필요 ({pending.length}건)</h2>
+      <h2>결재 대기·조치 필요 ({pending.length}건)</h2>
       {msg && <p className="warn">{msg}</p>}
       <div className="pending-list">
         {pending.map((p) => (
@@ -557,7 +558,7 @@ export function JudgmentTable({
 
   return (
     <div className="card" id="judgment">
-      <h2>③ 발주 판정 그리드</h2>
+      <h2>발주 판정</h2>
       <p className="muted">
         판정값 = 가용재고 + 기발주 − 월평균판매 × 가산지수. 음수면 발주 대상.
         기발주는 진행 중(미완료) 발주만 합산 — 완료(CLOSED)·취소 건은 제외.
@@ -743,7 +744,7 @@ export function ReconcileTable({
 }) {
   return (
     <div className="card" id="reconcile">
-      <h2>④ 재고 역산 ↔ 판매 엑셀 대사</h2>
+      <h2>재고·판매 대사</h2>
       <p className="muted">
         일별 재고 스냅샷({data.window.from}~{data.window.to}, 7일치 일별 수집)에서
         판매량을 역산하고 월 환산(×30/관측일)한 뒤, 업로드된 판매
@@ -835,7 +836,7 @@ export function MasterTables({
   }[];
   return (
     <div className="card" id="master">
-      <h2>⑤ 기준정보 <span className="badge">합성 데이터</span></h2>
+      <h2>기준정보 <span className="badge">합성 데이터</span></h2>
       <div className="master-cols">
         <div>
           <h3>공장</h3>
@@ -920,7 +921,7 @@ export function HistoryTable({
 }) {
   return (
     <div className="card" id="history">
-      <h2>⑥ 최근 발주 이력</h2>
+      <h2>최근 발주 이력</h2>
       {orders.length === 0 ? (
         <p className="muted">아직 실행 이력이 없습니다.</p>
       ) : (
@@ -980,7 +981,7 @@ export interface CallRow {
 export function CallsTable({ calls }: { calls: CallRow[] }) {
   return (
     <div className="card" id="calls">
-      <h2>⑦ 외부 시스템 호출 이력 (최근 50건)</h2>
+      <h2>외부 시스템 호출 이력 (최근 50건)</h2>
       <p className="muted">
         Ecount·Hiworks Mock 호출도 실제 어댑터를 거쳐 external_calls에 기록됩니다.
       </p>
