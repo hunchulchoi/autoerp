@@ -1,3 +1,4 @@
+import { PipelineView } from "./pipeline-view";
 import { WorkspaceNav, WorkspaceSummary, summarizeWorkspace } from "./workspace";
 import { cookies } from "next/headers";
 import { createDb } from "@/db";
@@ -25,20 +26,6 @@ import {
 } from "./demo-client";
 
 export const dynamic = "force-dynamic";
-
-const STAGES = [
-  ["재고·판매 대사", "역산 판매량과 엑셀을 대조"],
-  ["발주 판정", "가용+기발주−월평균×가산지수 < 0"],
-  ["가산분 확정", "MOQ·발주단위 즉시 검증"],
-  ["담당자 확인", "발주번호 원자 채번"],
-  ["ERP 전표 등록", "이카운트 멱등키로 중복 방지"],
-  ["전표 재조회", "저장본·요청 필드 대조"],
-  ["발주서 PDF", "생성·만료 링크 보관"],
-  ["품의 결재", "Hiworks 기안 → 수동 승인", true],
-  ["공장 메일", "서명 링크 첨부 발송"],
-  ["PI 접수·날인", "전용 주소 수신 → 날인 결재", true],
-  ["선금 결재", "공장 비율·요청일 분산 → 완료", true],
-] as const;
 
 export default async function Page() {
   const jar = await cookies();
@@ -98,23 +85,11 @@ export default async function Page() {
       </header>
 
       <WorkspaceSummary {...summarizeWorkspace(pending, grid, recon.rows)} />
+      <PipelineView />
       <div className="workspace-grid">
         <DemoRunner canAct={canAct} />
         <PendingPanel pending={pending} canAct={canAct} />
       </div>
-      <details className="card workspace-section">
-        <summary>전체 처리 흐름 · 11단계와 승인 지점 확인</summary>
-        <div className="pipeline">
-          {STAGES.map(([name, desc, pause], i) => (
-            <div key={name} className={`stage ${pause ? "stage-pause" : ""}`}>
-              <span className="stage-no">{String(i + 1).padStart(2, "0")}</span>
-              <b>{name}</b><span className="muted sm">{desc}</span>
-              {pause && <a className="badge badge-warn" href="#pending">승인 필요 →</a>}
-            </div>
-          ))}
-        </div>
-        <p className="muted sm pipeline-legend">품의·날인·선금 결재는 담당자가 상신하고 승인하는 단계입니다.</p>
-      </details>
 
       <JudgmentTable rows={masked(grid)} canViewCost={costOk} canAct={canAct} />
       <ReconcileTable data={recon} />

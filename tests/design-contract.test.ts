@@ -60,3 +60,12 @@ describe("review regressions", () => {
     expect(css).toMatch(/\.grid\s*\{\s*min-width:\s*880px/);
   });
 });
+
+describe("프로세스 인포그래픽", () => {
+  it("담당자 확인과 세 결재 지점을 시각적으로 구분하고 링크를 표시한다", () => {
+    expect(rules('.flow-step[data-kind="confirm"]')).toMatch(/border-color:/);
+    expect(rules('.flow-step[data-kind="approval"]')).toMatch(/background:/);
+    expect(rules('.flow-action')).toMatch(/display:\s*inline-flex/);
+    expect(rules('.flow-overview')).toMatch(/min-width:\s*0/);
+  });
+});
