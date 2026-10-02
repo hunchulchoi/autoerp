@@ -116,7 +116,6 @@ export function DemoRunner({ canAct }: { canAct: boolean }) {
   const router = useRouter();
   const [running, setRunning] = useState(false);
   const [scenario, setScenario] = useState("normal");
-  const [autoApprove, setAutoApprove] = useState(false);
   const [result, setResult] = useState<RunResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -128,7 +127,7 @@ export function DemoRunner({ canAct }: { canAct: boolean }) {
       const res = await fetch("/api/demo/run", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ scenario, autoApprove }),
+        body: JSON.stringify({ scenario }),
       });
       const body = await res.json();
       if (res.ok && body.ok) {
@@ -171,14 +170,6 @@ export function DemoRunner({ canAct }: { canAct: boolean }) {
               </option>
             ))}
           </select>
-        </label>
-        <label className="field checkbox">
-          <input
-            type="checkbox"
-            checked={autoApprove}
-            onChange={(e) => setAutoApprove(e.target.checked)}
-          />
-          <span>자동 승인으로 시연 (결과만 보는 원클릭 모드)</span>
         </label>
         <button
           className="primary"

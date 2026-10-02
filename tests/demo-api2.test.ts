@@ -482,15 +482,15 @@ describe("데모 API — 프로모션·리셋 라우트 (실DB)", () => {
       .select({ id: schema.purchaseOrders.id })
       .from(schema.purchaseOrders);
     expect(after.length).toBe(before.length); // 발주가 생기지 않았다
-    // autoApprove 비boolean도 400
-    const badBool = await POST(
+    // 공개 경로에서 autoApprove는 어떤 값이든 400
+    const autoApprove = await POST(
       req("/api/demo/run", {
         method: "POST",
-        body: JSON.stringify({ autoApprove: "yes" }),
+        body: JSON.stringify({ autoApprove: true }),
         role: "cost_admin",
       }),
     );
-    expect(badBool.status).toBe(400);
+    expect(autoApprove.status).toBe(400);
   });
 
   it("POST /api/demo/action — 반려 건 resume은 409 '재기안하세요' (N24)", async () => {

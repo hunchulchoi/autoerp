@@ -17,8 +17,7 @@ const SCENARIOS: DemoScenario[] = [
 ];
 
 /**
- * 데모 발주 1건 실행 — 시나리오·자동승인 옵션 지원.
- * 기본은 첫 결재 단계에서 멈춘다(무인 승인 없음).
+ * 공개 데모 발주 1건 실행 — 결재 대기 단계에서 멈춘다.
  */
 export async function POST(req: Request) {
   const ip = clientIp(req);
@@ -40,14 +39,22 @@ export async function POST(req: Request) {
   }
   let body: {
     scenario?: string;
-    autoApprove?: boolean;
     itemId?: string;
     adjustmentQty?: number;
-  } = {};
+  } & Record<string, unknown> = {};
   try {
     body = await req.json();
   } catch {
     // 빈 body 허용 — 기본값으로 실행
+  }
+  if (Object.hasOwn(body, "autoApprove")) {
+    return Response.json(
+      {
+        ok: false,
+        error: "자동 승인은 공개 데모에서 지원하지 않습니다. 결재는 담당자가 진행하세요.",
+      },
+      { status: 400 },
+    );
   }
   // 알 수 없는 scenario는 조용한 기본값 대체가 아니라 400 — 오타 한 글자로
   // 되돌릴 수 없는 전표가 생기는 걸 막는다 (N20)
@@ -60,15 +67,6 @@ export async function POST(req: Request) {
         ok: false,
         error: `알 수 없는 시나리오입니다 (${SCENARIOS.join("|")})`,
       },
-      { status: 400 },
-    );
-  }
-  if (
-    body.autoApprove !== undefined &&
-    typeof body.autoApprove !== "boolean"
-  ) {
-    return Response.json(
-      { ok: false, error: "autoApprove는 true/false만 가능합니다" },
       { status: 400 },
     );
   }
@@ -110,7 +108,6 @@ export async function POST(req: Request) {
     const db = createDb();
     const result = await startDemoOrder(db, demoStorage(), {
       scenario,
-      autoApprove: body.autoApprove === true,
       itemId: body.itemId,
       adjustmentQty: body.adjustmentQty,
       publicBaseUrl: process.env.APP_BASE_URL ?? new URL(req.url).origin,

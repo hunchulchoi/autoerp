@@ -9,7 +9,7 @@
 | 섹션 | 설명 |
 |---|---|
 | 역할 로그인 | **운영자**(cost_admin=원가 열람) / **구매 담당**·**일반**(원가 마스킹) 버튼 — 실인증 없이 `demo_role` 쿠키만 발급, API 응답 수준에서 원가 필드(`unitCost·totalAmount·advanceAmount·lineAmount`)가 null 마스킹 |
-| ① 데모 발주 실행 | 시나리오 선택 + 「자동 승인으로 시연」옵션(기본 해제). 기본 실행은 **발주 품의 기안(APPROVAL_DRAFTED)에서 멈춤** |
+| ① 데모 발주 실행 | 시나리오 선택. 공개 데모는 **발주 품의 기안(APPROVAL_DRAFTED)에서 멈추며**, 이후 담당자가 직접 상신·승인·반려 |
 | ② 결재 대기·조치 필요 | 결재 대기·반려·실패 건 카드 — 문서 상태(기안됨/결재 중)에 따라 상신→승인·반려 버튼이 분리 표시. 「결재 문서 열기(Mock)」로 문서별 팝업(`/mock/hiworks/approval/[aid]` — 제목·기안자·결재선·첨부 PDF 메타(이름·크기·sha256 앞12)·이벤트 이력)가 실제로 열리고 그 안에서도 상신/승인/반려 가능. 승인·반려는 HMAC 서명 콜백이 실제 검증 경로를 통과. **반려된 문서는 승인 API로 뒤집히지 않음(409 + 감사)** |
 | ②-가 결재 정책 | 상신·승인·반려·재기안·재실행은 운영자·구매 담당만 — 일반 역할은 403 |
 | ③ 발주 판정 그리드 | 품목 12개 — 가용/기발주/월평균/가산지수/판정값/기준량/가산분(입력)/최종량/MOQ·단위. 「담당자 확인」→ 발주 생성·채번·첫 결재 대기까지. **비대상·최종량 0 행은 버튼 비활성 + 서버 거부(400, 채번·전표 미생성)** — 가산 근거(가산분 입력 또는 **수락된** 프로모션)가 있으면 예외 허용 |
@@ -23,7 +23,7 @@
 
 | Method | Path | 설명 |
 |---|---|---|
-| POST | `/api/demo/run` | `{scenario?, autoApprove?, itemId?, adjustmentQty?}` — 기본은 첫 결재 대기까지 |
+| POST | `/api/demo/run` | `{scenario?, itemId?, adjustmentQty?}` — 결재 대기까지 실행. `autoApprove` 입력은 400으로 거부 |
 | POST | `/api/demo/action` | `{orderId, action: submit|approve|reject|resume|redraft, docType?, reason?}` — submit=기안 문서를 결재함에 상신(progress 콜백), approve/reject는 상신 후에만 가능(미상신·반려·종결 시도는 409) |
 | POST | `/api/demo/judgment` | `{itemId, adjustmentQty, confirm?}` — confirm=false면 검증만 |
 | GET | `/api/demo/judgment` | 판정 그리드 |
@@ -55,7 +55,7 @@
 - `lib/demo-sim.ts` — 상태 기반 재개 엔진(`advanceDemo`), 결재 조치(`submitApproval`/`decideApproval` — 시도 상태 전이를 서버에서 검증, 위반 시 `ApprovalStateError`→409 + `callback.rejected` 감사), 재기안(`redraftDemoOrder`), Mock 어댑터(fetch 수준). Mock 상태(문서·전표 저장소·실패 플래그)는 모듈 레벨 맵 — 전표번호는 멱등키 유도 `SLIP-<idem8>`로 건별 고유. 기안 URL은 앱 내부 Mock 문서 페이지(`/mock/hiworks/approval/[aid]`)
 - `lib/demo-seed.ts` — 합성 기준정보 upsert + 24h 초과 미종결 데모 건 정리 + 대상 품목 보정 스냅샷
 - `lib/demo-query.ts` — 화면용 조회 모델 + 가산분 검증(`previewAdjustment`)·발주 확정(`confirmJudgedItem`)
-- `lib/demo-run.ts` — `runDemoPipeline`(autoApprove 래퍼, `npm run demo`와 공유) + `listDemoOrders`
+- `lib/demo-run.ts` — 내부 CLI용 `runDemoPipeline`(자동 승인 래퍼, `npm run demo`와 공유) + `listDemoOrders`. 공개 API에서는 자동 승인을 사용할 수 없음
 - `app/demo-client.tsx` — 클라이언트 섬(역할 전환·실행·대기 패널·그리드·대사·이력·호출)
 - `app/orders/[id]` — 발주 상세(액션 버튼은 클라이언트 섬) — ERP 등록·재조회 요청/응답 본문, 재조회 필드 대조표(일치/불일치/누락/ERP 발급), 결재 이력(시도별 상태·콜백 이벤트), 파일 메타, 프로모션 근거, KST 시각
 - `app/mock/hiworks/approval/[aid]` — 하이웍스 Mock 결재 문서 페이지(문서별 기안 URL의 수신지)

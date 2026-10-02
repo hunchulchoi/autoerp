@@ -33,7 +33,7 @@ describe.skipIf(!hasDb)("데모 API 라우트 (실DB)", () => {
     process.env.DEMO_STORAGE_DIR = dir;
   });
 
-  it("POST /api/demo/run — 기본은 결재 대기에서 멈추고 autoApprove면 CLOSED", async () => {
+  it("POST /api/demo/run — 공개 실행은 결재 대기에서 멈추고 자동 승인을 거부한다", async () => {
     const { POST } = await import("../app/api/demo/run/route");
     const manual = await POST(post("10.0.0.10"));
     const mBody = await manual.json();
@@ -42,12 +42,8 @@ describe.skipIf(!hasDb)("데모 API 라우트 (실DB)", () => {
     expect(mBody.result.awaiting.docType).toBe("order");
 
     const res = await POST(post("10.0.0.1", { autoApprove: true }));
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.ok).toBe(true);
-    expect(body.result.status).toBe("CLOSED");
-    expect(body.result.orderNo).toMatch(/^PO-(DEMOF|DEMOC)-/);
-    expect(body.result.steps.length).toBeGreaterThanOrEqual(12);
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toContain("공개 데모");
   });
 
   it("POST /api/demo/run이 시간당 한도를 넘으면 429를 돌려준다", async () => {
