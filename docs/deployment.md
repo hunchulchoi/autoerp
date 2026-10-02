@@ -12,6 +12,10 @@ PI 수신 메일함이다.
 | 변수 | 용도 | 비고 |
 |------|------|------|
 | `DATABASE_URL` | PostgreSQL 접속 (필수) | 마이그레이션·테스트·런타임 공통 |
+| `OPENSEARCH_NODE` | OpenSearch 노드 URL | 헤더 자동완성 검색에 사용 |
+| `OPENSEARCH_USERNAME` / `OPENSEARCH_PASSWORD` | OpenSearch Basic 인증 | 인증 미사용 노드에서는 비워둠 |
+| `OPENSEARCH_INDEX_POSTS` | 검색 인덱스 이름 | 기본값 `autoerp`; 최초 검색에서 인덱스를 생성 |
+| `OPENSEARCH_REQUEST_TIMEOUT_MS` | OpenSearch 요청 제한 | 기본값 1000ms |
 | `HIWORKS_BASE_URL` | Hiworks API 베이스 URL | 프로덕션은 반드시 https |
 | `HIWORKS_ACCESS_TOKEN` | Hiworks Bearer 토큰 | 시크릿 매니저 주입 |
 | `OPS_ALERT_USER_IDS` | 운영 알림 수신자 ID 목록(콤마) | `ops:sweep`이 사용 |

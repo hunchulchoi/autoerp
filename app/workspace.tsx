@@ -1,3 +1,5 @@
+import { SearchBox } from "./search-box";
+
 const LINKS = [
   ["run", "데모 실행"], ["pending", "결재·조치"], ["judgment", "발주 판정"],
   ["reconcile", "판매 대사"], ["master", "기준정보"], ["history", "발주 이력"], ["calls", "연동 이력"],
@@ -11,6 +13,7 @@ export function WorkspaceNav() {
         <span className="workspace-mark" aria-hidden="true">a.</span>
         <span>오토 ERP <small>발주 워크스페이스</small></span>
       </a>
+      <SearchBox />
       <nav className="workspace-links" aria-label="업무 메뉴">
         {LINKS.map(([id, label]) => <a href={`#${id}`} key={id}>{label}</a>)}
       </nav>
