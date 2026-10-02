@@ -14,6 +14,7 @@
 - `OPENSEARCH_USERNAME`, `OPENSEARCH_PASSWORD`: 선택적 Basic 인증
 - `OPENSEARCH_INDEX_POSTS`: 색인 이름 (기본 `autoerp`)
 - `OPENSEARCH_REQUEST_TIMEOUT_MS`: 요청 제한 (기본 1000ms)
+- `OPENSEARCH_NETWORK`: compose 외부 docker 네트워크 이름 (기본 `opensearch_opensearch-net`) — 앱 컨테이너는 이 네트워크에 붙어야 `opensearch` 호스트명을 해석할 수 있다
 
 OpenSearch가 설정되지 않았거나 연결에 실패하면 API는 백엔드 상세를 숨기고 503을 반환한다. 검색창은 사용자에게 연결 오류만 표시한다.
 

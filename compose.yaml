@@ -54,6 +54,7 @@ services:
       - traefik
       - postgres
       - minio
+      - opensearch
     labels:
       sablier.enable: "true"
       sablier.group: autoerp
@@ -93,3 +94,6 @@ networks:
   minio:
     external: true
     name: ${MINIO_NETWORK:-minio_default}
+  opensearch:
+    external: true
+    name: ${OPENSEARCH_NETWORK:-opensearch_opensearch-net}
