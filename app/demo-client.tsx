@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useRef, useState, useTransition } from "react";
 import Link from "next/link";
+import { DataTable, type DataColumn } from "./data-table";
 import {
   SCENARIOS,
   callResultLabel,
@@ -556,6 +557,20 @@ export function JudgmentTable({
     }
   };
 
+  const columns: DataColumn<JudgmentRow>[] = [
+    { id: "sku", header: "품목", accessor: r => r.sku, cell: r => <><b>{r.sku}</b><br /><span className="muted sm">{r.name}</span></> },
+    { id: "factory", header: "공장", accessor: r => r.factoryCode, cell: r => r.factoryCode },
+    ...([["availableQty", "가용"], ["openOrderQty", "기발주"], ["monthlyAvgSales", "월평균"], ["coefficient", "가산지수"]] as const).map(([id, header]) => ({ id, header, accessor: (r: JudgmentRow) => r[id], className: "num", cell: (r: JudgmentRow) => fmt(id === "monthlyAvgSales" ? Math.round(r[id]) : r[id]) })),
+    { id: "balance", header: "판정값", accessor: r => r.balance, className: "num", cell: r => <span className={r.balance < 0 ? "neg" : "pos"}>{fmt(Math.round(r.balance))}</span> },
+    { id: "baseQty", header: "기준량", accessor: r => r.baseQty, className: "num", cell: r => r.baseQty },
+    { id: "adjustment", header: "가산분", accessor: r => Number(adj[r.itemId] ?? 0), cell: r => <><input className="adj-input" type="number" min={0} step={r.orderUnit} value={adj[r.itemId] ?? ""} placeholder="0" onChange={e => setAdj(a => ({ ...a, [r.itemId]: e.target.value }))} onBlur={() => check(r.itemId)} />{errs[r.itemId] && <div className="err sm">{errs[r.itemId]}</div>}{r.effectiveErrors.length > 0 && <div className="err sm">프로모션 수량 {r.effectiveAdj}개가 규칙 위반: {r.effectiveErrors.join(" / ")}</div>}{r.promotion && <details className="promo"><summary className="sm">프로모션 +{fmt(r.promotion.qty)} <span className={`badge ${r.promotion.status === "accepted" && !r.promotion.linkedOrderNo ? "badge-on" : r.promotion.status === "rejected" ? "badge-err" : "badge-warn"}`}>{r.promotion.linkedOrderNo ? `사용됨 — ${r.promotion.linkedOrderNo}` : promoStatusLabel(r.promotion.status)}</span></summary><div className="sm"><div>요청: {r.promotion.message}</div><div className="muted">{r.promotion.requestedByName ?? "영업 담당"} · {kst(r.promotion.createdAt)}</div>{r.promotion.respondedAt && <div className="muted">응답 {kst(r.promotion.respondedAt)}{r.promotion.responseNote && ` — ${r.promotion.responseNote}`}</div>}{r.promotion.status === "requested" && canAct && <div className="pending-actions"><button className="sm-btn" onClick={() => respondPromo(r.promotion!.id, "accept")}>수락</button><button className="sm-btn danger" onClick={() => respondPromo(r.promotion!.id, "reject")}>거절</button></div>}</div></details>}</> },
+    { id: "finalQty", header: "최종량", accessor: r => previewed[r.itemId] ?? r.finalQty, className: "num", cell: r => errs[r.itemId] ? "—" : adj[r.itemId] && previewed[r.itemId] ? previewed[r.itemId] : r.finalQty },
+    ...(canViewCost ? [{ id: "unitCost", header: "단가", accessor: (r: JudgmentRow) => r.unitCost, className: "num", cell: (r: JudgmentRow) => fmt(r.unitCost) }] : []),
+    { id: "moq", header: "MOQ/단위", accessor: r => r.minOrderQty, className: "num sm", cell: r => `${r.minOrderQty}/${r.orderUnit}` },
+    { id: "target", header: "대상", accessor: r => Number(r.isTarget), cell: r => r.isTarget ? <span className="badge badge-on">대상</span> : <span className="badge">—</span> },
+    { id: "action", header: "액션", accessor: r => r.itemId, sortable: false, cell: r => done[r.itemId] ? <span className="badge badge-on">{done[r.itemId]}</span> : <button disabled={busy === r.itemId || !!errs[r.itemId] || !confirmable(r) || !canAct} title={!canAct ? "일반(열람 전용) 역할은 확정할 수 없습니다 — 운영자·구매 담당으로 로그인하세요" : confirmable(r) ? undefined : "발주 대상이 아니거나 최종 수량이 0 — 가산분 또는 프로모션 근거가 필요합니다"} onClick={() => confirm(r.itemId, r)}>담당자 확인</button> },
+  ];
+
   return (
     <div className="card" id="judgment">
       <h2>발주 판정</h2>
@@ -565,154 +580,8 @@ export function JudgmentTable({
         가산분을 입력해 최종 수량을 조정한 뒤 「담당자 확인」을 누르면 발주번호가
         채번되고 파이프라인이 시작됩니다.
       </p>
-      <div className="table-scroll">
-        <table className="grid">
-          <thead>
-            <tr>
-              <th>품목</th>
-              <th>공장</th>
-              <th>가용</th>
-              <th>기발주</th>
-              <th>월평균</th>
-              <th>가산지수</th>
-              <th>판정값</th>
-              <th>기준량</th>
-              <th>가산분</th>
-              <th>최종량</th>
-              {canViewCost && <th>단가</th>}
-              <th>MOQ/단위</th>
-              <th>대상</th>
-              <th>액션</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.itemId} className={r.isTarget ? "row-target" : ""}>
-                <td>
-                  <b>{r.sku}</b>
-                  <br />
-                  <span className="muted sm">{r.name}</span>
-                </td>
-                <td>{r.factoryCode}</td>
-                <td className="num">{fmt(r.availableQty)}</td>
-                <td className="num">{fmt(r.openOrderQty)}</td>
-                <td className="num">{fmt(Math.round(r.monthlyAvgSales))}</td>
-                <td className="num">{r.coefficient}</td>
-                <td className={`num ${r.balance < 0 ? "neg" : "pos"}`}>
-                  {fmt(Math.round(r.balance))}
-                </td>
-                <td className="num">{r.baseQty}</td>
-                <td>
-                  <input
-                    className="adj-input"
-                    type="number"
-                    min={0}
-                    step={r.orderUnit}
-                    value={adj[r.itemId] ?? ""}
-                    placeholder="0"
-                    onChange={(e) =>
-                      setAdj((a) => ({ ...a, [r.itemId]: e.target.value }))
-                    }
-                    onBlur={() => check(r.itemId)}
-                  />
-                  {errs[r.itemId] && (
-                    <div className="err sm">{errs[r.itemId]}</div>
-                  )}
-                  {r.effectiveErrors.length > 0 && (
-                    <div className="err sm">
-                      프로모션 수량 {r.effectiveAdj}개가 규칙 위반:{" "}
-                      {r.effectiveErrors.join(" / ")}
-                    </div>
-                  )}
-                  {r.promotion && (
-                    <details className="promo">
-                      <summary className="sm">
-                        프로모션 +{fmt(r.promotion.qty)}{" "}
-                        <span className={`badge ${r.promotion.status === "accepted" && !r.promotion.linkedOrderNo ? "badge-on" : r.promotion.status === "rejected" ? "badge-err" : "badge-warn"}`}>
-                          {r.promotion.linkedOrderNo
-                            ? `사용됨 — ${r.promotion.linkedOrderNo}`
-                            : promoStatusLabel(r.promotion.status)}
-                        </span>
-                      </summary>
-                      <div className="sm">
-                        <div>요청: {r.promotion.message}</div>
-                        <div className="muted">
-                          {r.promotion.requestedByName ?? "영업 담당"} ·{" "}
-                          {kst(r.promotion.createdAt)}
-                        </div>
-                        {r.promotion.respondedAt ? (
-                          <div className="muted">
-                            응답 {kst(r.promotion.respondedAt)}
-                            {r.promotion.responseNote && ` — ${r.promotion.responseNote}`}
-                          </div>
-                        ) : null}
-                        {r.promotion.status === "requested" && canAct && (
-                          <div className="pending-actions">
-                            <button
-                              className="sm-btn"
-                              onClick={() => respondPromo(r.promotion!.id, "accept")}
-                            >
-                              수락
-                            </button>
-                            <button
-                              className="sm-btn danger"
-                              onClick={() => respondPromo(r.promotion!.id, "reject")}
-                            >
-                              거절
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </details>
-                  )}
-                </td>
-                <td className="num">
-                  {errs[r.itemId]
-                    ? "—"
-                    : adj[r.itemId] && previewed[r.itemId]
-                      ? previewed[r.itemId]
-                      : r.finalQty}
-                </td>
-                {canViewCost && <td className="num">{fmt(r.unitCost)}</td>}
-                <td className="num sm">
-                  {r.minOrderQty}/{r.orderUnit}
-                </td>
-                <td>
-                  {r.isTarget ? (
-                    <span className="badge badge-on">대상</span>
-                  ) : (
-                    <span className="badge">—</span>
-                  )}
-                </td>
-                <td>
-                  {done[r.itemId] ? (
-                    <span className="badge badge-on">{done[r.itemId]}</span>
-                  ) : (
-                    <button
-                      disabled={
-                        busy === r.itemId ||
-                        !!errs[r.itemId] ||
-                        !confirmable(r) ||
-                        !canAct
-                      }
-                      title={
-                        !canAct
-                          ? "일반(열람 전용) 역할은 확정할 수 없습니다 — 운영자·구매 담당으로 로그인하세요"
-                          : confirmable(r)
-                            ? undefined
-                            : "발주 대상이 아니거나 최종 수량이 0 — 가산분 또는 프로모션 근거가 필요합니다"
-                      }
-                      onClick={() => confirm(r.itemId, r)}
-                    >
-                      담당자 확인
-                    </button>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <DataTable ariaLabel="발주 판정 결과" data={rows} columns={columns} rowClassName={r => r.isTarget ? "row-target" : undefined} />
+
     </div>
   );
 }
@@ -731,171 +600,48 @@ export interface ReconcileRow {
   reason: string;
 }
 
-export function ReconcileTable({
-  data,
-}: {
-  data: {
-    fileName: string | null;
-    periodMonth: string | null;
-    window: { from: string; to: string };
-    daily: { sku: string; baseDate: string; qty: number }[];
-    rows: ReconcileRow[];
-  };
-}) {
-  return (
-    <div className="card" id="reconcile">
-      <h2>재고·판매 대사</h2>
-      <p className="muted">
-        일별 재고 스냅샷({data.window.from}~{data.window.to}, 7일치 일별 수집)에서
-        판매량을 역산하고 월 환산(×30/관측일)한 뒤, 업로드된 판매
-        엑셀({data.fileName ?? "없음"})과 대조합니다. |차이율| &gt; 10%이면 표시합니다.
-      </p>
-      <p className="muted sm">
-        엑셀 업로드는 실서비스 전용 — 데모는 시드 엑셀이 자동 로드됩니다.
-        <details className="sm">
-          <summary>일별 원자료 보기 (스냅샷 {data.daily.length}행)</summary>
-          <div className="table-scroll">
-            <table className="grid sm">
-              <thead>
-                <tr><th>품목</th><th>기준일</th><th>재고+입고예정</th></tr>
-              </thead>
-              <tbody>
-                {data.daily.map((d) => (
-                  <tr key={`${d.sku}-${d.baseDate}`}>
-                    <td className="mono">{d.sku}</td>
-                    <td className="mono">{d.baseDate}</td>
-                    <td className="num">{d.qty.toLocaleString()}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </details>
-      </p>
-      <div className="table-scroll">
-        <table className="grid">
-          <thead>
-            <tr>
-              <th>품목</th>
-              <th>역산 판매량</th>
-              <th>엑셀 수량</th>
-              <th>차이</th>
-              <th>차이율</th>
-              <th>판정</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data.rows.map((r) => (
-              <tr key={r.sku} className={r.flagged ? "row-flag" : ""}>
-                <td>
-                  <b>{r.sku}</b> <span className="muted sm">{r.name}</span>
-                </td>
-                <td className="num">{fmt(r.derivedQty)}</td>
-                <td className="num">{fmt(r.excelQty)}</td>
-                <td className={`num ${r.diff !== 0 ? "neg" : ""}`}>
-                  {fmt(r.diff)}
-                </td>
-                <td className="num">{(r.diffPct * 100).toFixed(1)}%</td>
-                <td>
-                  {r.flagged ? (
-                    <span className="badge badge-err">차이 확인 필요</span>
-                  ) : r.incomplete ? (
-                    <span className="badge badge-warn">관측 불완전</span>
-                  ) : (
-                    <span className="badge badge-on">일치</span>
-                  )}
-                  {r.reason && <div className="muted sm">{r.reason}</div>}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
+export function ReconcileTable({ data }: { data: { fileName: string | null; periodMonth: string | null; window: { from: string; to: string }; daily: { sku: string; baseDate: string; qty: number }[]; rows: ReconcileRow[] } }) {
+  const dailyColumns: DataColumn<(typeof data.daily)[number]>[] = [
+    { id: "sku", header: "품목", accessor: r => r.sku, className: "mono", cell: r => r.sku },
+    { id: "baseDate", header: "기준일", accessor: r => r.baseDate, className: "mono", cell: r => r.baseDate },
+    { id: "qty", header: "재고+입고예정", accessor: r => r.qty, className: "num", cell: r => fmt(r.qty) },
+  ];
+  const columns: DataColumn<ReconcileRow>[] = [
+    { id: "sku", header: "품목", accessor: r => r.sku, cell: r => <><b>{r.sku}</b> <span className="muted sm">{r.name}</span></> },
+    ...([["derivedQty", "역산 판매량"], ["excelQty", "엑셀 수량"], ["diff", "차이"]] as const).map(([key, header]) => ({ id: key, header, accessor: (r: ReconcileRow) => r[key], className: `num ${key === "diff" ? "neg" : ""}`, cell: (r: ReconcileRow) => fmt(r[key]) })),
+    { id: "diffPct", header: "차이율", accessor: r => r.diffPct, className: "num", cell: r => `${(r.diffPct * 100).toFixed(1)}%` },
+    { id: "result", header: "판정", accessor: r => r.flagged ? 2 : r.incomplete ? 1 : 0, cell: r => <>{r.flagged ? <span className="badge badge-err">차이 확인 필요</span> : r.incomplete ? <span className="badge badge-warn">관측 불완전</span> : <span className="badge badge-on">일치</span>}{r.reason && <div className="muted sm">{r.reason}</div>}</> },
+  ];
+  return <div className="card" id="reconcile"><h2>재고·판매 대사</h2><p className="muted">일별 재고 스냅샷({data.window.from}~{data.window.to}, 7일치 일별 수집)에서 판매량을 역산하고 월 환산(×30/관측일)한 뒤, 업로드된 판매 엑셀({data.fileName ?? "없음"})과 대조합니다. |차이율| &gt; 10%이면 표시합니다.</p><p className="muted sm">엑셀 업로드는 실서비스 전용 — 데모는 시드 엑셀이 자동 로드됩니다.</p><details className="sm"><summary>일별 원자료 보기 (스냅샷 {data.daily.length}행)</summary><DataTable ariaLabel="일별 재고 스냅샷" data={data.daily} columns={dailyColumns} className="grid sm" /></details><DataTable ariaLabel="재고 판매 대사 결과" data={data.rows} columns={columns} rowClassName={r => r.flagged ? "row-flag" : undefined} /></div>;
 }
 
 // ── 기준정보 ──
 
-export function MasterTables({
-  factories,
-  warehouses,
-  items,
-  canViewCost,
-}: Json & { canViewCost: boolean }) {
-  const f = factories as {
-    code: string; name: string; contactEmail: string;
-    advanceRatio: number; advanceDays: number;
-  }[];
-  const w = warehouses as {
-    code: string; name: string; includeInAvailable: boolean;
-  }[];
-  const it = items as {
-    sku: string; name: string; factoryCode: string; coefficient: number;
-    minOrderQty: number; orderUnit: number; unitCost: number | null;
-  }[];
-  return (
-    <div className="card" id="master">
-      <h2>기준정보 <span className="badge">합성 데이터</span></h2>
-      <div className="master-cols">
-        <div>
-          <h3>공장</h3>
-          <table className="grid">
-            <thead><tr><th>코드</th><th>이름</th><th>이메일</th><th>선금</th></tr></thead>
-            <tbody>
-              {f.map((x) => (
-                <tr key={x.code}>
-                  <td className="mono">{x.code}</td>
-                  <td>{x.name}</td>
-                  <td className="sm">{x.contactEmail}</td>
-                  <td>{x.advanceRatio * 100}%/{x.advanceDays}일</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <h3>창고</h3>
-          <table className="grid">
-            <thead><tr><th>코드</th><th>이름</th><th>가용 포함</th></tr></thead>
-            <tbody>
-              {w.map((x) => (
-                <tr key={x.code}>
-                  <td className="mono">{x.code}</td>
-                  <td>{x.name}</td>
-                  <td>{x.includeInAvailable ? "포함" : "제외"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <div>
-          <h3>품목 ({it.length}개)</h3>
-          <div className="table-scroll">
-            <table className="grid">
-              <thead>
-                <tr>
-                  <th>SKU</th><th>이름</th><th>공장</th><th>가산지수</th>
-                  <th>MOQ</th><th>단위</th>{canViewCost && <th>단가</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {it.map((x) => (
-                  <tr key={x.sku}>
-                    <td className="mono">{x.sku}</td>
-                    <td>{x.name}</td>
-                    <td>{x.factoryCode}</td>
-                    <td className="num">{x.coefficient}</td>
-                    <td className="num">{x.minOrderQty}</td>
-                    <td className="num">{x.orderUnit}</td>
-                    {canViewCost && <td className="num">{fmt(x.unitCost)}</td>}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
+export function MasterTables({ factories, warehouses, items, canViewCost }: Json & { canViewCost: boolean }) {
+  const f = factories as { code: string; name: string; contactEmail: string; advanceRatio: number; advanceDays: number }[];
+  const w = warehouses as { code: string; name: string; includeInAvailable: boolean }[];
+  const it = items as { sku: string; name: string; factoryCode: string; coefficient: number; minOrderQty: number; orderUnit: number; unitCost: number | null }[];
+  const factoryColumns: DataColumn<(typeof f)[number]>[] = [
+    { id: "code", header: "코드", accessor: r => r.code, className: "mono", cell: r => r.code },
+    { id: "name", header: "이름", accessor: r => r.name, cell: r => r.name },
+    { id: "email", header: "이메일", accessor: r => r.contactEmail, className: "sm", cell: r => r.contactEmail },
+    { id: "advance", header: "선금", accessor: r => r.advanceRatio, cell: r => `${r.advanceRatio * 100}%/${r.advanceDays}일` },
+  ];
+  const warehouseColumns: DataColumn<(typeof w)[number]>[] = [
+    { id: "code", header: "코드", accessor: r => r.code, className: "mono", cell: r => r.code },
+    { id: "name", header: "이름", accessor: r => r.name, cell: r => r.name },
+    { id: "available", header: "가용 포함", accessor: r => Number(r.includeInAvailable), cell: r => r.includeInAvailable ? "포함" : "제외" },
+  ];
+  const itemColumns: DataColumn<(typeof it)[number]>[] = [
+    { id: "sku", header: "SKU", accessor: r => r.sku, className: "mono", cell: r => r.sku },
+    { id: "name", header: "이름", accessor: r => r.name, cell: r => r.name },
+    { id: "factory", header: "공장", accessor: r => r.factoryCode, cell: r => r.factoryCode },
+    { id: "coefficient", header: "가산지수", accessor: r => r.coefficient, className: "num", cell: r => r.coefficient },
+    { id: "moq", header: "MOQ", accessor: r => r.minOrderQty, className: "num", cell: r => r.minOrderQty },
+    { id: "unit", header: "단위", accessor: r => r.orderUnit, className: "num", cell: r => r.orderUnit },
+    ...(canViewCost ? [{ id: "cost", header: "단가", accessor: (r: (typeof it)[number]) => r.unitCost, className: "num", cell: (r: (typeof it)[number]) => fmt(r.unitCost) }] : []),
+  ];
+  return <div className="card" id="master"><h2>기준정보 <span className="badge">합성 데이터</span></h2><div className="master-cols"><div><h3>공장</h3><DataTable ariaLabel="공장 기준정보" data={f} columns={factoryColumns} /><h3>창고</h3><DataTable ariaLabel="창고 기준정보" data={w} columns={warehouseColumns} /></div><div><h3>품목 ({it.length}개)</h3><DataTable ariaLabel="품목 기준정보" data={it} columns={itemColumns} /></div></div></div>;
 }
 
 // ── 이력 테이블 ──
@@ -912,56 +658,17 @@ export interface OrderRow {
   auditCount: number;
 }
 
-export function HistoryTable({
-  orders,
-  canViewCost,
-}: {
-  orders: OrderRow[];
-  canViewCost: boolean;
-}) {
-  return (
-    <div className="card" id="history">
-      <h2>최근 발주 이력</h2>
-      {orders.length === 0 ? (
-        <p className="muted">아직 실행 이력이 없습니다.</p>
-      ) : (
-        <div className="table-scroll">
-          <table className="grid">
-            <thead>
-              <tr>
-                <th>발주번호</th><th>상태</th><th>전표</th>
-                {canViewCost && <th>총액</th>}
-                {canViewCost && <th>선금</th>}
-                <th>감사 로그</th><th>파일</th><th>시각 (KST)</th>
-              </tr>
-            </thead>
-            <tbody>
-              {orders.map((o) => (
-                <tr key={o.id}>
-                  <td>
-                    <Link href={`/orders/${o.id}`} className="mono link">
-                      {o.orderNo ?? "(미채번)"}
-                    </Link>
-                  </td>
-                  <td>
-                    <span className="badge">{statusLabel(o.status)}</span>
-                  </td>
-                  <td className="mono sm">{o.slipNo ?? "—"}</td>
-                  {canViewCost && <td className="num">{fmt(o.totalAmount)}</td>}
-                  {canViewCost && <td className="num">{fmt(o.advanceAmount)}</td>}
-                  <td className="num">{o.auditCount}건</td>
-                  <td className="sm">
-                    {o.fileKinds.map(fileKindLabel).join(", ") || "—"}
-                  </td>
-                  <td className="sm">{kst(o.createdAt)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </div>
-  );
+export function HistoryTable({ orders, canViewCost }: { orders: OrderRow[]; canViewCost: boolean }) {
+  const columns: DataColumn<OrderRow>[] = [
+    { id: "orderNo", header: "발주번호", accessor: r => r.orderNo ?? "", cell: o => <Link href={`/orders/${o.id}`} className="mono link">{o.orderNo ?? "(미채번)"}</Link> },
+    { id: "status", header: "상태", accessor: r => r.status, cell: o => <span className="badge">{statusLabel(o.status)}</span> },
+    { id: "slip", header: "전표", accessor: r => r.slipNo ?? "", className: "mono sm", cell: o => o.slipNo ?? "—" },
+    ...(canViewCost ? [{ id: "total", header: "총액", accessor: (r: OrderRow) => r.totalAmount, className: "num", cell: (o: OrderRow) => fmt(o.totalAmount) }, { id: "advance", header: "선금", accessor: (r: OrderRow) => r.advanceAmount, className: "num", cell: (o: OrderRow) => fmt(o.advanceAmount) }] : []),
+    { id: "audit", header: "감사 로그", accessor: r => r.auditCount, className: "num", cell: o => `${o.auditCount}건` },
+    { id: "files", header: "파일", accessor: r => r.fileKinds.join(", "), className: "sm", cell: o => o.fileKinds.map(fileKindLabel).join(", ") || "—" },
+    { id: "created", header: "시각 (KST)", accessor: r => new Date(r.createdAt).getTime(), className: "sm", cell: o => kst(o.createdAt) },
+  ];
+  return <div className="card" id="history"><h2>최근 발주 이력</h2>{orders.length === 0 ? <p className="muted">아직 실행 이력이 없습니다.</p> : <DataTable ariaLabel="최근 발주 이력" data={orders} columns={columns} />}</div>;
 }
 
 // ── 외부 호출 이력 ──
@@ -979,45 +686,15 @@ export interface CallRow {
 }
 
 export function CallsTable({ calls }: { calls: CallRow[] }) {
-  return (
-    <div className="card" id="calls">
-      <h2>외부 시스템 호출 이력 (최근 50건)</h2>
-      <p className="muted">
-        Ecount·Hiworks Mock 호출도 실제 어댑터를 거쳐 external_calls에 기록됩니다.
-      </p>
-      <div className="table-scroll">
-        <table className="grid">
-          <thead>
-            <tr>
-              <th>시각 (KST)</th><th>시스템</th><th>작업</th><th>시도</th>
-              <th>결과</th><th>HTTP</th><th>소요</th><th>외부 ID</th>
-            </tr>
-          </thead>
-          <tbody>
-            {calls.map((c) => (
-              <tr key={c.id}>
-                <td className="sm">{kst(c.createdAt)}</td>
-                <td>{providerLabel(c.provider)}</td>
-                <td className="sm">
-                  {operationLabel(c.operation)}{" "}
-                  <code className="code-sm">{c.operation}</code>
-                </td>
-                <td className="num">{c.attempt}</td>
-                <td>
-                  <span className={`badge ${c.result === "success" ? "badge-on" : c.result ? "badge-err" : ""}`}>
-                    {callResultLabel(c.result ?? "") || "—"}
-                  </span>
-                </td>
-                <td className="num sm">{c.statusCode ?? "—"}</td>
-                <td className="num sm">
-                  {c.durationMs != null ? `${c.durationMs}ms` : "—"}
-                </td>
-                <td className="mono sm wrap-any">{c.externalId ?? "—"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
+  const columns: DataColumn<CallRow>[] = [
+    { id: "created", header: "시각 (KST)", accessor: r => new Date(r.createdAt).getTime(), className: "sm", cell: c => kst(c.createdAt) },
+    { id: "provider", header: "시스템", accessor: r => r.provider, cell: c => providerLabel(c.provider) },
+    { id: "operation", header: "작업", accessor: r => r.operation, className: "sm", cell: c => <>{operationLabel(c.operation)} <code className="code-sm">{c.operation}</code></> },
+    { id: "attempt", header: "시도", accessor: r => r.attempt, className: "num", cell: c => c.attempt },
+    { id: "result", header: "결과", accessor: r => r.result ?? "", cell: c => <span className={`badge ${c.result === "success" ? "badge-on" : c.result ? "badge-err" : ""}`}>{callResultLabel(c.result ?? "") || "—"}</span> },
+    { id: "http", header: "HTTP", accessor: r => r.statusCode, className: "num sm", cell: c => c.statusCode ?? "—" },
+    { id: "duration", header: "소요", accessor: r => r.durationMs, className: "num sm", cell: c => c.durationMs != null ? `${c.durationMs}ms` : "—" },
+    { id: "external", header: "외부 ID", accessor: r => r.externalId ?? "", className: "mono sm wrap-any", cell: c => c.externalId ?? "—" },
+  ];
+  return <div className="card" id="calls"><h2>외부 시스템 호출 이력 (최근 50건)</h2><p className="muted">Ecount·Hiworks Mock 호출도 실제 어댑터를 거쳐 external_calls에 기록됩니다.</p><DataTable ariaLabel="외부 시스템 호출 이력" data={calls} columns={columns} /></div>;
 }

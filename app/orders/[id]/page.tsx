@@ -23,6 +23,7 @@ import {
 } from "@/app/labels";
 import { kst } from "@/app/time";
 import { OrderActions } from "./order-actions";
+import { ErpFieldsTable, OrderCallsTable, OrderLinesTable } from "@/app/order-data-tables";
 
 export const dynamic = "force-dynamic";
 
@@ -182,46 +183,7 @@ export default async function OrderPage({
 
       <div className="card">
         <h2>발주 라인</h2>
-        <div className="table-scroll">
-          <table className="grid">
-            <thead>
-              <tr>
-                <th>품목</th><th>가용</th><th>기발주</th><th>월평균</th>
-                <th>가산지수</th><th>기준량</th><th>가산분</th><th>최종량</th>
-                {costOk && <th>단가</th>}{costOk && <th>금액</th>}
-              </tr>
-            </thead>
-            <tbody>
-              {d.lines.map((l) => (
-                <tr key={l.id}>
-                  <td><b>{l.sku}</b> {l.itemName}</td>
-                  <td className="num">{fmt(l.availableQty)}</td>
-                  <td className="num">{fmt(l.openOrderQty)}</td>
-                  <td className="num">{fmt(Math.round(l.monthlyAvgSales))}</td>
-                  <td className="num">{l.coefficient}</td>
-                  <td className="num">{l.baseQty}</td>
-                  <td className="num">
-                    {l.adjustmentQty}
-                    {d.promotions.map((p) =>
-                      p.orderLineId === l.id ? (
-                        <div key={p.id} className="muted sm">
-                          프로모션 근거 +{fmt(p.qty)} ({promoStatusLabel(p.status)})
-                          <div className="wrap-any">{p.message}</div>
-                          {p.responseNote && (
-                            <div>응답: {p.responseNote}</div>
-                          )}
-                        </div>
-                      ) : null,
-                    )}
-                  </td>
-                  <td className="num"><b>{l.finalQty}</b></td>
-                  {costOk && <td className="num">{fmt(l.unitCost)}</td>}
-                  {costOk && <td className="num">{fmt(l.lineAmount)}</td>}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <OrderLinesTable lines={d.lines} promotions={d.promotions} costOk={costOk} />
         {d.verification && (
           <p className={d.verification.verified ? "ok" : "err"}>
             전표 재조회:{" "}
@@ -264,27 +226,7 @@ export default async function OrderPage({
           {erpFields && (
             <>
               <h3>재조회 필드 대조표</h3>
-              <div className="table-scroll">
-                <table className="grid">
-                  <thead>
-                    <tr><th>필드</th><th>등록 요청</th><th>재조회 저장본</th><th>판정</th></tr>
-                  </thead>
-                  <tbody>
-                    {erpFields.map((f) => (
-                      <tr key={f.field}>
-                        <td className="mono sm">{f.field}</td>
-                        <td className="sm wrap-any">{f.request}</td>
-                        <td className="sm wrap-any">{f.stored}</td>
-                        <td>
-                          <span className={`badge ${f.result === "일치" || f.result === "ERP 발급" ? "badge-on" : f.result === "누락" ? "badge-warn" : "badge-err"}`}>
-                            {f.result}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <ErpFieldsTable fields={erpFields} />
             </>
           )}
         </div>
@@ -393,33 +335,7 @@ export default async function OrderPage({
 
       <div className="card">
         <h2>외부 호출 ({d.externalCalls.length}건)</h2>
-        <div className="table-scroll">
-          <table className="grid">
-            <thead>
-              <tr><th>시각 (KST)</th><th>시스템</th><th>작업</th><th>결과</th><th>HTTP</th><th>소요</th><th>시도</th></tr>
-            </thead>
-            <tbody>
-              {d.externalCalls.map((c) => (
-                <tr key={c.id}>
-                  <td className="sm">{kst(c.createdAt)}</td>
-                  <td>{providerLabel(c.provider)}</td>
-                  <td className="sm">
-                    {operationLabel(c.operation)}{" "}
-                    <code className="code-sm">{c.operation}</code>
-                  </td>
-                  <td>
-                    <span className={`badge ${c.result === "success" ? "badge-on" : "badge-err"}`}>
-                      {callResultLabel(c.result ?? "") || "—"}
-                    </span>
-                  </td>
-                  <td className="num sm">{c.statusCode ?? "—"}</td>
-                  <td className="num sm">{c.durationMs != null ? `${c.durationMs}ms` : "—"}</td>
-                  <td className="num">{c.attempt}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <OrderCallsTable calls={d.externalCalls} />
       </div>
 
       <div className="card">

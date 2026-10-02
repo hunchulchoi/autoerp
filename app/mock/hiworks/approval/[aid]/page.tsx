@@ -12,6 +12,7 @@ import {
 } from "@/app/labels";
 import { kst } from "@/app/time";
 import { MockDocActions } from "./mock-actions";
+import { ApprovalLinesTable } from "@/app/order-data-tables";
 
 export const dynamic = "force-dynamic";
 
@@ -100,20 +101,7 @@ export default async function MockApprovalPage({
         </div>
 
         <h3>품의 내용</h3>
-        <table className="grid">
-          <thead>
-            <tr><th>품목</th><th>수량</th><th>납기</th></tr>
-          </thead>
-          <tbody>
-            {lines.map(({ line: l, sku }) => (
-              <tr key={l.id}>
-                <td className="mono sm">{sku}</td>
-                <td className="num">{fmt(l.finalQty)}</td>
-                <td>{order?.deliveryDate ?? "—"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <ApprovalLinesTable lines={lines} deliveryDate={order?.deliveryDate ?? null} />
 
         <h3>첨부 문서</h3>
         {metas.length === 0 ? (
