@@ -7,6 +7,18 @@ Portainer > Stacks 에서 Git 리포 + 아래 Environment variables로 배포.
 - Sablier group: `autoerp` — idle 1h 뒤 stop, 요청 시 wakeup-ko 페이지 표시
 - 미들웨어: `crowdsec-bouncer@file`, `global-ratelimit@file`, `sablier-autoerp@file`
 
+## Cloudflare Tunnel (2026-10-07)
+
+외부 트래픽은 named tunnel `51dea0da-ca10-4671-87d4-f604f41f75bb`
+(`cloudflared` docker 컨테이너, host network)을 통해 들어온다.
+
+- DNS: `autoerp.devfor.link` CNAME → tunnel (`cloudflared tunnel route dns`로 등록됨)
+- Ingress: `~/.cloudflared/config.yml`에 hostname 규칙 추가 →
+  `https://localhost:443` (Traefik websecure, `noTLSVerify: true`)으로 전달
+- 설정 변경 후 `docker restart cloudflared` 필요
+- 신규 호스트 추가 절차: ① `cloudflared tunnel route dns <tunnel-id> <host>`
+  ② config.yml ingress에 규칙 추가 (404 catch-all 위) ③ cloudflared 재시작
+
 ## Portainer 스택 변수
 
 ### 필수
