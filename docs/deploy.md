@@ -87,6 +87,14 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 ## 2026-10-26 Node.js 보안 패치
 
 - Dockerfile의 deps/build/run 베이스를 `node:26.12.1-alpine`으로 고정했다.
-- 같은 Node.js 메이저 안에서 보안 패치 버전을 적용하며, 패키지 잠금 파일은 유지한다.
+- 같은 Node.js 메이저 안에서 보안 패치 버전을 적용한다.
 - 이미지 리빌드 후 실제 컨테이너의 `node --version`과 서비스 상태를 확인한다.
 - 검증: 고정 베이스의 `node --version` → `v26.12.1`; `git diff --check` 통과. 전체 앱 빌드는 배포 리빌드에서 확인한다.
+
+### 추가 운영 의존성 보안 패치
+
+- Next.js를 같은 메이저의 `15.5.28`으로 고정하고, SWC·이미지 처리 의존성의 잠금 버전을 함께 갱신했다.
+- Next.js 15가 요구하는 취약 PostCSS는 `next`에만 적용되는 `postcss: 8.5.28` override로 교체했다.
+- `--package-lock-only --ignore-scripts`로 갱신했다. 테스트를 추가하거나 실행하지 않았으며, 최종 앱 빌드는 Portainer 재배포에서 확인한다.
+- 갱신 후 `npm audit --omit=dev`: critical 0 / high 0 / moderate 4건.
+- 남은 moderate는 MinIO의 전이 의존성 체인이며, 감사 도구가 제안하는 이전 MinIO 메이저로의 다운그레이드는 적용하지 않았다.
