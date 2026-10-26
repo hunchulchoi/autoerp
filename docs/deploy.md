@@ -83,3 +83,10 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 - 로컬 테스트 DB: `docker run -d --name autoerp-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=autoerp -p 127.0.0.1:5434:5432 postgres:17-alpine` 후 `DATABASE_URL=postgresql://postgres:dev@127.0.0.1:5434/autoerp npx drizzle-kit migrate`.
 - 운영 데모 DB(공유 dev.devfor.link/autoerp)에 실증 데이터를 넣으면 안 된다 — 운영 실증은 배포된 앱의 공개 API(`/api/demo/run`)만 사용한다.
 - `APP_BASE_URL`이 mock 호스트(localhost/app.demo/mock.test)면 홈 상단에 빨간 경고 배너가 뜬다.
+
+## 2026-10-26 Node.js 보안 패치
+
+- Dockerfile의 deps/build/run 베이스를 `node:26.12.1-alpine`으로 고정했다.
+- 같은 Node.js 메이저 안에서 보안 패치 버전을 적용하며, 패키지 잠금 파일은 유지한다.
+- 이미지 리빌드 후 실제 컨테이너의 `node --version`과 서비스 상태를 확인한다.
+- 검증: 고정 베이스의 `node --version` → `v26.12.1`; `git diff --check` 통과. 전체 앱 빌드는 배포 리빌드에서 확인한다.
